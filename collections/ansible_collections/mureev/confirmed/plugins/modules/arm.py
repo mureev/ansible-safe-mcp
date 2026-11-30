@@ -40,6 +40,10 @@ options:
     description: Also snapshot and restore the whole firewall ruleset (nft, else iptables-save).
     type: bool
     default: false
+  fence:
+    description: Require systemd and cgroup v2 and stop the job slice before restoring the snapshot.
+    type: bool
+    default: false
   state_dir:
     description: Where the guard keeps its script, snapshot and notes on the host.
     type: path
@@ -111,6 +115,7 @@ def main():
             paths=dict(type='list', elements='path', default=[]),
             services=dict(type='list', elements='str', default=[]),
             firewall=dict(type='bool', default=False),
+            fence=dict(type='bool', default=False),
             state_dir=dict(type='path', default=guard.DEFAULT_DIR),
         ),
         supports_check_mode=True,
@@ -147,6 +152,8 @@ def main():
             f.write(''.join(x + '\n' for x in p['services']))
         with open(os.path.join(req, 'firewall'), 'w') as f:
             f.write('1\n' if p['firewall'] else '0\n')
+        with open(os.path.join(req, 'fence'), 'w') as f:
+            f.write('1\n' if p['fence'] else '0\n')
         rc, data, out, err = guard.run(module, sd, 'arm', cid, secs, req)
     finally:
         shutil.rmtree(req, ignore_errors=True)

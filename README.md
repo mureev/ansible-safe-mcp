@@ -33,9 +33,10 @@ OpenWrt: a timer in RAM), and puts four more gates in front of it:
 
 <img src="docs/gates.svg" width="760" alt="Five steps: inspect through the look account, validate the playbook, approve its version, arm an on-host snapshot and timer, then verify the change. If verification fails, the guard attempts to restore the snapshot.">
 
-The timer restores the files and settings covered by the platform's snapshot. Package changes, external calls
-and data outside the snapshot need their own recovery procedure. Tasks still writing after the deadline can
-overwrite restored state. Use a reviewed playbook and leave enough time for its longest task.
+The timer restores the files and settings covered by the platform's snapshot. Linux MCP apply uses systemd
+and cgroup v2 to stop the job's own workers before restoring files. Keep mutating workers in the foreground
+so they stay with the job. Package changes, existing services, external calls and data outside the snapshot
+need their own recovery procedure. Leave enough window for the longest step and its verification.
 
 The approval binds the captured project files, inventory and declared external assets. An apply's dry run and
 execution use the same captured files. Playbooks use relative paths for controller-side assets in the project

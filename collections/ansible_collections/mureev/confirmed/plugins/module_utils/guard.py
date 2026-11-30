@@ -22,7 +22,7 @@ GUARD_SH = r'''#!/bin/sh
 #   guard.sh confirm [ID]            keep the change: stop the timer, drop the snapshot
 #   guard.sh revert WHY [ID]         put the snapshot back now (the timer runs: revert timeout)
 #   guard.sh extend SECONDS [ID]     move the matching change's deadline to SECONDS from now
-#   guard.sh boot                    after a reboot: revert if the deadline passed, else restart the timer
+#   guard.sh boot                    after a reboot: finish a revert or recover the active deadline
 #   guard.sh status
 # Output is key=value lines. State lives in $D; the files a non-root reader may see are 0644.
 # shellcheck disable=SC2046  # "set -- $(cat armed)" splits "ID DEADLINE" on purpose; ids are [A-Za-z0-9_.-]
@@ -130,13 +130,53 @@ timer_alive() {
   else echo no; fi
 }
 
+write_slice() { printf 'ansibleconfirmed-%s.slice\n' "$1"; }
+write_cgroup() { printf '/sys/fs/cgroup/ansibleconfirmed.slice/%s\n' "$(write_slice "$1")"; }
+fenced() { [ -f "$D/snap/req/fence" ] && [ "$(cat "$D/snap/req/fence")" = 1 ]; }
+
+# Commands join the job slice before checking its phase under the state lock.
+# A scope started while a restore is draining the slice can never start a write.
+run_scoped() {
+  worker_id=$1; shift
+  case "$worker_id" in ''|*[!A-Za-z0-9]*) return 2;; esac
+  exec systemd-run --quiet --scope --slice="$(write_slice "$worker_id")" --property=TimeoutStopSec=15s \
+    /bin/sh "$D/guard.sh" run-armed "$worker_id" "$@"
+}
+
+run_armed() {
+  worker_id=$1; shift
+  case "$worker_id" in ''|*[!A-Za-z0-9]*) return 2;; esac
+  if ! grep -qF "0::/ansibleconfirmed.slice/$(write_slice "$worker_id")/" /proc/self/cgroup; then
+    echo "guarded command did not enter the expected slice" >&2; return 8
+  fi
+  if [ ! -f "$D/armed" ] || ! fenced; then
+    echo "guarded command requires a matching armed job" >&2; return 8
+  fi
+  read -r active_id active_deadline < "$D/armed"
+  if [ "$active_id" != "$worker_id" ] || [ "$(now)" -ge "$active_deadline" ]; then
+    echo "the guarded job is unavailable or its deadline has passed" >&2; return 8
+  fi
+  flock -u 9 || return 8
+  exec 9>&-
+  exec setpriv --reuid="${SUDO_UID:-0}" --regid="${SUDO_GID:-0}" --init-groups --reset-env -- /bin/sh -c "$1"
+}
+
+stop_writers() {
+  fenced || return 0
+  worker_group=$(write_cgroup "$1")
+  [ -d "$worker_group" ] || return 0
+  systemctl stop "$(write_slice "$1")" || return 1
+  [ ! -d "$worker_group" ] || grep -qx 'populated 0' "$worker_group/cgroup.events"
+}
+
 install_boot_unit() {
-  u=/etc/systemd/system/ansible-confirmed-boot.service
-  [ -f "$u" ] && return 0
-  cat > "$u" <<EOF
+  boot_unit=/etc/systemd/system/ansible-confirmed-boot.service
+  boot_tmp=$(mktemp "$boot_unit.XXXXXX") || return 1
+  if ! cat > "$boot_tmp" <<EOF
 [Unit]
 Description=ansible-confirmed: revert a change a reboot left unconfirmed
-ConditionPathExists=$D/armed
+ConditionPathExists=|$D/armed
+ConditionPathExists=|$D/reverting
 After=local-fs.target
 
 [Service]
@@ -146,9 +186,18 @@ ExecStart=/bin/sh $D/guard.sh boot
 [Install]
 WantedBy=multi-user.target
 EOF
-  chmod 644 "$u"
-  systemctl daemon-reload
-  systemctl enable --quiet ansible-confirmed-boot.service
+  then
+    rm -f "$boot_tmp"; return 1
+  fi
+  if ! cmp -s "$boot_tmp" "$boot_unit" && ! { chmod 644 "$boot_tmp" && mv -f "$boot_tmp" "$boot_unit"; }; then
+    rm -f "$boot_tmp"; return 1
+  fi
+  rm -f "$boot_tmp"
+  systemctl daemon-reload || return 1
+  if [ "$(systemctl is-enabled ansible-confirmed-boot.service)" != enabled ]; then
+    systemctl enable --quiet ansible-confirmed-boot.service || return 1
+  fi
+  [ "$(systemctl is-enabled ansible-confirmed-boot.service)" = enabled ]
 }
 
 arm() {
@@ -184,12 +233,22 @@ arm() {
       echo "error=firewall snapshot requested but neither nft nor iptables-save works here"; rm -rf "${D:?}/snap"; return 4
     fi
   fi
+  if fenced; then
+    case "$id" in ''|*[!A-Za-z0-9]*) rm -rf "${D:?}/snap"; echo "error=fenced jobs need an alphanumeric id"; return 5;; esac
+    if ! has_systemd || [ ! -f /sys/fs/cgroup/cgroup.controllers ] || ! command -v setpriv >/dev/null; then
+      rm -rf "${D:?}/snap"
+      echo "error=fenced jobs require systemd, cgroup v2 and setpriv"; return 5
+    fi
+  fi
   if is_darwin; then echo launchd > "$D/backend"
   elif has_systemd; then echo systemd > "$D/backend"; else echo detached > "$D/backend"; fi
   chmod 644 "$D/backend"
+  if [ "$(backend)" = systemd ] && ! install_boot_unit; then
+    rm -rf "${D:?}/snap"
+    echo "error=could not enable boot recovery, nothing armed"; return 5
+  fi
   deadline=$(( $(now) + secs ))
   echo "$id $deadline" > "$D/armed"; chmod 644 "$D/armed"
-  [ "$(backend)" = systemd ] && install_boot_unit
   if ! schedule "$secs" "$id"; then
     rm -f "${D:?}/armed"; rm -rf "${D:?}/snap"; echo "error=could not start the revert timer, nothing armed"; return 5
   fi
@@ -207,9 +266,20 @@ confirm() {
     fi
     echo "state=idle"; last_out; return 0
   fi
-  set -- $(cat "$D/confirming"); id=$1
+  set -- $(cat "$D/confirming"); id=$1; confirm_deadline=$2
   if [ -n "$want" ] && [ "$want" != "$id" ]; then
     mv "$D/confirming" "$D/armed"; echo "error=the armed change is $id, not $want"; return 3
+  fi
+  if [ "$(backend)" = systemd ] && [ "$(now)" -ge "$confirm_deadline" ]; then
+    mv "$D/confirming" "$D/armed" || return 7
+    if revert expired-confirmation "$id"; then
+      echo "error=change $id was already reverted after the deadline"; return 6
+    fi
+    echo "error=the deadline passed and the restore could not finish"; return 7
+  fi
+  if ! stop_writers "$id"; then
+    mv "$D/confirming" "$D/armed"
+    echo "error=guarded writers could not be stopped for confirmation"; return 7
   fi
   unschedule
   rm -rf "${D:?}/snap" "${D:?}/confirming"
@@ -219,12 +289,29 @@ confirm() {
 
 revert() {
   why=${1:-manual}; want=$2
-  if [ -n "$want" ] && [ -e "$D/armed" ] && [ "$(cut -d' ' -f1 "$D/armed")" != "$want" ]; then
-    echo "error=the armed change is $(cut -d' ' -f1 "$D/armed"), not $want"; return 3
+  if [ -e "$D/armed" ]; then
+    current="$D/armed"
+  elif [ "$(backend)" = systemd ] && [ -e "$D/reverting" ]; then
+    current="$D/reverting"
+  else
+    echo "state=idle"; last_out; return 0
   fi
-  if ! mv "$D/armed" "$D/reverting" 2>/dev/null; then echo "state=idle"; last_out; return 0; fi
-  set -- $(cat "$D/reverting"); id=$1
+  id=$(cut -d' ' -f1 "$current")
+  if [ -n "$want" ] && [ "$id" != "$want" ]; then
+    echo "error=the pending change is $id, not $want"; return 3
+  fi
+  if [ "$current" = "$D/armed" ] && ! mv "$current" "$D/reverting"; then
+    echo "error=could not begin restore of $id"; return 7
+  fi
   [ "$why" = timeout ] || unschedule
+  if ! stop_writers "$id"; then
+    note "revert-failed $(stamp) $id ($why): guarded writers have not stopped "
+    echo "state=revert-failed"; echo "id=$id"; last_out; return 7
+  fi
+  if [ ! -f "$D/snap/present" ] || [ ! -f "$D/snap/absent" ] || [ ! -f "$D/snap/req/services" ]; then
+    note "revert-failed $(stamp) $id ($why): snapshot metadata missing "
+    echo "state=revert-failed"; echo "id=$id"; last_out; return 7
+  fi
   fail=0
   while IFS= read -r p; do
     if [ -n "$p" ]; then rm -rf -- "$p" || fail=1; fi
@@ -232,9 +319,13 @@ revert() {
   for t in "$D"/snap/tree.*; do
     [ -e "$t" ] || continue
     root=$(head -n 1 "$t")
-    find "$root" -depth 2>/dev/null | while IFS= read -r f; do grep -qxF -- "$f" "$t" || rm -rf -- "$f"; done
+    [ -e "$root" ] || [ -L "$root" ] || continue
+    if ! find "$root" -depth > "$D/snap/current-tree"; then fail=1; continue; fi
+    while IFS= read -r f; do
+      grep -qxF -- "$f" "$t" || rm -rf -- "$f" || fail=1
+    done < "$D/snap/current-tree"
   done
-  if [ -f "$D/snap/files.tar" ]; then tar -C / -xpf "$D/snap/files.tar" || fail=1; fi
+  if [ -s "$D/snap/present" ]; then tar -C / -xpf "$D/snap/files.tar" || fail=1; fi
   if is_darwin && [ "$(cat "$D/snap/req/firewall" 2>/dev/null)" = 1 ]; then pfctl -f /etc/pf.conf >/dev/null 2>&1 || fail=1; fi
   if [ -f "$D/snap/fw.nft" ]; then { echo "flush ruleset"; cat "$D/snap/fw.nft"; } | nft -f - || fail=1; fi
   if [ -f "$D/snap/fw.v4" ]; then iptables-restore < "$D/snap/fw.v4" || fail=1; fi
@@ -260,7 +351,10 @@ revert() {
     note "revert-failed $(stamp) $id ($why): snapshot kept in $D/snap "
     echo "state=revert-failed"; echo "id=$id"; last_out; return 7
   fi
-  rm -rf "${D:?}/snap" "${D:?}/reverting" "${D:?}/timer.pid"
+  if ! rm -f "${D:?}/reverting"; then
+    echo "state=revert-failed"; echo "id=$id"; echo "error=could not clear the restore marker"; return 7
+  fi
+  rm -rf "${D:?}/snap" "${D:?}/timer.pid"
   if [ "$why" = timeout ] && is_darwin; then rm -f "$PLIST"; fi
   log "reverted $id ($why)"; note "reverted $(stamp) $id ($why) "
   echo "state=reverted"; echo "id=$id"; last_out
@@ -290,6 +384,7 @@ extend() {
 }
 
 boot() {
+  if [ -e "$D/reverting" ]; then revert reboot-resume; return $?; fi
   [ -e "$D/armed" ] || return 0
   set -- $(cat "$D/armed"); left=$(( $2 - $(now) ))
   if [ "$left" -le 0 ]; then revert reboot
@@ -301,7 +396,8 @@ status() {
     set -- $(cat "$D/armed")
     echo "state=armed"; echo "id=$1"; echo "deadline=$2"; echo "deadline_iso=$(iso "$2")"
     echo "remaining=$(( $2 - $(now) ))"; echo "backend=$(backend)"; echo "timer_alive=$(timer_alive)"
-  elif [ -e "$D/reverting" ]; then echo "state=reverting"
+  elif [ -e "$D/reverting" ]; then
+    echo "state=reverting"; echo "id=$(cut -d' ' -f1 "$D/reverting")"
   else echo "state=idle"; fi
   last_out
 }
@@ -312,6 +408,7 @@ cmd=$1; shift 2>/dev/null
 # Holding the host-local lock for the transition keeps that snapshot and its timer together.
 case "$cmd" in
   arm|confirm|revert|extend|boot) if has_systemd; then lock_state || exit $?; fi ;;
+  run-armed) has_systemd && lock_state || exit 8 ;;
 esac
 case "$cmd" in
   arm) arm "$1" "$2" "$3" ;;
@@ -321,6 +418,8 @@ case "$cmd" in
   boot) boot ;;
   watch) watch ;;
   status) status ;;
+  run-scoped) run_scoped "$@" ;;
+  run-armed) run_armed "$@" ;;
   *) echo "error=usage: arm ID SECONDS REQDIR | confirm [ID] | revert WHY [ID] | extend SECONDS [ID] | boot | status"; exit 2 ;;
 esac
 '''
@@ -413,8 +512,10 @@ def read_state(state_dir):
         pid = read('timer.pid')
         if st['backend'] == 'detached':
             st['timer_alive'] = bool(pid and pid.isdigit() and os.path.isdir('/proc/' + pid))
-    elif os.path.exists(os.path.join(state_dir, 'reverting')):
-        st['state'] = 'reverting'
+    else:
+        reverting = read('reverting')
+        if reverting:
+            st.update(state='reverting', id=reverting.split()[0])
     last = read('last')
     if last:
         st['last'] = last

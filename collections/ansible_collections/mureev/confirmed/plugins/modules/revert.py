@@ -8,12 +8,12 @@ DOCUMENTATION = r'''
 module: revert
 short_description: Undo an armed change now
 description:
-  - Restores the snapshot taken by M(mureev.confirmed.arm), restarts its services and stops the timer. Does nothing
-    when no change is armed.
+  - Restores the snapshot taken by M(mureev.confirmed.arm), restarts its services and stops the timer.
+  - On systemd, reissuing this action can resume an interrupted restore.
 version_added: 0.1.0
 options:
   id:
-    description: Revert only if this change is the armed one.
+    description: Revert only if this change is the pending one.
     type: str
   why:
     description: Reason written to the host's note and log.
@@ -57,7 +57,7 @@ def main():
     why = re.sub(r'[^A-Za-z0-9 .,:/_=-]', '', p['why'])[:80] or 'manual'
     if module.check_mode:
         st = guard.read_state(p['state_dir'])
-        module.exit_json(changed=st['state'] == 'armed', **st)
+        module.exit_json(changed=st['state'] in ('armed', 'reverting'), **st)
     rc, data, out, err = guard.run(module, p['state_dir'], 'revert', why, p['id'] or '')
     if rc != 0:
         module.fail_json(msg=data.get('error') or err.strip() or out.strip(), **data)

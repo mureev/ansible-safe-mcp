@@ -11,6 +11,10 @@
   special files and absolute `approve_also` paths are refused.
 - Linux MCP confirmation uses nonmultiplexed SSH. Job extension and manual revert use the original job's
   captured connection records and the controller's current pinned SSH keys.
+- Linux MCP apply runs remote Ansible commands in a per-job systemd slice. The guard stops that slice
+  before restoring files and requires cgroup v2 for MCP applies. Keep mutating workers within the job.
+- Systemd can resume an interrupted restore after a reboot or a matching manual retry. The controller reports
+  an incomplete restore and keeps the snapshot available.
 - Linux guard transitions are serialized on systemd hosts. Extending an MCP job requires a matching guard ID.
   If rescheduling fails, the guard attempts to restore the snapshot.
 - Desktop clients serialize writes to shared inventory, audit and approval state.

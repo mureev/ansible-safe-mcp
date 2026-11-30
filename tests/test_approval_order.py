@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shlex
 import sys
 import tempfile
 import threading
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import ansible_safe_mcp as asm
+import guarded_ssh
 
 
 class ApprovalOrderTest(unittest.TestCase):
@@ -65,6 +67,11 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))
         self.assertIn("mureev.confirmed.confirm", wrapper)
         self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
+        plays = asm.yaml.load(wrapper, Loader=asm.lint.Loader)
+        self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.arm"]["fence"])
+        self.assertEqual(plays[1]["vars"]["ansible_connection"], "ssh")
+        self.assertTrue(Path(plays[1]["vars"]["ansible_ssh_executable"]).is_file())
+        self.assertNotIn("ansible_ssh_executable", plays[2]["vars"])
         # The real subprocess owns duplicates of these handles.
         kwargs["stdout"].close()
         kwargs["stderr"].close()
@@ -107,8 +114,10 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._plan.side_effect = lambda _path, limit, *args, **kw: self.order.append(limit) or {}
         options = {"approval_options": {"checks": ["ssh"], "paths": [], "services": []}}
         with patch.object(asm, "ask", return_value=(True, "test")) as ask:
-            for host in ["web", "worker", "web"]:
-                self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, [host], 60,
+            for index, host in enumerate(["web", "worker", "web"]):
+                job_id = f"scoped-job-{index}"
+                (Path(self.server.cfg.jobs) / job_id).mkdir()
+                self.server._apply_flow(job_id, "/test.yml", "playbooks/test.yml", {}, [host], 60,
                                         ["ssh"], [], [], "approved", {host: self.inventory[host]}, "", self.ready,
                                         scope, options)
         self.assertEqual(ask.call_count, 1)
@@ -241,15 +250,57 @@ class ApprovalOrderTest(unittest.TestCase):
             self.assertEqual(self.server.t_job({"id": "test-job", "action": "extend"}), "web: armed")
             self.assertEqual(run.call_args.args[0].inventory, str(frozen))
 
+    def test_guarded_ssh_preserves_the_remote_command_and_control_operations(self):
+        remote = "/bin/sh -c 'printf %s \"one word\"'"
+        wrapped = guarded_ssh.ssh_arguments("/usr/bin/ssh", "current", ["-tt", "web", remote])
+        self.assertEqual(wrapped[:3], ["/usr/bin/ssh", "-tt", "web"])
+        self.assertEqual(shlex.split(wrapped[3]), [
+            "sudo", "-n", "/bin/sh", "/var/lib/ansible-confirmed/guard.sh",
+            "run-scoped", "current", remote,
+        ])
+        control = ["-O", "stop", "web"]
+        self.assertEqual(guarded_ssh.ssh_arguments("/usr/bin/ssh", "current", control), ["/usr/bin/ssh", *control])
+
+    def test_job_uses_host_receipt_to_resolve_stopped_ssh_command(self):
+        root = Path(self.server.cfg.project)
+        jd = root / "test-job"
+        (jd / "stdout.log").write_text("ASM_JSON:" + json.dumps({"tasks": [
+            {"action": "mureev.confirmed.arm", "hosts": {"web": {"status": "changed", "deadline_iso": "soon"}}},
+            {"action": "ansible.builtin.shell", "name": "work", "hosts": {"web": {"status": "unreachable"}}},
+        ]}))
+        finish = asm.Server._finish.__get__(self.server)
+        self.server._save_job = Mock()
+        self.server._load_job.return_value = {"targets": ["web"]}
+        worker = Mock(returncode=2)
+        for receipt_id, expected in (("other", "not-confirmed"), ("test-job", "reverted-by-host")):
+            last = f"reverted 2026-01-01T00:00:00Z {receipt_id} (timeout)"
+            result = {"tasks": [{"hosts": {"web": {"state": "idle", "last": last}}}]}
+            temporary = tempfile.mkdtemp(dir=root)
+            with patch.object(asm, "scratch", return_value=temporary), patch.object(
+                asm, "run_playbook", return_value=(result, "", 0),
+            ):
+                finish("test-job", worker)
+            saved = self.server._save_job.call_args.args[0]
+            self.assertEqual(saved["results"]["web"]["outcome"], expected)
+
     def test_tag_filters_cannot_exclude_the_rollback_guard(self):
         with patch.object(asm, "playbook_path", return_value=("/test.yml", "playbooks/test.yml")), patch.object(
             asm, "imported_playbooks", return_value=[],
-        ), patch.object(asm, "list_targets", return_value=["web"]):
+        ), patch.object(asm, "list_targets", return_value=["web"]), patch.object(
+                asm.lint, "lint_yaml_file", return_value=[]):
             for tag in ("always", "tagged"):
                 with self.subTest(tag=tag), self.assertRaisesRegex(asm.ToolError, "rollback guard"):
                     self.server._prepare({"playbook": "playbooks/test.yml", "skip_tags": [tag]})
             args = self.server._prepare({"playbook": "playbooks/test.yml", "skip_tags": ["optional"]})
             self.assertEqual(args[-1], ["--skip-tags", "optional"])
+
+    def test_linux_rejects_transient_systemd_workers_before_approval(self):
+        path = Path(self.server.cfg.project) / "playbooks/job.yml"
+        path.parent.mkdir()
+        path.write_text("- hosts: web\n  tasks:\n    - ansible.builtin.command: /usr/bin/systemd-run /usr/bin/true\n")
+        with patch.object(asm, "list_targets", return_value=["web"]):
+            with self.assertRaisesRegex(asm.ToolError, "outside the guarded job"):
+                self.server._prepare({"playbook": "playbooks/job.yml"})
 
     def test_separate_audit_writers_share_the_current_chain_head(self):
         cfg = SimpleNamespace(state=self.server.cfg.project)

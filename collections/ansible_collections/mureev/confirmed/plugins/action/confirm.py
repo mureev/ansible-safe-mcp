@@ -108,9 +108,12 @@ class ActionModule(ActionBase):
                                  task_vars)
                 if r.get('state') == 'reverted':
                     outcome = 'reverted now'
+                elif r.get('state') == 'revert-failed':
+                    outcome = 'needs a restore retry, snapshot retained'
                 else:
-                    outcome = 'could not be reverted now (%s); the host reverts at %s' % (r.get('msg', ''), deadline)
+                    outcome = 'rollback outcome could not be verified (%s)' % r.get('msg', '')
                 result.update(failed=True, confirmed=False, reverted=r.get('state') == 'reverted',
+                              state=r.get('state'),
                               msg='NOT CONFIRMED: check %s failed; change %s %s.' % (', '.join(failed), st.get('id'),
                                                                                      outcome))
             else:
@@ -120,8 +123,9 @@ class ActionModule(ActionBase):
             return result
 
         r = self._module('mureev.confirmed.confirm', {'id': st.get('id'), 'state_dir': sd}, task_vars)
-        if r.get('failed'):
-            result.update(failed=True, confirmed=False, msg='NOT CONFIRMED: %s' % r.get('msg'))
+        if r.get('failed') or r.get('state') != 'confirmed':
+            result.update(failed=True, confirmed=False, msg='NOT CONFIRMED: %s' %
+                          (r.get('msg') or 'the host did not confirm the armed job'))
             return result
         result.update(changed=True, confirmed=True, state='confirmed', id=st.get('id'), last=r.get('last'),
                       msg='confirmed %s: %s' % (st.get('id'), '; '.join(x['detail'] for x in results)))

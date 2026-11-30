@@ -2002,7 +2002,7 @@ class Server:
         if findings:
             raise ToolError('Lint refuses the project, so nothing runs:\n' + lint.format_findings(findings))
         check_inventory(self.cfg)
-        imported_playbooks(self.cfg.project, rel)
+        imports = imported_playbooks(self.cfg.project, rel)
         limit = a.get('limit') or ''
         if limit and (not PATTERN_RE.match(limit) or re.search(r'localhost|127\.|::1', limit)):
             raise ToolError('limit: an Ansible host pattern from the inventory')
@@ -2032,6 +2032,13 @@ class Server:
             tag_args += [flag, ','.join(vals)]
         if tag_args and any(hs[t].get('asm_kind', 'linux') != 'linux' for t in targets):
             raise ToolError('tags work on Linux hosts (Ansible runs the play there); the other kinds run commands')
+        if all(hs[t].get('asm_kind', 'linux') == 'linux' for t in targets):
+            findings = lint.lint_yaml_file(path, rel, fenced=True)
+            for dependency, contents in imports:
+                findings.extend(lint.lint_yaml_text(contents.decode('utf-8'), dependency, fenced=True))
+            findings.extend(lint.lint_tree(self.cfg.project, ('roles',), fenced=True))
+            if findings:
+                raise ToolError('Lint refuses the fenced Linux job:\n' + lint.format_findings(findings))
         return path, rel, limit, params, targets, tag_args
 
     def _plan(self, path, limit, params, tag_args=(), *, require_success=False):
@@ -2303,6 +2310,13 @@ class Server:
             write_vars(vf, 'change', dict(params, asm_snapshot=snap))
             hosts_pat = ':'.join(targets)
             wrapper = os.path.join(jd, 'run.yml')
+            ssh_binary = shutil.which('ssh')
+            if not ssh_binary:
+                raise ToolError('guarded Linux changes require OpenSSH')
+            ssh_wrapper = os.path.join(jd, 'guarded-ssh')
+            with os.fdopen(os.open(ssh_wrapper, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), 'w') as f:
+                args = (sys.executable, os.path.join(HERE, 'guarded_ssh.py'), ssh_binary, job_id)
+                f.write('#!/bin/sh\nexec %s "$@"\n' % shlex.join(args))
             with open(wrapper, 'w') as f:
                 f.write('\n'.join([
                     '- name: "safety net: arm"',
@@ -2317,7 +2331,11 @@ class Server:
                     '        paths: "{{ asm_snapshot[inventory_hostname].paths }}"',
                     '        services: "{{ asm_snapshot[inventory_hostname].services }}"',
                     '        firewall: "{{ asm_snapshot[inventory_hostname].firewall }}"',
+                    '        fence: true',
                     '- import_playbook: %s' % json.dumps(path),
+                    '  vars:',
+                    '    ansible_connection: ssh',
+                    '    ansible_ssh_executable: %s' % json.dumps(ssh_wrapper),
                     '- name: "safety net: confirm"',
                     '  hosts: %s' % json.dumps(hosts_pat),
                     '  gather_facts: false',
@@ -2791,6 +2809,7 @@ class Server:
                     else:
                         msg = str(e.get('msg', ''))
                         r['outcome'] = ('reverted-now' if e.get('reverted') else
+                                        'revert-failed' if e.get('state') == 'revert-failed' else
                                         'reverted-by-host' if 'already reverted' in msg else 'not-confirmed')
                         r['detail'] = msg
                         r['checks'] = e.get('checks')
@@ -2823,7 +2842,33 @@ class Server:
             shutil.rmtree(d, ignore_errors=True)
             for h in failed_mid:
                 e = ((rdoc or {}).get('tasks') or [{}])[-1].get('hosts', {}).get(h, {}) if rdoc else {}
-                results[h]['outcome'] = 'reverted-now' if e.get('state') == 'reverted' else 'not-confirmed'
+                if e.get('state') == 'reverted':
+                    results[h]['outcome'] = 'reverted-now'
+                elif e.get('state') == 'revert-failed':
+                    results[h].update(outcome='revert-failed', detail=e.get('last', e.get('msg', '')))
+                else:
+                    results[h]['outcome'] = 'not-confirmed'
+        remaining = [host for host, result in results.items() if result['outcome'] == 'not-confirmed']
+        if remaining:
+            d = scratch(self.cfg, 'observe-guard')
+            try:
+                pb, vf = os.path.join(d, 'status.yml'), os.path.join(d, 'vars.yml')
+                with open(pb, 'w') as f:
+                    f.write('- hosts: %s\n  gather_facts: false\n  become: true\n  vars:\n'
+                            '    ansible_ssh_args: %s\n  tasks:\n    - mureev.confirmed.status:\n' %
+                            (json.dumps(':'.join(remaining)), json.dumps(ssh_args(self.cfg, fresh=True))))
+                write_vars(vf, 'change')
+                observation, _, _ = run_playbook(self.cfg, pb, vf, timeout=35)
+                for host, entry in ((observation or {}).get('tasks') or [{}])[-1].get('hosts', {}).items():
+                    last = str(entry.get('last', ''))
+                    parts = last.split()
+                    if len(parts) >= 3 and parts[2] == job_id:
+                        if parts[0] == 'reverted':
+                            results[host].update(outcome='reverted-by-host', detail=last)
+                        elif parts[0] == 'revert-failed' and entry.get('id') == job_id:
+                            results[host].update(outcome='revert-failed', detail=last)
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
         job['status'] = 'done'
         job['rc'] = proc.returncode
         job['finished'] = time.time()
@@ -2877,9 +2922,10 @@ class Server:
             return '\n'.join(lines)
         words = {
             'confirmed': 'CONFIRMED: changed, checked over a fresh connection, kept',
-            'not-confirmed': 'NOT CONFIRMED: the host will undo the change by itself',
+            'not-confirmed': 'NOT CONFIRMED: check the host guard for the rollback outcome',
             'reverted-now': 'REVERTED: restored the rollback snapshot after the change or a check failed',
-            'reverted-by-host': 'REVERTED BY THE HOST: the window ran out before the change was confirmed',
+            'reverted-by-host': 'REVERTED BY THE HOST: the host reports the snapshot was restored',
+            'revert-failed': 'RESTORE INCOMPLETE: the snapshot is retained. Retry with job(action="revert")',
             'not-armed': 'NOT ARMED: nothing was changed',
             'lost': 'SESSION LOST: the router undoes the change by itself',
             'unprotected': 'APPLIED, NOT PROTECTED: the router left Safe Mode on its own',
@@ -2999,8 +3045,11 @@ class Server:
                 task = ('    - mureev.confirmed.revert:\n        id: %s\n        why: "reverted on request"\n' %
                         json.dumps(job_id))
             if 'results' in job:
+                pending = {'armed', 'not-confirmed', 'unknown'}
+                if action == 'revert':
+                    pending.add('revert-failed')
                 hosts = [h for h, r in job['results'].items()
-                         if r.get('outcome') in ('armed', 'not-confirmed', 'unknown')]
+                         if r.get('outcome') in pending]
             elif job['status'] in ('running', 'interrupted', 'failed'):
                 hosts = job['targets']
             else:
@@ -3029,6 +3078,10 @@ class Server:
             out = []
             for h, e in ((doc.get('tasks') or [{}])[-1].get('hosts') or {}).items():
                 out.append('%s: %s' % (h, e.get('msg') or e.get('state') or e.get('deadline_iso') or e.get('status')))
+                if action == 'revert' and job['status'] == 'done' and e.get('state') == 'reverted':
+                    job['results'][h].update(outcome='reverted-now', detail=e.get('last', ''))
+            if action == 'revert' and job['status'] == 'done':
+                self._save_job(job)
             return '\n'.join(out)
         raise ToolError('action must be status, list, extend or revert')
 

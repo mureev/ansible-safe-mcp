@@ -57,9 +57,11 @@ Controller-side assets belong in regular files under the project or declared rel
 Project `checks/`, `docs/`, Git data and unrelated one-offs are outside the working copy. Controller isolation
 is tracked separately.
 
-The timer runs on the target, against the target's own clock. If Claude's session ends, your laptop sleeps, or the
-change kills SSH, the host attempts to restore the snapshot. Arming must succeed before the play runs. A task
-that keeps writing after the deadline can overwrite restored files or settings.
+The timer runs on the target. Linux MCP apply requires systemd, cgroup v2 and `setpriv`. It places the remote
+Ansible commands and their child processes in the job's slice. The guard closes the job to further writes and
+stops the slice before restoring its snapshot. A failed restore retains its snapshot for a same-ID
+`job(action="revert")` retry or the next boot. Keep mutating work in the foreground. Changes performed by
+already-running services or through external APIs need their own recovery procedure.
 
 | Host | Timer | Snapshot | On expiry |
 |---|---|---|---|

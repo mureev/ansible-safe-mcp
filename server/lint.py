@@ -40,6 +40,7 @@ STRING_RULES = [
     (re.compile(r'ansible-confirmed|mureev\.confirmed'), 'playbooks may not touch the safety net itself'),
 ]
 TEXT_SUFFIXES = ('.j2', '.jinja', '.jinja2', '.tmpl', '.tpl')
+DETACHED_RUNNER = re.compile(r'(?<![\w-])systemd-run(?![\w-])')
 
 
 class Loader(yaml.SafeLoader):
@@ -70,7 +71,7 @@ class Finding(dict):
     pass
 
 
-def _scan(node, file, where, out):
+def _scan(node, file, where, out, fenced=False):
     if isinstance(node, dict):
         for k, v in node.items():
             kw = '%s.%s' % (where, k) if where else str(k)
@@ -102,12 +103,15 @@ def _scan(node, file, where, out):
                                                                  'inside the project are allowed' % (ks, bad)))
             if isinstance(k, str):
                 _scan_str(k, file, kw, out)
-            _scan(v, file, kw, out)
+            _scan(v, file, kw, out, fenced)
     elif isinstance(node, list):
         for i, v in enumerate(node):
-            _scan(v, file, '%s[%d]' % (where, i), out)
+            _scan(v, file, '%s[%d]' % (where, i), out, fenced)
     elif isinstance(node, str):
         _scan_str(node, file, where, out)
+        if fenced and DETACHED_RUNNER.search(node):
+            out.append(Finding(file=file, where=where, rule='systemd-run can launch writes outside the guarded '
+                                                           'job. Run the worker in the foreground.'))
 
 
 def _paths_in(v):
@@ -146,7 +150,7 @@ def _scan_str(s, file, where, out):
             out.append(Finding(file=file, where=where, rule=rule, text=s[:160]))
 
 
-def lint_tree(project, roots=('playbooks', 'roles')):
+def lint_tree(project, roots=('playbooks', 'roles'), *, fenced=False):
     """Lint every file under the given project folders. Returns a list of findings (empty means clean)."""
     out = []
     for root in roots:
@@ -172,7 +176,7 @@ def lint_tree(project, roots=('playbooks', 'roles')):
                         out.append(Finding(file=rel, where='', rule='symlink pointing outside the project'))
                     continue
                 if fn.endswith(('.yml', '.yaml')):
-                    out.extend(lint_yaml_file(path, rel))
+                    out.extend(lint_yaml_file(path, rel, fenced=fenced))
                 elif fn.endswith(TEXT_SUFFIXES) or '/templates' in '/' + rel_dir:
                     try:
                         with open(path, encoding='utf-8', errors='replace') as f:
@@ -184,23 +188,23 @@ def lint_tree(project, roots=('playbooks', 'roles')):
     return out
 
 
-def lint_yaml_file(path, rel):
+def lint_yaml_file(path, rel, *, fenced=False):
     try:
         with open(path, encoding='utf-8') as f:
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
         return [Finding(file=rel, where='', rule='unreadable: %s' % e)]
-    return lint_yaml_text(text, rel)
+    return lint_yaml_text(text, rel, fenced=fenced)
 
 
-def lint_yaml_text(text, rel):
+def lint_yaml_text(text, rel, *, fenced=False):
     try:
         docs = list(yaml.load_all(text, Loader=Loader))
     except yaml.YAMLError as e:
         return [Finding(file=rel, where='', rule='not valid YAML: %s' % str(e).splitlines()[0])]
     out = []
     for doc in docs:
-        _scan(doc, rel, '', out)
+        _scan(doc, rel, '', out, fenced)
     return out
 
 

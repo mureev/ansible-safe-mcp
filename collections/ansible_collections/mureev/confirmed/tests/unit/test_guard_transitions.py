@@ -21,7 +21,7 @@ has_systemd() {
   return 0
 }
 is_darwin() { return 1; }
-install_boot_unit() { return 0; }
+install_boot_unit() { [ "${FAIL_BOOT_UNIT:-}" != yes ]; }
 systemctl() { return 0; }
 schedule() {
   if [ "${FAIL_SCHEDULE:-}" = yes ]; then return 1; fi
@@ -29,6 +29,7 @@ schedule() {
 }
 unschedule() { return 0; }
 timer_alive() { echo yes; }
+stop_writers() { [ "${WRITER_STOP_FAILED:-}" != yes ]; }
 now() {
   if [ "${PAUSE_BEFORE_ARM:-}" = yes ]; then
     : > "$D/snapshot-ready"
@@ -131,6 +132,75 @@ class GuardTransitions(unittest.TestCase):
         self.assertIn("state=reverted", result.stdout)
         self.assertFalse(changed.exists())
         self.assertFalse((self.state / "armed").exists())
+
+    def test_systemd_arm_requires_boot_recovery(self):
+        result = self.run_guard("arm", "current", 120, self.request("current"), FAIL_BOOT_UNIT="yes")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertIn("could not enable boot recovery", result.stdout)
+        self.assertFalse((self.state / "armed").exists())
+        self.assertFalse((self.state / "schedules").exists())
+
+    def interrupt_restore(self):
+        target = self.state / "target"
+        target.write_text("original\n")
+        armed = self.run_guard("arm", "current", 120, self.request("target"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        target.write_text("updated\n")
+        archive = self.state / "snap/files.tar"
+        saved = archive.read_bytes()
+        archive.unlink()
+        result = self.run_guard("revert", "manual", "current")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("state=revert-failed", result.stdout)
+        self.assertEqual(target.read_text(), "updated\n")
+        state = guard.read_state(str(self.state))
+        self.assertEqual((state["state"], state["id"]), ("reverting", "current"))
+        archive.write_bytes(saved)
+        return target
+
+    def test_partial_restore_can_be_retried_by_its_original_id(self):
+        target = self.interrupt_restore()
+        wrong_job = self.run_guard("revert", "retry", "previous")
+        self.assertEqual(wrong_job.returncode, 3, wrong_job.stdout + wrong_job.stderr)
+        self.assertEqual(target.read_text(), "updated\n")
+        result = self.run_guard("revert", "retry", "current")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("state=reverted", result.stdout)
+        self.assertEqual(target.read_text(), "original\n")
+        self.assertFalse((self.state / "reverting").exists())
+
+    def test_boot_resumes_partial_restore(self):
+        target = self.interrupt_restore()
+        result = self.run_guard("boot")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("current (reboot-resume)", result.stdout)
+        self.assertEqual(target.read_text(), "original\n")
+
+    def test_writers_must_stop_before_the_snapshot_is_restored(self):
+        target = self.state / "fixture"
+        target.write_text("original\n")
+        armed = self.run_guard("arm", "current", 120, self.request("fixture"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        target.write_text("updated\n")
+        result = self.run_guard("revert", "manual", "current", WRITER_STOP_FAILED="yes")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("guarded writers have not stopped", result.stdout)
+        self.assertEqual(target.read_text(), "updated\n")
+        self.assertTrue((self.state / "snap/files.tar").exists())
+        result = self.run_guard("revert", "retry", "current")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(target.read_text(), "original\n")
+
+    def test_confirmation_after_the_deadline_restores_instead(self):
+        armed = self.run_guard("arm", "current", 120, self.request("fixture"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        (self.state / "armed").write_text("current 1\n")
+        target = self.state / "fixture"
+        target.write_text("updated\n")
+        result = self.run_guard("confirm", "current")
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertIn("was already reverted after the deadline", result.stdout)
+        self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

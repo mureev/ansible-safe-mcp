@@ -50,9 +50,16 @@ Checks, extra rollback paths and restart services are part of the approval for e
 to plan and apply. Static `import_playbook` dependencies are included in the fingerprint. Linux tag exclusions
 that would suppress the rollback guard are refused.
 
+Each plan and apply captures the input files in a private working directory. The apply's dry run and execution
+use the same copy. Relative layout is preserved for `approve_also` paths. The version includes the inventory
+and sibling playbooks or task includes available to the run. Updates to any of those can prompt again.
+Controller-side assets belong in regular files under the project or declared relative `approve_also` paths.
+Project `checks/`, `docs/`, Git data and unrelated one-offs are outside the working copy. Controller isolation
+is tracked separately.
+
 The timer runs on the target, against the target's own clock. If Claude's session ends, your laptop sleeps, or the
-change kills SSH, the host still undoes the change. Arming is checked before anything is applied: no armed timer, no
-change.
+change kills SSH, the host attempts to restore the snapshot. Arming must succeed before the play runs. A task
+that keeps writing after the deadline can overwrite restored files or settings.
 
 | Host | Timer | Snapshot | On expiry |
 |---|---|---|---|

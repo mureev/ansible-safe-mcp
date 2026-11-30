@@ -6,6 +6,11 @@
   connection reset when fresh verification is enabled.
 - All apply approvals bind target connection records, checks, rollback paths and services. Approval fingerprints
   include imported playbooks. Imports must use static paths.
+- A job captures the project, inventory and relative `approve_also` assets before approval and uses that copy
+  for its plan and apply. The new fingerprint requires one approval per existing playbook and scope. Symlinks,
+  special files and absolute `approve_also` paths are refused.
+- Linux MCP confirmation uses nonmultiplexed SSH. Job extension and manual revert use the original job's
+  captured connection records and the controller's current pinned SSH keys.
 - Linux guard transitions are serialized on systemd hosts. Extending an MCP job requires a matching guard ID.
   If rescheduling fails, the guard attempts to restore the snapshot.
 - Desktop clients serialize writes to shared inventory, audit and approval state.

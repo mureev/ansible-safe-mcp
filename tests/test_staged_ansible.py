@@ -1,0 +1,68 @@
+"""Use an actual Ansible executor with disposable controller inputs and output."""
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+import ansible_safe_mcp as asm
+
+
+class StagedAnsibleTest(unittest.TestCase):
+    def test_inventory_role_and_relative_assets_survive_checkout_edits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            with patch.dict(os.environ, ASM_PROJECT=str(root / "infra" / "ansible"),
+                            ASM_STATE=str(root / "state")):
+                cfg = asm.Config()
+                cfg.setup()
+            project = Path(cfg.project)
+            (project / "ansible-safe.yml").write_text("approve_also: [../stacks]\n")
+            stacks = project.parent / "stacks"
+            stacks.mkdir()
+            asset = stacks / "message"
+            asset.write_text("captured original\n")
+
+            path = "oneoffs/main.yml"
+            (project / path).write_text("- import_playbook: child.yml\n")
+            child = project / "oneoffs" / "child.yml"
+            child.write_text(
+                "- hosts: fixture\n  gather_facts: false\n  roles: [stagecheck]\n"
+                "  tasks:\n    - import_tasks: tasks/report.yml\n")
+            support = project / "oneoffs" / "tasks"
+            support.mkdir()
+            (support / "report.yml").write_text("- ansible.builtin.debug: {msg: captured one-off task}\n")
+            role = project / "roles" / "stagecheck" / "tasks"
+            role.mkdir(parents=True)
+            output = root / "result.txt"
+            (role / "main.yml").write_text(
+                '- ansible.builtin.copy:\n    src: "{{ playbook_dir }}/../../stacks/message"\n'
+                f'    dest: "{output}"\n')
+            inventory = Path(cfg.inventory)
+            inventory.write_text(
+                "all: {hosts: {fixture: {ansible_connection: local, asm_change_user: fixture}}}\n")
+
+            staged = asm.stage_project(cfg, path, asm.scratch(cfg, "inputs"))
+            staged_play = str(Path(staged.project) / path)
+            asset.write_text("edited after capture\n")
+            child.write_text("- hosts: other\n")
+            inventory.write_text("all: {hosts: {other: {ansible_connection: local}}}\n")
+
+            self.assertEqual(asm.list_targets(staged, staged_play, "fixture"), ["fixture"])
+            wrapper = root / "wrapper.yml"
+            wrapper.write_text(f"- import_playbook: {staged_play}\n")
+            extra_vars = root / "vars.yml"
+            asm.write_vars(extra_vars, "change")
+            for playbook, check_mode in ((staged_play, True), (str(wrapper), False)):
+                doc, err, rc = asm.run_playbook(staged, playbook, str(extra_vars), limit="fixture", check=check_mode)
+                self.assertEqual(rc, 0, err or doc)
+                self.assertTrue(doc, err)
+                self.assertEqual(output.exists(), not check_mode)
+            self.assertEqual(output.read_text(), "captured original\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

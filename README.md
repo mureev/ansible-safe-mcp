@@ -2,7 +2,7 @@
 
 # Ansible Safe MCP
 
-**Run Ansible from Claude. Every change undoes itself unless it's confirmed.**
+**Run approved Ansible changes from Claude or Codex under a rollback timer.**
 
 ![Status](https://img.shields.io/badge/status-0.3%20preview-d29922)
 ![Ansible](https://img.shields.io/badge/ansible--core-2.17%2B-EE0000)
@@ -31,10 +31,15 @@ timer on the device, and roll back unless someone reconnects and says "keep it".
 Ansible can reach (Linux: a systemd timer; Windows: a SYSTEM task; macOS: a LaunchDaemon; RouterOS: Safe Mode;
 OpenWrt: a timer in RAM), and puts four more gates in front of it:
 
-<img src="docs/gates.svg" width="760" alt="Five gates between Claude and your hosts: Look as a read-only account; Lint, so nothing runs on your Mac; your yes, once per playbook version, Keychain-signed; Arm, a snapshot and revert timer on the host before the first task; Prove, a brand-new connection and your checks. Stopping at gates 1 to 4 means nothing ran; failing gate 5 means the host restores itself. Passing all five: confirmed, kept.">
+<img src="docs/gates.svg" width="760" alt="Five steps: inspect through the look account, validate the playbook, approve its version, arm an on-host snapshot and timer, then verify the change. If verification fails, the guard attempts to restore the snapshot.">
 
-**What a revert can't undo:** deleted data, calls to outside services, and package downgrades. The plan says when a
-playbook touches those.
+The timer restores the files and settings covered by the platform's snapshot. Package changes, external calls
+and data outside the snapshot need their own recovery procedure. Tasks still writing after the deadline can
+overwrite restored state. Use a reviewed playbook and leave enough time for its longest task.
+
+The approval binds the captured project files, inventory and declared external assets. An apply's dry run and
+execution use the same captured files. Playbooks use relative paths for controller-side assets in the project
+or declared in `approve_also`. Controller isolation is a separate area of work.
 
 ## Is it for you?
 

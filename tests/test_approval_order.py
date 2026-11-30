@@ -25,7 +25,8 @@ class ApprovalOrderTest(unittest.TestCase):
         self.real_version_hash = asm.version_hash
         project = self.context(tempfile.TemporaryDirectory())
         self.server = asm.Server.__new__(asm.Server)
-        self.server.cfg = SimpleNamespace(project=project, jobs=project, playbook_bin="test-ansible")
+        self.server.cfg = SimpleNamespace(project=project, jobs=project, playbook_bin="test-ansible",
+                                          known_hosts=str(Path(project) / "known hosts"))
         os.makedirs(Path(project) / "test-job")
         self.server.audit = Mock()
         self.server.approvals = Mock()
@@ -63,6 +64,7 @@ class ApprovalOrderTest(unittest.TestCase):
         wrapper = Path(cmd[1]).read_text()
         self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))
         self.assertIn("mureev.confirmed.confirm", wrapper)
+        self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
         # The real subprocess owns duplicates of these handles.
         kwargs["stdout"].close()
         kwargs["stderr"].close()
@@ -159,7 +161,7 @@ class ApprovalOrderTest(unittest.TestCase):
             self.inventory["web"]["ansible_port"] = 2022
             self.assertNotEqual(baseline, digest({}))
 
-    def test_approval_covers_transitive_imports_but_not_unrelated_plays(self):
+    def test_approval_covers_transitive_imports_and_files_available_to_plays(self):
         directory = Path(self.server.cfg.project) / "playbooks"
         directory.mkdir()
         (directory / "test.yml").write_text("- import_playbook: child.yml\n")
@@ -169,12 +171,75 @@ class ApprovalOrderTest(unittest.TestCase):
         digest = lambda: self.real_version_hash(self.server.cfg, "playbooks/test.yml", ["web"])
         baseline = digest()
         (directory / "other.yml").write_text("- hosts: web\n")
-        self.assertEqual(baseline, digest())
+        self.assertNotEqual(baseline, digest())
+        baseline = digest()
         leaf.write_text("- hosts: web\n  name: Second version\n")
         self.assertNotEqual(baseline, digest())
         (directory / "child.yml").write_text('- import_playbook: "{{ selected }}.yml"\n')
         with self.assertRaisesRegex(asm.ToolError, "static project-relative"):
-            digest()
+            asm.imported_playbooks(self.server.cfg.project, "playbooks/test.yml")
+
+    def test_job_inputs_keep_relative_paths_and_use_captured_bytes(self):
+        root = Path(self.server.cfg.project)
+        project = root / "ansible"
+        plays = project / "playbooks"
+        plays.mkdir(parents=True)
+        (plays / "test.yml").write_text("- import_playbook: update.yml\n")
+        body = plays / "update.yml"
+        body.write_text("- hosts: web\n")
+        extras = root / "stacks"
+        extras.mkdir()
+        asset = extras / "config"
+        asset.write_text("reviewed\n")
+        asset.chmod(0o750)
+        (project / "ansible-safe.yml").write_text("approve_also: [../stacks]\n")
+        (project / "inventory").mkdir()
+        inventory = project / "inventory" / "hosts.yml"
+        inventory.write_text("all: {hosts: {web: {}}}\n")
+        (project / "oneoffs").mkdir()
+        (project / "oneoffs" / "unrelated.yml").write_text("- hosts: web\n")
+        cfg = SimpleNamespace(project=str(project), state=str(root / "state"))
+        staged = asm.stage_project(cfg, "playbooks/test.yml", str(root / "captured"))
+        staged_project = Path(staged.project)
+        digest = lambda stage: self.real_version_hash(stage, "playbooks/test.yml", ["web"])
+        original = digest(staged)
+        same_version = asm.stage_project(cfg, "playbooks/test.yml", str(root / "other-job"))
+        self.assertEqual(original, digest(same_version))
+        body.write_text("- hosts: different\n")
+        asset.write_text("edited\n")
+        inventory.write_text("all: {hosts: {different: {}}}\n")
+        self.assertEqual(original, digest(staged))
+        self.assertEqual((staged_project / "playbooks" / "update.yml").read_text(), "- hosts: web\n")
+        staged_asset = staged_project / "playbooks" / ".." / ".." / "stacks" / "config"
+        self.assertEqual(staged_asset.read_text(), "reviewed\n")
+        self.assertEqual(staged_asset.stat().st_mode & 0o777, 0o750)
+        self.assertIn("web", Path(staged.inventory).read_text())
+        self.assertFalse((staged_project / "oneoffs").exists())
+        next_run = asm.stage_project(cfg, "playbooks/test.yml", str(root / "next"))
+        self.assertNotEqual(original, digest(next_run))
+
+    def test_job_inputs_reject_symlinks_in_approved_assets(self):
+        root = Path(self.server.cfg.project)
+        project = root / "project"
+        project.mkdir()
+        (project / "roles").mkdir()
+        (project / "roles" / "asset").symlink_to(root / "outside")
+        cfg = SimpleNamespace(project=str(project), state=str(root / "state"))
+        with self.assertRaisesRegex(asm.ToolError, "symlinks or special files"):
+            asm.stage_project(cfg, "playbooks/test.yml", str(root / "captured"))
+
+    def test_job_extend_uses_original_inventory(self):
+        root = Path(self.server.cfg.project)
+        self.server.cfg.inventory = str(root / "live-inventory.yml")
+        frozen = root / "test-job" / "inventory.yml"
+        frozen.write_text("all: {hosts: {web: {ansible_host: original.example}}}\n")
+        self.server._load_job.return_value = {"kind": "linux", "status": "running", "targets": ["web"]}
+        result = {"tasks": [{"hosts": {"web": {"state": "armed"}}}]}
+        with patch.object(asm, "scratch", return_value=tempfile.mkdtemp(dir=root)), patch.object(
+            asm, "run_playbook", return_value=(result, "", 0),
+        ) as run:
+            self.assertEqual(self.server.t_job({"id": "test-job", "action": "extend"}), "web: armed")
+            self.assertEqual(run.call_args.args[0].inventory, str(frozen))
 
     def test_tag_filters_cannot_exclude_the_rollback_guard(self):
         with patch.object(asm, "playbook_path", return_value=("/test.yml", "playbooks/test.yml")), patch.object(

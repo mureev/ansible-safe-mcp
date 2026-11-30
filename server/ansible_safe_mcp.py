@@ -12,6 +12,7 @@ Needs Python 3.10+ with ansible-core 2.17+ (and PyYAML, which ansible-core bring
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import copy
 import difflib
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -106,7 +108,6 @@ class Config:
             open(self.known_hosts, 'a').close()
             os.chmod(self.known_hosts, 0o600)
         user_cols = os.path.join(os.path.expanduser('~'), '.ansible', 'collections')
-        q = shlex.quote
         cfg = f"""# Written by ansible-safe-mcp at every start. Edits are lost; project ansible.cfg files are ignored.
 [defaults]
 inventory = {self.inventory}
@@ -129,7 +130,7 @@ enable_plugins = yaml
 [ssh_connection]
 pipelining = True
 control_path_dir = {os.path.join(self.state, 'cp')}
-ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o BatchMode=yes -o UserKnownHostsFile={q(self.known_hosts)} -o StrictHostKeyChecking=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3
+ssh_args = {ssh_args(self, fresh=False)}
 """
         with open(self.ansible_cfg, 'w') as f:
             f.write(cfg)
@@ -314,10 +315,18 @@ def groups_of(inv, name):
 
 # ------------------------------------------------------------------------------------------------ running ansible
 
+def ssh_args(cfg, *, fresh):
+    control = '-o ControlMaster=no -o ControlPath=none' if fresh else '-o ControlMaster=auto -o ControlPersist=60s'
+    return (f'{control} -o BatchMode=yes -o UserKnownHostsFile={shlex.quote(cfg.known_hosts)}'
+            ' -o StrictHostKeyChecking=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3')
+
+
 def ansible_env(cfg, progress=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith('ANSIBLE_')}
     env.update({
         'ANSIBLE_CONFIG': cfg.ansible_cfg,
+        'ANSIBLE_INVENTORY': cfg.inventory,
+        'ANSIBLE_ROLES_PATH': os.path.join(cfg.project, 'roles'),
         'ANSIBLE_STDOUT_CALLBACK': 'asm_json',
         'ANSIBLE_NOCOLOR': '1',
         'ANSIBLE_FORCE_COLOR': '0',
@@ -536,7 +545,7 @@ def playbook_path(cfg, rel):
     return path, norm
 
 
-HASH_SKIP_DIRS = {'.git', 'checks', 'oneoffs', 'playbooks', '__pycache__', 'docs'}
+STAGE_SKIP_DIRS = {'.git', '__pycache__'}
 
 
 def imported_playbooks(project, entry):
@@ -580,53 +589,28 @@ def imported_playbooks(project, entry):
 
 
 def version_hash(cfg, rel, targets, tags=(), *, approval_options=None):
-    """What an approval binds to: this playbook, everything in the project it can pull in (roles, files,
-    templates, vars, inventory group_vars/host_vars), the tags and the hosts. Only imported siblings are bound.
-    Apply approvals also bind the guard options and the target inventory records."""
+    """Bind approvals to the staged tree, external inputs, host selection and guard options."""
     h = hashlib.sha256()
 
     def add(label, data):
-        h.update(label.encode() + b'\0' + data + b'\0')
+        h.update(len(label.encode()).to_bytes(8, 'big') + label.encode())
+        h.update(len(data).to_bytes(8, 'big') + data)
 
-    with open(os.path.join(cfg.project, rel), 'rb') as f:
-        add('playbook:' + rel, f.read())
-    for dependency, data in imported_playbooks(cfg.project, rel):
-        add('import:' + dependency, data)
-    top = os.path.dirname(rel)
-    # the playbook's own folder: its subfolders (group_vars, templates, files next to it), not sibling playbooks
-    for dirpath, dirnames, filenames in os.walk(os.path.join(cfg.project, top)):
-        dirnames.sort()
-        reld = os.path.relpath(dirpath, cfg.project)
-        if reld == top:
-            continue
-        for fn in sorted(filenames):
-            with open(os.path.join(dirpath, fn), 'rb') as f:
-                add('file:' + os.path.join(reld, fn), f.read())
-    # everything else in the project
-    for dirpath, dirnames, filenames in os.walk(cfg.project):
-        reld = os.path.relpath(dirpath, cfg.project)
-        if reld == '.':
-            dirnames[:] = sorted(d for d in dirnames if d not in HASH_SKIP_DIRS and not d.startswith('.'))
-            continue
-        dirnames.sort()
-        for fn in sorted(filenames):
-            relf = os.path.join(reld, fn)
-            if relf == os.path.join('inventory', 'hosts.yml') or fn.endswith('.md'):
-                continue
-            with open(os.path.join(dirpath, fn), 'rb') as f:
-                add('file:' + relf, f.read())
-    # folders outside the project that its plays read (e.g. your repo's stacks/), named in ansible-safe.yml
+    def tree(source):
+        if os.path.isdir(source):
+            add('directory:' + os.path.relpath(source, cfg.project), b'')
+            for name in sorted(os.listdir(source)):
+                tree(os.path.join(source, name))
+        else:
+            with open(source, 'rb') as f:
+                add('mode:' + os.path.relpath(source, cfg.project),
+                    str(stat.S_IMODE(os.fstat(f.fileno()).st_mode)).encode())
+                add('file:' + os.path.relpath(source, cfg.project), f.read())
+
+    add('playbook', rel.encode())
+    tree(cfg.project)
     for extra in approve_also(cfg):
-        if os.path.isfile(extra):
-            with open(extra, 'rb') as f:
-                add('also:' + os.path.relpath(extra, cfg.project), f.read())
-            continue
-        for dirpath, dirnames, filenames in os.walk(extra):
-            dirnames[:] = sorted(d for d in dirnames if d != '.git')
-            for fn in sorted(filenames):
-                fp = os.path.join(dirpath, fn)
-                with open(fp, 'rb') as f:
-                    add('also:' + os.path.relpath(fp, cfg.project), f.read())
+        tree(extra)
     if tags:
         add('tags', json.dumps(list(tags)).encode())
     add('targets', json.dumps(sorted(targets)).encode())
@@ -635,11 +619,11 @@ def version_hash(cfg, rel, targets, tags=(), *, approval_options=None):
     return h.hexdigest()
 
 
-def approve_also(cfg):
+def approve_also(cfg, settings=None):
     """`approve_also` in <project>/ansible-safe.yml: folders or files outside the project that plays read (copy src from
     {{ playbook_dir }}/../stacks, say). They become part of every approved version. The server never writes that
     file; only you do."""
-    p = os.path.join(cfg.project, 'ansible-safe.yml')
+    p = settings or os.path.join(cfg.project, 'ansible-safe.yml')
     if not os.path.exists(p):
         return []
     try:
@@ -648,12 +632,77 @@ def approve_also(cfg):
     except (OSError, yaml.YAMLError) as e:
         raise ToolError('ansible-safe.yml: %s' % str(e).splitlines()[0])
     out = []
-    for x in (data.get('approve_also') or []) if isinstance(data, dict) else []:
-        d = os.path.realpath(os.path.join(cfg.project, str(x)))
+    entries = (data.get('approve_also') or []) if isinstance(data, dict) else []
+    if not isinstance(entries, list):
+        raise ToolError('ansible-safe.yml: approve_also must be a list of relative paths')
+    for x in entries:
+        if not isinstance(x, str) or not x or os.path.isabs(x) or x.startswith('~'):
+            raise ToolError('ansible-safe.yml: approve_also must use relative paths')
+        d = os.path.abspath(os.path.join(cfg.project, x))
+        if d != os.path.realpath(d):
+            raise ToolError('ansible-safe.yml: approve_also may not traverse symlinks: %s' % x)
         if not os.path.exists(d):
             raise ToolError('ansible-safe.yml: approve_also %r does not exist' % x)
         out.append(d)
     return out
+
+
+def stage_project(cfg, rel, directory):
+    """Capture the project and declared inputs with their relative layout in a private job directory."""
+    directory = os.path.realpath(directory)
+    project = os.path.realpath(cfg.project)
+    source_cfg = copy(cfg)
+    source_cfg.project = project
+    state = os.path.realpath(cfg.state)
+    if project == state:
+        raise ToolError('ASM_STATE must be separate from ASM_PROJECT')
+
+    def destination(source):
+        return os.path.join(directory, source.lstrip(os.sep))
+
+    def capture(source, *, project_root=False):
+        target = destination(source)
+        name = os.path.basename(source)
+        if name in STAGE_SKIP_DIRS or source == state or name == '.DS_Store':
+            return
+        mode = os.lstat(source).st_mode
+        if stat.S_ISDIR(mode):
+            os.makedirs(target, mode=0o700, exist_ok=True)
+            for child in sorted(os.listdir(source)):
+                if project_root and (child.startswith('.') or child in ('checks', 'docs') or
+                                     (child == 'oneoffs' and not rel.startswith('oneoffs/'))):
+                    continue
+                capture(os.path.join(source, child))
+        elif stat.S_ISREG(mode):
+            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+                source_mode = os.fstat(src.fileno()).st_mode
+                if not stat.S_ISREG(source_mode):
+                    raise ToolError('Approved inputs must be regular files: %s' % os.path.relpath(source, project))
+                with open(target, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+                    os.fchmod(dst.fileno(), source_mode & 0o777)
+        else:
+            raise ToolError('Approved inputs cannot contain symlinks or special files: %s' %
+                            os.path.relpath(source, project))
+
+    def overlaps(first, second):
+        return os.path.commonpath((first, second)) in (first, second)
+
+    capture(project, project_root=True)
+
+    staged = copy(cfg)
+    staged.project = destination(project)
+    staged.inventory = os.path.join(staged.project, 'inventory', 'hosts.yml')
+    # Read the copy of the setting so that a concurrent edit cannot add an unrecorded source.
+    extras = approve_also(source_cfg, os.path.join(staged.project, 'ansible-safe.yml'))
+    for extra in extras:
+        if overlaps(extra, project) or overlaps(extra, state):
+            raise ToolError('ansible-safe.yml: approve_also inputs must be outside the project and state')
+        capture(extra)
+    if approve_also(staged) != [destination(extra) for extra in extras]:
+        raise ToolError('ansible-safe.yml: approve_also must remain inside the captured layout')
+    return staged
 
 
 def params_schema(path):
@@ -2021,8 +2070,18 @@ class Server:
     def t_plan(self, a):
         """A full converge plan can outlast the desktop bridge's ~80 s per call, so it runs in a thread: the answer
         comes back if it is done within wait_s, otherwise a job id to follow with job(status)."""
-        return self._background('plan', str(a.get('playbook', '')), lambda: self._plan_text(a), a,
+        return self._background('plan', str(a.get('playbook', '')), lambda: self._stage_plan(a), a,
                                 'The plan is still running (a full converge can take minutes)')
+
+    def _stage_plan(self, a):
+        directory = scratch(self.cfg, 'inputs')
+        try:
+            _, rel = playbook_path(self.cfg, a.get('playbook', ''))
+            runner = copy(self)
+            runner.cfg = stage_project(self.cfg, rel, directory)
+            return runner._plan_text(a)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def _background(self, kind, label, fn, a, still):
         """Run fn in a thread; answer within wait_s, else a job id (a desktop call waits ~80 s at most)."""
@@ -2087,6 +2146,19 @@ class Server:
     def t_apply(self, a):
         """Starts the change as a job and answers within wait_s (below the ~80 s a remote client waits), whether
         it is still planning, waiting for the user's approval, running, or done."""
+        directory = scratch(self.cfg, 'inputs')
+        try:
+            _, rel = playbook_path(self.cfg, a.get('playbook', ''))
+            runner = copy(self)
+            runner.cfg = stage_project(self.cfg, rel, directory)
+            job_id, ready = runner._start_apply(a, directory)
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        ready.wait(timeout=max(0, min(int(a.get('wait_s', 55)), 70)))
+        return self._job_text(job_id)
+
+    def _start_apply(self, a, directory):
         path, rel, limit, params, targets, tag_args = self._prepare(a)
         kind = self._kind_of(targets)
         try:
@@ -2126,18 +2198,24 @@ class Server:
         target_inventory = {host: inventory[host] for host in targets}
         h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
         job_id = time.strftime('%m%d%H%M') + secrets.token_hex(2)
-        os.makedirs(os.path.join(self.cfg.jobs, job_id), mode=0o700)
+        job_directory = os.path.join(self.cfg.jobs, job_id)
+        os.makedirs(job_directory, mode=0o700)
+        if kind == 'linux':
+            job_cfg = copy(self.cfg)
+            job_cfg.inventory = os.path.join(job_directory, 'inventory.yml')
+            jump_names = {entry['asm_jump'] for entry in target_inventory.values() if entry.get('asm_jump')}
+            connection_records = {host: inventory[host] for host in sorted(set(targets) | jump_names)}
+            save_inventory(job_cfg, {'all': {'hosts': connection_records}})
         job = {'id': job_id, 'playbook': rel, 'targets': targets, 'version': h, 'params': params, 'window': window,
                'started': time.time(), 'status': 'preparing', 'asked': False, 'kind': kind, 'pid': os.getpid(),
                'tags': tag_args}
         self._save_job(job)
         ready = threading.Event()
         args = (job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h, target_inventory,
-                str(a.get('why') or '').strip()[:280], ready, approval_targets, hash_options)
+                str(a.get('why') or '').strip()[:280], ready, approval_targets, hash_options, directory)
         t = threading.Thread(target=self._apply_flow, args=args, daemon=True)
         t.start()
-        ready.wait(timeout=max(0, min(int(a.get('wait_s', 55)), 70)))
-        return self._job_text(job_id)
+        return job_id, ready
 
     def _set(self, job_id, **kw):
         job = self._load_job(job_id)
@@ -2146,7 +2224,7 @@ class Server:
         return job
 
     def _apply_flow(self, job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h,
-                    target_inventory, why, ready, approval_targets=None, hash_options=None):
+                    target_inventory, why, ready, approval_targets=None, hash_options=None, directory=None):
         try:
             approval_targets = targets if approval_targets is None else approval_targets
             hash_options = hash_options or {}
@@ -2193,7 +2271,7 @@ class Server:
                         current.get(host) != target_inventory[host]
                         or target_inventory[host].get('asm_kind', 'linux') != kind for host in targets) or (
                             version_hash(self.cfg, rel, approval_targets, tags, **hash_options) != h):
-                    raise ToolError('the approved playbook or target inventory changed; submit a new apply.')
+                    raise ToolError('the approved playbook or working copy for this job changed; submit a new apply.')
 
             verify_version()
             if kind not in SERVER_GUARDED:
@@ -2245,6 +2323,8 @@ class Server:
                     '  gather_facts: false',
                     '  become: true',
                     '  tags: [always]',
+                    '  vars:',
+                    '    ansible_ssh_args: %s' % json.dumps(ssh_args(self.cfg, fresh=True)),
                     '  tasks:',
                     '    - mureev.confirmed.confirm:',
                     '        id: %s' % json.dumps(job_id),
@@ -2253,15 +2333,16 @@ class Server:
             progress = os.path.join(jd, 'progress.log')
             cmd = [self.cfg.playbook_bin, wrapper, '-e', '@' + vf, '--limit', hosts_pat] + list(
                 self._load_job(job_id).get('tags') or [])
-            proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=ansible_env(self.cfg, progress),
-                                    stdout=open(os.path.join(jd, 'stdout.log'), 'w'),
-                                    stderr=open(os.path.join(jd, 'stderr.log'), 'w'),
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            with open(os.path.join(jd, 'stdout.log'), 'w') as stdout, open(os.path.join(jd, 'stderr.log'), 'w') as stderr:
+                proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=ansible_env(self.cfg, progress),
+                                        stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
             # The server still owns the job while it reads the result and handles a failed apply.
             self._finish(job_id, proc)
         except Exception as e:
             self._set(job_id, status='failed', error='%s: %s' % (type(e).__name__, e))
         finally:
+            if directory is not None:
+                shutil.rmtree(directory, ignore_errors=True)
             ready.set()
 
     def _kind_of(self, targets):
@@ -2933,8 +3014,15 @@ class Server:
                     json.dumps(':'.join(hosts)), task))
             vf = os.path.join(d, 'vars.yml')
             write_vars(vf, 'change')
-            doc, err, rc = run_playbook(self.cfg, pb, vf, timeout=120)
-            shutil.rmtree(d, ignore_errors=True)
+            try:
+                job_cfg = copy(self.cfg)
+                captured = os.path.join(self.cfg.jobs, job_id, 'inventory.yml')
+                if os.path.isfile(captured):
+                    job_cfg.inventory = captured
+                    check_inventory(job_cfg)
+                doc, err, rc = run_playbook(job_cfg, pb, vf, timeout=120)
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
             self.audit.write('job', summary='%s %s on %s' % (action, job_id, ','.join(hosts)))
             if doc is None:
                 raise ToolError(err[-1500:])

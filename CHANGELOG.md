@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.2 — 2026-11-30
+
 - **One approval for sequential Linux runs:** `plan` and `apply` accept an optional `approval_limit` covering the
   fixed set of eligible hosts. Each apply still has one target and its own dry run, rollback guard and fresh
   connection. The reusable approval binds the host set and the supplied guard options.

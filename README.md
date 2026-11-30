@@ -4,7 +4,7 @@
 
 **Run approved Ansible changes from Claude or Codex under a rollback timer.**
 
-![Status](https://img.shields.io/badge/status-0.3%20preview-d29922)
+![Status](https://img.shields.io/badge/status-0.4%20preview-d29922)
 ![Ansible](https://img.shields.io/badge/ansible--core-2.17%2B-EE0000)
 [![Galaxy](https://img.shields.io/badge/galaxy-mureev.confirmed-EE0000?logo=ansible&logoColor=white)](https://galaxy.ansible.com/ui/repo/published/mureev/confirmed/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)

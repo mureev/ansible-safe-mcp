@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-11-30
 
 - Linux apply refuses tag filters that would suppress the rollback guard. Confirmation requires a successful
   connection reset when fresh verification is enabled.
@@ -20,6 +20,8 @@
 - Desktop clients serialize writes to shared inventory, audit and approval state.
 - Installer updates preserve the Codex project's existing path and redaction domains unless explicitly overridden.
   The copy check ignores tests and caches omitted from the installation.
+- On macOS, the installer checks a staged app before atomically replacing the installed copy and leaves a
+  previous copy available. It reuses a supported Ansible environment.
 - Added offline CI on Ubuntu and macOS.
 
 ## 0.3.2 — 2026-11-30

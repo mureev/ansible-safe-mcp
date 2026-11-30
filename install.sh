@@ -220,23 +220,60 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 framework "$VENV/bin/python" && warn "this Python is a framework build: allow \"Python\" in System Settings > Privacy & Security > Local Network, or install uv and run this again"
 ok "Python: $("$VENV/bin/python" -c 'import platform,sys; print(platform.python_version(), sys.base_prefix)')"
-if [ -n "$UV" ]; then "$UV" pip install -q --python "$VENV/bin/python" "ansible-core>=2.17,<2.24"
-else "$VENV/bin/python" -m pip install -q --upgrade pip >/dev/null; "$VENV/bin/python" -m pip install -q "ansible-core>=2.17,<2.24"; fi
+if ! "$VENV/bin/python" -I -c 'from ansible.release import __version__ as v
+import sys
+sys.exit(0 if (2,17) <= tuple(map(int, v.split(".")[:2])) < (2,24) else 1)' 2>/dev/null; then
+  if [ -n "$UV" ]; then "$UV" pip install -q --python "$VENV/bin/python" "ansible-core>=2.17,<2.24"
+  else "$VENV/bin/python" -m pip install -q "ansible-core>=2.17,<2.24"; fi
+fi
 ok "$("$VENV/bin/ansible-playbook" --version | head -1)"
 
-[ -d "$APP" ] && chmod -R u+w "$APP" && rm -rf "$APP"
-mkdir -p "$APP"
-cp -R "$HERE/server" "$HERE/collections" "$HERE/LICENSE" "$APP/"
-find "$APP" -name '__pycache__' -prune -exec rm -rf {} +
-rm -rf "$APP/collections/ansible_collections/mureev/confirmed/tests"
-chmod -R a-w "$APP"
-ok "installed a read-only copy at $APP"
+stage=$(mktemp -d "$DEST/.app-stage.XXXXXXXX")
+new_app="$DEST/.app-new.${stage##*.}"
+trap 'chmod -R u+w "$new_app" 2>/dev/null || true; rm -rf "$new_app" "$stage"' EXIT
+mkdir "$new_app"
+cp -R "$HERE/server" "$HERE/collections" "$HERE/LICENSE" "$new_app/"
+find "$new_app" -name '__pycache__' -prune -exec rm -rf {} +
+rm -rf "$new_app/collections/ansible_collections/mureev/confirmed/tests"
+chmod -R a-w "$new_app"
 
 reply="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install"}}}' \
-  | ASM_PROJECT="$PROJECT" ASM_COLLECTIONS="$APP/collections" ASM_ANSIBLE_BIN="$VENV/bin" \
-    "$VENV/bin/python" -I -B "$APP/server/ansible_safe_mcp.py" 2>&1 | head -1)"
+  | ASM_PROJECT="$stage/project" ASM_STATE="$stage/state" ASM_COLLECTIONS="$new_app/collections" \
+    ASM_ANSIBLE_BIN="$VENV/bin" "$VENV/bin/python" -I -B "$new_app/server/ansible_safe_mcp.py" 2>&1 | head -1)"
 case "$reply" in *'"ansible-safe-mcp"'*) ok "the server answers the MCP handshake" ;;
   *) die "the server did not answer: $reply" ;; esac
+
+previous="$DEST/app.previous.${stage##*.}"
+"$VENV/bin/python" -I - "$new_app" "$APP" "$previous" <<'PY'
+import ctypes
+import os
+import sys
+
+staged, active, previous = sys.argv[1:]
+if not os.path.lexists(active):
+    os.rename(staged, active)
+    sys.exit(0)
+
+rename_swap = ctypes.CDLL(None, use_errno=True).renamex_np
+rename_swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+rename_swap.restype = ctypes.c_int
+
+def exchange():
+    if rename_swap(os.fsencode(staged), os.fsencode(active), 2) != 0:  # Darwin RENAME_SWAP
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+exchange()
+try:
+    os.rename(staged, previous)
+except OSError:
+    exchange()
+    raise
+PY
+ok "installed a read-only copy at $APP"
+[ ! -d "$previous" ] || ok "previous app retained at $previous"
+rm -rf "$stage"
+trap - EXIT
 
 quit_claude
 backup_cfg

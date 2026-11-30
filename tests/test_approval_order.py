@@ -75,6 +75,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.run_flow()
         self.assertEqual(self.order, ["approve", "plan", "run"])
         self.server._finish.assert_called_once()
+        self.assertFalse(any("pid" in call.kwargs for call in self.server._set.call_args_list))
 
     def test_declining_skips_the_remote_dry_run(self):
         self.server._approve.side_effect = None

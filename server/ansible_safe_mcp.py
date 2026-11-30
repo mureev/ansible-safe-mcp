@@ -2193,7 +2193,7 @@ class Server:
                                     stdout=open(os.path.join(jd, 'stdout.log'), 'w'),
                                     stderr=open(os.path.join(jd, 'stderr.log'), 'w'),
                                     stdin=subprocess.DEVNULL, start_new_session=True)
-            self._set(job_id, pid=proc.pid)
+            # The server still owns the job while it reads the result and handles a failed apply.
             self._finish(job_id, proc)
         except Exception as e:
             self._set(job_id, status='failed', error='%s: %s' % (type(e).__name__, e))

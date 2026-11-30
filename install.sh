@@ -18,8 +18,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DEST="$HOME/.config/claude-mcp/ansible-safe-mcp"
 APP="$DEST/app"
 VENV="$DEST/venv"
-# the project and masking settings: from the environment, else what the Claude entry already has, else defaults
-PROJECT="${ASM_PROJECT:-}"
+# For each client, explicit settings take precedence over that client's existing settings.
+PROJECT_OVERRIDE="${ASM_PROJECT:-}"
+PROJECT="$PROJECT_OVERRIDE"
 CFG="${CLAUDE_CONFIG:-$HOME/Library/Application Support/Claude/claude_desktop_config.json}"
 if [ -z "$PROJECT" ]; then
   PROJECT=$(CFG="$CFG" /usr/bin/python3 -I -c 'import json,os
@@ -110,7 +111,8 @@ codex_wanted() { [ "${ASM_CODEX:-}" = 1 ] || [ -d "${CODEX_HOME:-$HOME/.codex}" 
 edit_codex() {  # edit_codex set|remove
   [ "$1" = remove ] && [ ! -f "$CODEX_CFG" ] && return 0
   mkdir -p "$(dirname "$CODEX_CFG")"
-  CODEX_CFG="$CODEX_CFG" ACTION="$1" APP="$APP" VENV="$VENV" PROJECT="$PROJECT" "$VENV/bin/python" -I - <<'PY'
+  CODEX_CFG="$CODEX_CFG" ACTION="$1" APP="$APP" VENV="$VENV" PROJECT="$PROJECT" \
+    PROJECT_OVERRIDE="${PROJECT_OVERRIDE:-}" "$VENV/bin/python" -I - <<'PY'
 import os, re, tomllib
 p, act = os.environ["CODEX_CFG"], os.environ["ACTION"]
 old = open(p).read() if os.path.exists(p) else ""
@@ -128,10 +130,13 @@ text = "".join(out).rstrip() + "\n"
 if act == "set":
     def q(v):
         return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    env = {"ASM_PROJECT": os.environ["PROJECT"], "ASM_COLLECTIONS": os.environ["APP"] + "/collections",
+    previous = before.get("mcp_servers", {}).get("ansible-safe", {}).get("env", {})
+    project = os.environ.get("PROJECT_OVERRIDE") or previous.get("ASM_PROJECT") or os.environ["PROJECT"]
+    env = {"ASM_PROJECT": project, "ASM_COLLECTIONS": os.environ["APP"] + "/collections",
            "ASM_ANSIBLE_BIN": os.environ["VENV"] + "/bin"}
-    if os.environ.get("ASM_MASK_DOMAINS"):
-        env["ASM_MASK_DOMAINS"] = os.environ["ASM_MASK_DOMAINS"]
+    masks = os.environ.get("ASM_MASK_DOMAINS") or previous.get("ASM_MASK_DOMAINS")
+    if masks:
+        env["ASM_MASK_DOMAINS"] = masks
     text += ("\n# ansible-safe-mcp (written by its install.sh)\n[mcp_servers.ansible-safe]\n"
              "command = %s\nargs = [\"-I\", \"-B\", %s]\n"
              "startup_timeout_sec = 30\ntool_timeout_sec = 120\n\n[mcp_servers.ansible-safe.env]\n"
@@ -158,14 +163,19 @@ backup_cfg() {
   fi
 }
 
+matches_install_copy() {
+  cmp -s "$HERE/LICENSE" "$APP/LICENSE" &&
+    diff -rq -x '__pycache__' "$HERE/server" "$APP/server" >/dev/null 2>&1 &&
+    diff -rq -x '__pycache__' -x tests "$HERE/collections" "$APP/collections" >/dev/null 2>&1
+}
+
 if [ "$MODE" = check ]; then
   say "ansible-safe-mcp: what is installed"
   PY="$(find_python || true)"; [ -n "$PY" ] && ok "Python 3.10+: $PY" || warn "no Python 3.10+ (brew install python@3.12)"
   [ -x "$VENV/bin/ansible-playbook" ] && ok "venv: $("$VENV/bin/ansible-playbook" --version | head -1)" \
     || warn "no venv yet at $VENV"
   if [ -d "$APP" ]; then
-    if diff -rq "$HERE/server" "$APP/server" >/dev/null 2>&1 && diff -rq "$HERE/collections" "$APP/collections" \
-         >/dev/null 2>&1; then ok "installed copy matches this folder"; else warn "installed copy differs from this folder"; fi
+    if matches_install_copy; then ok "installed copy matches this folder"; else warn "installed copy differs from this folder"; fi
   else warn "not installed ($APP missing)"; fi
   /usr/bin/python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])).get("mcpServers",{}); print("  \033[32m✓\033[0m Claude entry present" if "ansible-safe" in s else "  \033[33m!\033[0m no Claude entry")' "$CFG" 2>/dev/null || warn "no Claude config"
   grep -q '^\[mcp_servers.ansible-safe\]' "$CODEX_CFG" 2>/dev/null && ok "Codex entry present ($CODEX_CFG)" || ok "no Codex entry"

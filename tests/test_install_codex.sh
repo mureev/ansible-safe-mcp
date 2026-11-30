@@ -16,6 +16,7 @@ command = "/old/python"
 
 [mcp_servers.ansible-safe.env]
 ASM_PROJECT = "/old"
+ASM_MASK_DOMAINS = "old.example"
 
 [profiles.fast]
 model = "o4"
@@ -23,6 +24,18 @@ TOML
 ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; exit 1; }
 eval "$(sed -n '/^CODEX_CFG=/,/^backup_cfg() {/p' "$here/install.sh" | sed '$d')"
 CODEX_CFG="$t/config.toml" APP=/app VENV="$t/venv" PROJECT='/Users/x/my "repo"/ansible'
+PROJECT_OVERRIDE=""
+unset ASM_MASK_DOMAINS
+edit_codex set >/dev/null
+python3 - "$t/config.toml" <<'PY' || bad "set: existing settings"
+import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+env = d["mcp_servers"]["ansible-safe"]["env"]
+assert env["ASM_PROJECT"] == "/old" and env["ASM_MASK_DOMAINS"] == "old.example", env
+PY
+ok "update without overrides keeps the Codex project and mask"
+
+PROJECT_OVERRIDE="$PROJECT"
 export ASM_MASK_DOMAINS=example.org
 edit_codex set >/dev/null
 python3 - "$t/config.toml" <<'PY' || bad "set: content"
@@ -39,4 +52,30 @@ ok "set: our entry written, the rest kept"
 edit_codex remove >/dev/null
 grep -q 'ansible-safe' "$t/config.toml" && bad "remove left something" || ok "remove: our tables gone"
 grep -q 'gh-mcp' "$t/config.toml" && grep -q 'profiles.fast' "$t/config.toml" && ok "remove: the rest kept" || bad "remove lost other tables"
+PROJECT_OVERRIDE=""
+unset ASM_MASK_DOMAINS
+edit_codex set >/dev/null
+python3 - "$t/config.toml" <<'PY' || bad "set: defaults"
+import sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+env = d["mcp_servers"]["ansible-safe"]["env"]
+assert env["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and "ASM_MASK_DOMAINS" not in env, env
+PY
+ok "new entry uses the installer fallback project"
+
+eval "$(sed -n '/^matches_install_copy() {/,/^}/p' "$here/install.sh")"
+HERE="$t/source" APP="$t/installed"
+mkdir -p "$HERE/server/__pycache__" "$HERE/collections/example/tests" "$APP/server" "$APP/collections/example"
+printf 'test license\n' > "$HERE/LICENSE"
+printf 'test entry point\n' > "$HERE/server/main.py"
+printf 'test collection module\n' > "$HERE/collections/example/module.py"
+touch "$HERE/server/__pycache__/main.pyc" "$HERE/collections/example/tests/test_module.py"
+cp "$HERE/LICENSE" "$APP/LICENSE"
+cp "$HERE/server/main.py" "$APP/server/main.py"
+cp "$HERE/collections/example/module.py" "$APP/collections/example/module.py"
+matches_install_copy || bad "check: omitted cache and tests reported as drift"
+ok "check ignores the excluded cache and collection tests"
+printf 'changed collection module\n' > "$APP/collections/example/module.py"
+matches_install_copy && bad "check: changed collection module not detected"
+ok "check detects changed installed content"
 echo "install codex: all passed"

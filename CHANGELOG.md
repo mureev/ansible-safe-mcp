@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Linux apply refuses tag filters that would suppress the rollback guard. Confirmation requires a successful
+  connection reset when fresh verification is enabled.
+- All apply approvals bind target connection records, checks, rollback paths and services. Approval fingerprints
+  include imported playbooks. Imports must use static paths.
+- Linux guard transitions are serialized on systemd hosts. Extending an MCP job requires a matching guard ID.
+  If rescheduling fails, the guard attempts to restore the snapshot.
+- Desktop clients serialize writes to shared inventory, audit and approval state.
+- Installer updates preserve the Codex project's existing path and redaction domains unless explicitly overridden.
+  The copy check ignores tests and caches omitted from the installation.
+- Added offline CI on Ubuntu and macOS.
+
 ## 0.3.2 — 2026-11-30
 
 - **One approval for sequential Linux runs:** `plan` and `apply` accept an optional `approval_limit` covering the

@@ -46,6 +46,10 @@ verify each job before starting the next. Keep `approval_limit`, checks, extra r
 when planning and applying so each one-host run uses the same approval. Changing the playbook version or scope
 requires a new approval.
 
+Checks, extra rollback paths and restart services are part of the approval for every apply. Pass the same values
+to plan and apply. Static `import_playbook` dependencies are included in the fingerprint. Linux tag exclusions
+that would suppress the rollback guard are refused.
+
 The timer runs on the target, against the target's own clock. If Claude's session ends, your laptop sleeps, or the
 change kills SSH, the host still undoes the change. Arming is checked before anything is applied: no armed timer, no
 change.

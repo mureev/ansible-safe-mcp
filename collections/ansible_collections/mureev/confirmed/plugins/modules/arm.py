@@ -45,7 +45,8 @@ options:
     type: path
     default: /var/lib/ansible-confirmed
 notes:
-  - Needs root (C(become)). Check mode reports what it would arm and arms nothing.
+  - Needs root (C(become)). Systemd hosts also need C(flock) to serialize guard transitions.
+    Check mode reports what it would arm and arms nothing.
   - A revert restores files and firewall rules. It can't bring back deleted data outside O(paths), undo calls to
     other systems, or downgrade packages.
 author: Constantine Mureev (@mureev)
@@ -94,6 +95,8 @@ survives_reboot:
 '''
 
 import os
+import shutil
+import tempfile
 import uuid
 
 from ansible.module_utils.basic import AnsibleModule
@@ -136,16 +139,17 @@ def main():
                          msg='would arm %s for %ds over %d paths' % (cid, secs, len(paths)))
 
     os.makedirs(sd, mode=0o755, exist_ok=True)
-    req = os.path.join(sd, 'req.' + cid)
-    os.makedirs(req, mode=0o700, exist_ok=True)
-    with open(os.path.join(req, 'paths'), 'w') as f:
-        f.write(''.join(x + '\n' for x in paths))
-    with open(os.path.join(req, 'services'), 'w') as f:
-        f.write(''.join(x + '\n' for x in p['services']))
-    with open(os.path.join(req, 'firewall'), 'w') as f:
-        f.write('1\n' if p['firewall'] else '0\n')
-
-    rc, data, out, err = guard.run(module, sd, 'arm', cid, secs, req)
+    req = tempfile.mkdtemp(prefix='req.', dir=sd)
+    try:
+        with open(os.path.join(req, 'paths'), 'w') as f:
+            f.write(''.join(x + '\n' for x in paths))
+        with open(os.path.join(req, 'services'), 'w') as f:
+            f.write(''.join(x + '\n' for x in p['services']))
+        with open(os.path.join(req, 'firewall'), 'w') as f:
+            f.write('1\n' if p['firewall'] else '0\n')
+        rc, data, out, err = guard.run(module, sd, 'arm', cid, secs, req)
+    finally:
+        shutil.rmtree(req, ignore_errors=True)
     if rc != 0 or data.get('state') != 'armed':
         module.fail_json(msg='not armed: %s' % (data.get('error') or err.strip() or out.strip()), id=cid, rc=rc)
     data['survives_reboot'] = data.get('backend') == 'systemd'

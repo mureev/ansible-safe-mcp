@@ -70,8 +70,12 @@ class ActionModule(ActionBase):
         if args.get('fresh_connection', True):
             try:
                 self._connection.reset()
-            except Exception as e:  # a connection that can't reset still gets the ping below
+            except Exception as e:
                 self._display.vvv('confirm: reset failed: %s' % e)
+                result.update(failed=True, confirmed=False, deadline_iso=deadline,
+                              msg='NOT CONFIRMED: the SSH connection could not be reset. '
+                                  'The host will undo change %s at %s.' % (st.get('id'), deadline))
+                return result
         try:
             ping = self._module('ansible.builtin.ping', {}, task_vars)
         except (AnsibleConnectionFailure, AnsibleError) as e:

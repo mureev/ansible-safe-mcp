@@ -12,6 +12,9 @@ description:
     themselves (a service warming up, a slow reboot).
 version_added: 0.1.0
 options:
+  id:
+    description: Extend only if this change is the one currently armed.
+    type: str
   window:
     description: New time left, from now. Seconds, or C(90s), C(10m), C(1h).
     type: raw
@@ -25,6 +28,7 @@ author: Constantine Mureev (@mureev)
 
 EXAMPLES = r'''
 - mureev.confirmed.extend:
+    id: rollout-17
     window: 20m
 '''
 
@@ -41,7 +45,8 @@ from ansible_collections.mureev.confirmed.plugins.module_utils import guard
 
 def main():
     module = AnsibleModule(
-        argument_spec=dict(window=dict(type='raw', required=True),
+        argument_spec=dict(id=dict(type='str'),
+                           window=dict(type='raw', required=True),
                            state_dir=dict(type='path', default=guard.DEFAULT_DIR)),
         supports_check_mode=True,
     )
@@ -51,7 +56,7 @@ def main():
         module.fail_json(msg=str(e))
     if module.check_mode:
         module.exit_json(changed=True, msg='would extend to %ds' % secs)
-    rc, data, out, err = guard.run(module, module.params['state_dir'], 'extend', secs)
+    rc, data, out, err = guard.run(module, module.params['state_dir'], 'extend', secs, module.params['id'] or '')
     if rc != 0:
         module.fail_json(msg=data.get('error') or err.strip() or out.strip())
     module.exit_json(changed=True, **data)

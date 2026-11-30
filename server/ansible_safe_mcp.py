@@ -11,7 +11,9 @@ Needs Python 3.10+ with ansible-core 2.17+ (and PyYAML, which ansible-core bring
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import difflib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -97,8 +99,9 @@ class Config:
         os.chmod(self.state, 0o700)
         for d in ('inventory', 'playbooks', 'roles', 'oneoffs', 'checks'):
             os.makedirs(os.path.join(self.project, d), exist_ok=True)
-        if not os.path.exists(self.inventory):
-            save_inventory(self, {'all': {'hosts': {}, 'children': {}}})
+        with state_lock(os.path.join(self.state, 'inventory')):
+            if not os.path.exists(self.inventory):
+                save_inventory(self, {'all': {'hosts': {}, 'children': {}}})
         if not os.path.exists(self.known_hosts):
             open(self.known_hosts, 'a').close()
             os.chmod(self.known_hosts, 0o600)
@@ -139,13 +142,21 @@ ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o BatchMode=yes -o UserK
                 subprocess.run(['git', 'init', '-q'], cwd=self.project, capture_output=True)
 
 
+@contextmanager
+def state_lock(path):
+    """Serialize state updates across desktop clients with separate processes."""
+    with os.fdopen(os.open(path + '.lock', os.O_CREAT | os.O_RDWR, 0o600), 'rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 class Audit:
     """Append-only, hash-chained log: each line carries the hash of the one before it."""
 
     def __init__(self, cfg):
         self.path = os.path.join(cfg.state, 'audit.jsonl')
-        self.lock = threading.Lock()
-        self.prev = '0' * 64
+
+    def _last_hash(self):
         try:
             with open(self.path, 'rb') as f:
                 f.seek(0, 2)
@@ -153,17 +164,17 @@ class Audit:
                 f.seek(max(0, size - 65536))
                 tail = f.read().decode('utf-8', 'replace').strip().splitlines()
             if tail:
-                self.prev = json.loads(tail[-1]).get('hash', self.prev)
-        except (OSError, ValueError):
+                return json.loads(tail[-1])['hash']
+        except (FileNotFoundError, KeyError, ValueError):
             pass
+        return '0' * 64
 
     def write(self, tool, **fields):
-        with self.lock:
+        with state_lock(self.path):
             rec = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'tool': tool, **fields,
-                   'prev': self.prev}
+                   'prev': self._last_hash()}
             rec['hash'] = hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode()).hexdigest()
-            self.prev = rec['hash']
-            with open(self.path, 'a') as f:
+            with os.fdopen(os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), 'a') as f:
                 f.write(json.dumps(rec, default=str) + '\n')
             os.chmod(self.path, 0o600)
 
@@ -184,9 +195,6 @@ class Audit:
 
 
 # ------------------------------------------------------------------------------------------------ inventory
-
-INVENTORY_LOCK = threading.RLock()
-
 
 def load_inventory(cfg):
     try:
@@ -465,14 +473,15 @@ class Approvals:
         return bool(e) and hmac.compare_digest(e.get('mac', ''), self._mac(h, playbook, targets))
 
     def add(self, h, playbook, targets):
-        data = self._load()
-        data[h] = {'playbook': playbook, 'targets': sorted(targets), 'mac': self._mac(h, playbook, targets),
-                   'approved_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
-        tmp = self.path + '.new'
-        with open(tmp, 'w') as f:
-            json.dump(data, f, indent=1)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        with state_lock(self.path):
+            data = self._load()
+            data[h] = {'playbook': playbook, 'targets': sorted(targets), 'mac': self._mac(h, playbook, targets),
+                       'approved_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+            tmp = self.path + '.new'
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w') as f:
+                json.dump(data, f, indent=1)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
 
     def count(self, prefix=None):
         data = self._load()
@@ -530,10 +539,50 @@ def playbook_path(cfg, rel):
 HASH_SKIP_DIRS = {'.git', 'checks', 'oneoffs', 'playbooks', '__pycache__', 'docs'}
 
 
+def imported_playbooks(project, entry):
+    """Resolve static import_playbook dependencies, including siblings excluded from the broad tree hash."""
+    root = os.path.realpath(project)
+    entry = os.path.realpath(os.path.join(root, entry))
+    files = {}
+    pending = [entry]
+    while pending:
+        path = pending.pop()
+        if path in files:
+            continue
+        rel = os.path.relpath(path, root)
+        try:
+            with open(path, 'rb') as fp:
+                data = fp.read()
+            docs = yaml.load(data, Loader=lint.Loader)
+        except (OSError, yaml.YAMLError) as e:
+            raise ToolError('cannot read approved playbook dependency %s: %s' % (rel, str(e).splitlines()[0])) from e
+        files[path] = data
+        for play in docs if isinstance(docs, list) else ():
+            if not isinstance(play, dict):
+                continue
+            for action, value in play.items():
+                if str(action).rsplit('.', 1)[-1] != 'import_playbook':
+                    continue
+                if not isinstance(value, str) or not value.endswith(('.yml', '.yaml')) or os.path.isabs(value) or (
+                    any(token in value for token in ('{{', '{%', '{#', '\n', '\\')) or '..' in value.split('/')
+                ):
+                    raise ToolError('%s: import_playbook must name a static project-relative YAML file' % rel)
+                source = os.path.normpath(os.path.join(os.path.dirname(path), value))
+                dependency = os.path.realpath(source)
+                if source != dependency or os.path.commonpath([root, dependency]) != root:
+                    raise ToolError('%s: import_playbook must point directly to a file inside the project' % rel)
+                pending.append(dependency)
+        if path != entry:
+            findings = lint.lint_yaml_text(data.decode('utf-8'), rel)
+            if findings:
+                raise ToolError('Lint refuses an imported playbook:\n' + lint.format_findings(findings))
+    return sorted((os.path.relpath(path, root), data) for path, data in files.items() if path != entry)
+
+
 def version_hash(cfg, rel, targets, tags=(), *, approval_options=None):
     """What an approval binds to: this playbook, everything in the project it can pull in (roles, files,
-    templates, vars, inventory group_vars/host_vars), the tags and the hosts. Not sibling playbooks or one-offs.
-    Scoped approvals also bind the guard options and the scoped inventory records supplied by the caller."""
+    templates, vars, inventory group_vars/host_vars), the tags and the hosts. Only imported siblings are bound.
+    Apply approvals also bind the guard options and the target inventory records."""
     h = hashlib.sha256()
 
     def add(label, data):
@@ -541,6 +590,8 @@ def version_hash(cfg, rel, targets, tags=(), *, approval_options=None):
 
     with open(os.path.join(cfg.project, rel), 'rb') as f:
         add('playbook:' + rel, f.read())
+    for dependency, data in imported_playbooks(cfg.project, rel):
+        add('import:' + dependency, data)
     top = os.path.dirname(rel)
     # the playbook's own folder: its subfolders (group_vars, templates, files next to it), not sibling playbooks
     for dirpath, dirnames, filenames in os.walk(os.path.join(cfg.project, top)):
@@ -1188,9 +1239,11 @@ class Server:
         if action == 'remove':
             if name not in hs:
                 raise ToolError('no host %s' % name)
-            with INVENTORY_LOCK:
+            with state_lock(os.path.join(self.cfg.state, 'inventory')):
                 inv = load_inventory(self.cfg)
-                inv['all']['hosts'].pop(name, None)
+                if name not in inv['all']['hosts']:
+                    raise ToolError('no host %s' % name)
+                inv['all']['hosts'].pop(name)
                 for g in inv['all']['children'].values():
                     ((g or {}).get('hosts') or {}).pop(name, None)
                 save_inventory(self.cfg, inv)
@@ -1206,8 +1259,10 @@ class Server:
                 raise ToolError('no host %s' % name)
             if not NAME_RE.match(new) or new in ('localhost', 'all', 'ungrouped') or new in KINDS:
                 raise ToolError('new_name: letters, digits, . _ -; not localhost/all or a kind name')
-            with INVENTORY_LOCK:
+            with state_lock(os.path.join(self.cfg.state, 'inventory')):
                 inv = load_inventory(self.cfg)
+                if name not in inv['all']['hosts']:
+                    raise ToolError('no host %s' % name)
                 if new in inv['all']['hosts']:
                     raise ToolError('%s is already in the inventory' % new)
                 inv['all']['hosts'][new] = inv['all']['hosts'].pop(name)
@@ -1382,7 +1437,7 @@ class Server:
             entry['ansible_network_os'] = 'community.routeros.routeros'
             entry['ansible_ssh_use_tty'] = False
         # re-read under the lock: another add may have finished while this one waited for the user
-        with INVENTORY_LOCK:
+        with state_lock(os.path.join(self.cfg.state, 'inventory')):
             inv = load_inventory(self.cfg)
             inv['all']['hosts'][name] = entry
             for g in [kind] + list(groups):
@@ -1898,6 +1953,7 @@ class Server:
         if findings:
             raise ToolError('Lint refuses the project, so nothing runs:\n' + lint.format_findings(findings))
         check_inventory(self.cfg)
+        imported_playbooks(self.cfg.project, rel)
         limit = a.get('limit') or ''
         if limit and (not PATTERN_RE.match(limit) or re.search(r'localhost|127\.|::1', limit)):
             raise ToolError('limit: an Ansible host pattern from the inventory')
@@ -1922,6 +1978,8 @@ class Server:
             vals = [str(x).strip() for x in vals if str(x).strip()]
             if not vals or not all(re.match(r'^[A-Za-z0-9_-]{1,60}$', x) for x in vals) or len(vals) > 20:
                 raise ToolError('%s: tag names (letters, digits, _ -)' % key)
+            if key == 'skip_tags' and {'always', 'tagged'}.intersection(vals):
+                raise ToolError('skip_tags may not exclude the rollback guard')
             tag_args += [flag, ','.join(vals)]
         if tag_args and any(hs[t].get('asm_kind', 'linux') != 'linux' for t in targets):
             raise ToolError('tags work on Linux hosts (Ansible runs the play there); the other kinds run commands')
@@ -1942,17 +2000,19 @@ class Server:
 
     def _approval_scope(self, a, path, targets):
         limit = a.get('approval_limit')
-        if limit is None:
-            return targets, {}
-        if not isinstance(limit, str) or not PATTERN_RE.fullmatch(limit) or re.search(r'localhost|127\.|::1', limit):
-            raise ToolError('approval_limit: a host pattern from the inventory')
-        if len(targets) != 1:
-            raise ToolError('approval_limit requires a single host in limit; apply one host at a time')
-        scope = list_targets(self.cfg, path, limit)
         inventory = hosts_of(load_inventory(self.cfg))
-        if targets[0] not in scope or any(
-                h not in inventory or inventory[h].get('asm_kind', 'linux') != 'linux' for h in scope):
-            raise ToolError('approval_limit must cover the selected host and only Linux playbook targets')
+        scope = targets
+        if limit is not None:
+            if not isinstance(limit, str) or not PATTERN_RE.fullmatch(limit) or re.search(r'localhost|127\.|::1', limit):
+                raise ToolError('approval_limit: a host pattern from the inventory')
+            if len(targets) != 1:
+                raise ToolError('approval_limit requires a single host in limit; apply one host at a time')
+            scope = list_targets(self.cfg, path, limit)
+            if targets[0] not in scope or any(
+                    h not in inventory or inventory[h].get('asm_kind', 'linux') != 'linux' for h in scope):
+                raise ToolError('approval_limit must cover the selected host and only Linux playbook targets')
+        if any(h not in inventory for h in scope):
+            raise ToolError('target inventory changed; resolve the hosts again')
         options = {'checks': a.get('checks') or ['ssh'], 'paths': a.get('paths') or [],
                    'services': a.get('services') or [], 'inventory': {h: inventory[h] for h in scope}}
         return scope, {'approval_options': options}
@@ -2002,8 +2062,8 @@ class Server:
         kind = self._kind_of(targets)
         approval_targets, hash_options = self._approval_scope(a, path, targets)
         if kind in SERVER_GUARDED:
-            h = version_hash(self.cfg, rel, targets)
-            approved = self.approvals.approved(h, rel, targets)
+            h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
+            approved = self.approvals.approved(h, rel, approval_targets)
             self.audit.write('plan', summary='%s on %s' % (rel, ','.join(targets)), version=h[:12])
             return '%s on %s\nversion %s: %s\n\n%s' % (
                 rel, ', '.join(targets), h[:12],
@@ -2016,7 +2076,8 @@ class Server:
         approved = self.approvals.approved(h, rel, approval_targets)
         self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
                                                          if tag_args else ''), version=h[:12])
-        scope = '\napproval also covers one-host runs on: %s' % ', '.join(approval_targets) if hash_options else ''
+        scope = ('\napproval also covers one-host runs on: %s' % ', '.join(approval_targets)
+                 if a.get('approval_limit') is not None else '')
         return '%s on %s%s\nversion %s: %s%s\n\n%s' % (
             rel, ', '.join(targets), (' (%s)' % ' '.join(tag_args)) if tag_args else '', h[:12],
             'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user', scope,
@@ -2104,7 +2165,7 @@ class Server:
                 preview = ('The remote dry run will run after approval to check the change and discover rollback '
                            'paths. Use the Plan tool first if you want to review its diff before approving.')
             details = [why] if why else []
-            if hash_options:
+            if approval_targets != targets:
                 details.insert(0, 'This run changes only %s. This approval also allows future one-host runs '
                                   'on the listed hosts.' % targets[0])
             for label, values in (('Tags', tags), ('Checks', checks), ('Extra rollback paths', extra_paths),
@@ -2616,8 +2677,8 @@ class Server:
                 and job['pid'] != os.getpid() and (stale or not pid_alive(job['pid'])):
             job.update(status='interrupted', finished=time.time(),
                        detail='the server that ran this job stopped (restart or the app quit) before it finished. '
-                              'Nothing was confirmed: an armed host restores itself at its deadline. '
-                              'Check with look(read="guard").')
+                              'Check the host outcome with look(read="guard"). An armed guard attempts '
+                              'rollback at its deadline.')
             self._save_job(job)
         return job
 
@@ -2736,7 +2797,7 @@ class Server:
         words = {
             'confirmed': 'CONFIRMED: changed, checked over a fresh connection, kept',
             'not-confirmed': 'NOT CONFIRMED: the host will undo the change by itself',
-            'reverted-now': 'REVERTED: the change failed or a check failed, and the host was put back now',
+            'reverted-now': 'REVERTED: restored the rollback snapshot after the change or a check failed',
             'reverted-by-host': 'REVERTED BY THE HOST: the window ran out before the change was confirmed',
             'not-armed': 'NOT ARMED: nothing was changed',
             'lost': 'SESSION LOST: the router undoes the change by itself',
@@ -2851,12 +2912,20 @@ class Server:
                     secs = parse_window(a.get('window', '10m'))
                 except ValueError as e:
                     raise ToolError(str(e))
-                task = '    - mureev.confirmed.extend:\n        window: %d\n' % secs
+                task = '    - mureev.confirmed.extend:\n        window: %d\n        id: %s\n' % (
+                    secs, json.dumps(job_id))
             else:
                 task = ('    - mureev.confirmed.revert:\n        id: %s\n        why: "reverted on request"\n' %
                         json.dumps(job_id))
-            hosts = [h for h, r in (job.get('results') or {h: {} for h in job['targets']}).items()
-                     if r.get('outcome') in (None, 'armed', 'not-confirmed', 'unknown')] or job['targets']
+            if 'results' in job:
+                hosts = [h for h, r in job['results'].items()
+                         if r.get('outcome') in ('armed', 'not-confirmed', 'unknown')]
+            elif job['status'] in ('running', 'interrupted', 'failed'):
+                hosts = job['targets']
+            else:
+                hosts = []
+            if not hosts:
+                raise ToolError('no unconfirmed hosts for this job')
             d = scratch(self.cfg, action)
             pb = os.path.join(d, 'x.yml')
             with open(pb, 'w') as f:

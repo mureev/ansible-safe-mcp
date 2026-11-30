@@ -7,9 +7,13 @@
       register: second
       ignore_errors: true
     - ansible.builtin.assert: {that: [second is failed, "'another change is armed' in second.msg"]}
-    - mureev.confirmed.extend: {window: 120s}
+    - mureev.confirmed.extend: {id: d2, window: 120s}
+      register: stale
+      ignore_errors: true
+    - ansible.builtin.assert: {that: [stale is failed, "'the armed change is d1, not d2' in stale.msg"]}
+    - mureev.confirmed.extend: {id: d1, window: 120s}
       register: ext
-    - ansible.builtin.assert: {that: [ext.deadline_iso is defined]}
+    - ansible.builtin.assert: {that: [ext.id == 'd1', ext.deadline_iso is defined]}
     - mureev.confirmed.revert: {why: test done}
       register: rv
     - ansible.builtin.assert: {that: [rv.state == 'reverted']}

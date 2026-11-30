@@ -1,5 +1,7 @@
 """Apply asks before remote work and arms the guard only after a successful dry run."""
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import sys
 import tempfile
@@ -138,6 +140,84 @@ class ApprovalOrderTest(unittest.TestCase):
 
             self.assertNotEqual(digest(["ssh"]), digest(["ssh", "service:app"]))
             self.assertNotEqual(digest(["ssh"]), digest(["ssh"], ("web",)))
+
+    def test_ordinary_apply_approval_also_binds_guard_options_and_target(self):
+        self.inventory["web"]["ansible_port"] = 22
+        project = Path(self.server.cfg.project)
+        (project / "playbooks").mkdir()
+        (project / "playbooks/test.yml").write_text("- hosts: web\n")
+        with patch.object(asm, "version_hash", self.real_version_hash):
+            def digest(options):
+                targets, hash_options = self.server._approval_scope(options, "/test.yml", ["web"])
+                return asm.version_hash(self.server.cfg, "playbooks/test.yml", targets, **hash_options)
+
+            baseline = digest({})
+            self.assertEqual(baseline, digest({"checks": ["ssh"], "paths": [], "services": []}))
+            self.assertNotEqual(baseline, digest({"checks": ["service:app"]}))
+            self.assertNotEqual(baseline, digest({"paths": ["/etc/example"]}))
+            self.assertNotEqual(baseline, digest({"services": ["app"]}))
+            self.inventory["web"]["ansible_port"] = 2022
+            self.assertNotEqual(baseline, digest({}))
+
+    def test_approval_covers_transitive_imports_but_not_unrelated_plays(self):
+        directory = Path(self.server.cfg.project) / "playbooks"
+        directory.mkdir()
+        (directory / "test.yml").write_text("- import_playbook: child.yml\n")
+        (directory / "child.yml").write_text("- ansible.builtin.import_playbook: leaf.yml\n")
+        leaf = directory / "leaf.yml"
+        leaf.write_text("- hosts: web\n  name: First version\n")
+        digest = lambda: self.real_version_hash(self.server.cfg, "playbooks/test.yml", ["web"])
+        baseline = digest()
+        (directory / "other.yml").write_text("- hosts: web\n")
+        self.assertEqual(baseline, digest())
+        leaf.write_text("- hosts: web\n  name: Second version\n")
+        self.assertNotEqual(baseline, digest())
+        (directory / "child.yml").write_text('- import_playbook: "{{ selected }}.yml"\n')
+        with self.assertRaisesRegex(asm.ToolError, "static project-relative"):
+            digest()
+
+    def test_tag_filters_cannot_exclude_the_rollback_guard(self):
+        with patch.object(asm, "playbook_path", return_value=("/test.yml", "playbooks/test.yml")), patch.object(
+            asm, "imported_playbooks", return_value=[],
+        ), patch.object(asm, "list_targets", return_value=["web"]):
+            for tag in ("always", "tagged"):
+                with self.subTest(tag=tag), self.assertRaisesRegex(asm.ToolError, "rollback guard"):
+                    self.server._prepare({"playbook": "playbooks/test.yml", "skip_tags": [tag]})
+            args = self.server._prepare({"playbook": "playbooks/test.yml", "skip_tags": ["optional"]})
+            self.assertEqual(args[-1], ["--skip-tags", "optional"])
+
+    def test_separate_audit_writers_share_the_current_chain_head(self):
+        cfg = SimpleNamespace(state=self.server.cfg.project)
+        logs = [asm.Audit(cfg), asm.Audit(cfg)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda index: logs[index % 2].write("plan", summary=str(index)), range(20)))
+        entries = [json.loads(line) for line in Path(logs[0].path).read_text().splitlines()]
+        self.assertEqual(len(entries), 20)
+        self.assertEqual(entries[0]["prev"], "0" * 64)
+        for previous, current in zip(entries, entries[1:]):
+            self.assertEqual(current["prev"], previous["hash"])
+
+    def test_separate_approval_writers_keep_entries_from_both(self):
+        cfg = SimpleNamespace(state=self.server.cfg.project)
+        stores = [asm.Approvals(cfg), asm.Approvals(cfg)]
+        for entry in stores:
+            entry._key = b"fixture-key"
+        playbook = "playbooks/test.yml"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda index: stores[index % 2].add(str(index), playbook, ["web"]), range(20)))
+        for index in range(20):
+            self.assertTrue(stores[0].approved(str(index), playbook, ["web"]))
+
+    def test_done_confirmed_job_cannot_extend_or_revert_other_work(self):
+        self.server._load_job.return_value = {
+            "id": "aabbccdd", "kind": "linux", "status": "done", "targets": ["web"],
+            "results": {"web": {"outcome": "confirmed"}},
+        }
+        with patch.object(asm, "run_playbook") as run:
+            for action in ("extend", "revert"):
+                with self.subTest(action=action), self.assertRaisesRegex(asm.ToolError, "no unconfirmed hosts"):
+                    self.server.t_job({"id": "aabbccdd", "action": action})
+        run.assert_not_called()
 
     def test_snapshot_uses_copy_destinations_instead_of_controller_headers(self):
         for action in ("ansible.builtin.copy", "ansible.builtin.template"):

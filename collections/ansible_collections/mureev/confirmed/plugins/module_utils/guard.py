@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 
 DEFAULT_DIR = '/var/db/ansible-confirmed' if os.uname().sysname == 'Darwin' else '/var/lib/ansible-confirmed'
 MIN_WINDOW = 5
@@ -20,7 +21,7 @@ GUARD_SH = r'''#!/bin/sh
 #   guard.sh arm ID SECONDS REQDIR   snapshot what REQDIR lists, start a revert timer ON THIS HOST
 #   guard.sh confirm [ID]            keep the change: stop the timer, drop the snapshot
 #   guard.sh revert WHY [ID]         put the snapshot back now (the timer runs: revert timeout)
-#   guard.sh extend SECONDS          move the deadline to SECONDS from now
+#   guard.sh extend SECONDS [ID]     move the matching change's deadline to SECONDS from now
 #   guard.sh boot                    after a reboot: revert if the deadline passed, else restart the timer
 #   guard.sh status
 # Output is key=value lines. State lives in $D; the files a non-root reader may see are 0644.
@@ -42,6 +43,16 @@ LABEL=io.github.mureev.confirmed
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 key() { echo "$1" | sed 's|/|_|g'; }
 backend() { cat "$D/backend" 2>/dev/null; }
+
+lock_state() {
+  if ! command -v flock >/dev/null 2>&1; then
+    echo "error=flock is required for state changes on systemd hosts"
+    return 8
+  fi
+  (umask 077; : >> "$D/.lock") && chmod 600 "$D/.lock" || return 8
+  exec 9>> "$D/.lock"
+  flock -x 9 || { echo "error=could not lock the guard state"; return 8; }
+}
 
 write_plist() {
   cat > "$PLIST" <<EOF
@@ -71,6 +82,7 @@ watch() {
 
 schedule() {
   secs=$1
+  timer_id=$2
   if [ "$(backend)" = launchd ]; then
     launchctl bootout "system/$LABEL" 2>/dev/null
     write_plist
@@ -81,7 +93,7 @@ schedule() {
     systemctl stop "$UNIT.timer" "$UNIT.service" 2>/dev/null
     systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null
     systemd-run --quiet --unit="$UNIT" --on-active="$secs" \
-      --description="ansible-confirmed: revert an unconfirmed change" /bin/sh "$D/guard.sh" revert timeout || return 1
+      --description="ansible-confirmed: revert an unconfirmed change" /bin/sh "$D/guard.sh" revert timeout "$timer_id" 9>&- || return 1
     systemctl is-active --quiet "$UNIT.timer"
   else
     # Detached from the SSH session: own session, no inherited descriptors, HUP ignored.
@@ -143,8 +155,8 @@ arm() {
   id=$1; secs=$2; req=$3
   case "$secs" in ''|*[!0-9]*) echo "error=arm needs a number of seconds"; return 2;; esac
   case "$id" in ''|*[!A-Za-z0-9_.-]*) echo "error=bad id"; return 2;; esac
-  if [ -e "$D/armed" ] || [ -e "$D/reverting" ]; then
-    echo "error=another change is armed here ($(cat "$D/armed" "$D/reverting" 2>/dev/null)); confirm or revert it first"
+  if [ -e "$D/armed" ] || [ -e "$D/reverting" ] || [ -e "$D/confirming" ]; then
+    echo "error=another change is armed or completing here ($(cat "$D/armed" "$D/reverting" "$D/confirming" 2>/dev/null)); resolve it first"
     rm -rf "$req"; return 3
   fi
   rm -rf "${D:?}/snap"; mkdir -p "${D:?}/snap"
@@ -178,7 +190,7 @@ arm() {
   deadline=$(( $(now) + secs ))
   echo "$id $deadline" > "$D/armed"; chmod 644 "$D/armed"
   [ "$(backend)" = systemd ] && install_boot_unit
-  if ! schedule "$secs"; then
+  if ! schedule "$secs" "$id"; then
     rm -f "${D:?}/armed"; rm -rf "${D:?}/snap"; echo "error=could not start the revert timer, nothing armed"; return 5
   fi
   log "armed $id for ${secs}s"
@@ -214,7 +226,9 @@ revert() {
   set -- $(cat "$D/reverting"); id=$1
   [ "$why" = timeout ] || unschedule
   fail=0
-  while IFS= read -r p; do [ -n "$p" ] && rm -rf -- "$p"; done < "${D:?}/snap/absent"
+  while IFS= read -r p; do
+    if [ -n "$p" ]; then rm -rf -- "$p" || fail=1; fi
+  done < "${D:?}/snap/absent"
   for t in "$D"/snap/tree.*; do
     [ -e "$t" ] || continue
     root=$(head -n 1 "$t")
@@ -225,7 +239,7 @@ revert() {
   if [ -f "$D/snap/fw.nft" ]; then { echo "flush ruleset"; cat "$D/snap/fw.nft"; } | nft -f - || fail=1; fi
   if [ -f "$D/snap/fw.v4" ]; then iptables-restore < "$D/snap/fw.v4" || fail=1; fi
   if [ -f "$D/snap/fw.v6" ]; then ip6tables-restore < "$D/snap/fw.v6" || fail=1; fi
-  has_systemd && systemctl daemon-reload
+  if has_systemd; then systemctl daemon-reload || fail=1; fi
   while IFS= read -r s; do
     [ -n "$s" ] || continue
     # a service named "just in case" (ssh vs sshd) may not exist here: skip it, don't fail the revert
@@ -253,14 +267,24 @@ revert() {
 }
 
 extend() {
-  secs=$1
+  secs=$1; want=$2
   case "$secs" in ''|*[!0-9]*) echo "error=extend needs a number of seconds"; return 2;; esac
   [ -e "$D/armed" ] || { echo "error=nothing is armed"; return 3; }
   set -- $(cat "$D/armed"); id=$1
+  if [ -n "$want" ] && [ "$want" != "$id" ]; then
+    echo "error=the armed change is $id, not $want"; return 3
+  fi
   deadline=$(( $(now) + secs ))
   unschedule
   echo "$id $deadline" > "$D/armed"; chmod 644 "$D/armed"
-  schedule "$secs" || { echo "error=could not restart the timer"; return 5; }
+  if ! schedule "$secs" "$id"; then
+    if revert extend-no-timer "$id"; then
+      echo "error=could not restart the timer; restored the rollback snapshot"
+    else
+      echo "error=could not restart the timer or restore the snapshot; check the host"
+    fi
+    return 5
+  fi
   log "extended $id to ${secs}s"
   echo "state=armed"; echo "id=$id"; echo "deadline=$deadline"; echo "deadline_iso=$(iso "$deadline")"
 }
@@ -269,7 +293,7 @@ boot() {
   [ -e "$D/armed" ] || return 0
   set -- $(cat "$D/armed"); left=$(( $2 - $(now) ))
   if [ "$left" -le 0 ]; then revert reboot
-  else schedule "$left" && log "timer restarted after a reboot: ${left}s left" || revert reboot-no-timer; fi
+  else schedule "$left" "$1" && log "timer restarted after a reboot: ${left}s left" || revert reboot-no-timer; fi
 }
 
 status() {
@@ -284,15 +308,20 @@ status() {
 
 mkdir -p "$D"; chmod 755 "$D"
 cmd=$1; shift 2>/dev/null
+# systemd timer callbacks and concurrent SSH sessions share the same snapshot.
+# Holding the host-local lock for the transition keeps that snapshot and its timer together.
+case "$cmd" in
+  arm|confirm|revert|extend|boot) if has_systemd; then lock_state || exit $?; fi ;;
+esac
 case "$cmd" in
   arm) arm "$1" "$2" "$3" ;;
   confirm) confirm "$1" ;;
   revert) revert "$1" "$2" ;;
-  extend) extend "$1" ;;
+  extend) extend "$1" "$2" ;;
   boot) boot ;;
   watch) watch ;;
   status) status ;;
-  *) echo "error=usage: arm ID SECONDS REQDIR | confirm [ID] | revert WHY [ID] | extend SECONDS | boot | status"; exit 2 ;;
+  *) echo "error=usage: arm ID SECONDS REQDIR | confirm [ID] | revert WHY [ID] | extend SECONDS [ID] | boot | status"; exit 2 ;;
 esac
 '''
 
@@ -341,11 +370,15 @@ def install(module, state_dir):
     except OSError:
         same = False
     if not same:
-        tmp = path + '.new'
-        with open(tmp, 'w') as f:
-            f.write(GUARD_SH)
-        os.chmod(tmp, 0o700)
-        os.rename(tmp, path)
+        fd, tmp = tempfile.mkstemp(prefix='.guard.', dir=state_dir)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(GUARD_SH)
+            os.chmod(tmp, 0o700)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return path
 
 

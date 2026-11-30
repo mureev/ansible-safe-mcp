@@ -1,0 +1,137 @@
+"""Exercise the POSIX guard with a fake scheduler, without system services or root."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+COLLECTION = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "mureev_guard", COLLECTION / "plugins/module_utils/guard.py"
+)
+guard = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(guard)
+
+FAKE_SCHEDULER = r'''
+has_systemd() {
+  if [ "${MARK_CONTENDER:-}" = yes ]; then : > "$D/contender-started"; fi
+  return 0
+}
+is_darwin() { return 1; }
+install_boot_unit() { return 0; }
+systemctl() { return 0; }
+schedule() {
+  if [ "${FAIL_SCHEDULE:-}" = yes ]; then return 1; fi
+  printf '%s %s\n' "$1" "$2" >> "$D/schedules"
+}
+unschedule() { return 0; }
+timer_alive() { echo yes; }
+now() {
+  if [ "${PAUSE_BEFORE_ARM:-}" = yes ]; then
+    : > "$D/snapshot-ready"
+    while [ ! -e "$D/resume" ]; do sleep 0.02; done
+  fi
+  date +%s
+}
+'''
+
+
+class GuardTransitions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        self.script = self.state / "guard.sh"
+        entry = 'mkdir -p "$D"; chmod 755 "$D"'
+        self.script.write_text(guard.GUARD_SH.replace(entry, FAKE_SCHEDULER + entry))
+        # macOS provides flock(2) even when the flock command is absent.
+        flock = self.state / "flock"
+        flock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import fcntl, sys\n"
+            "fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX)\n"
+        )
+        flock.chmod(0o700)
+
+    def run_guard(self, *args, background=False, **env):
+        command = ["/bin/sh", str(self.script), *map(str, args)]
+        environment = dict(os.environ, **env)
+        environment.update(ANSIBLE_CONFIRMED_DIR=str(self.state),
+                           PATH=str(self.state) + os.pathsep + environment.get("PATH", ""))
+        options = dict(env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if background:
+            return subprocess.Popen(command, **options)
+        return subprocess.run(command, timeout=10, **options)
+
+    def request(self, name):
+        directory = self.state / ("req." + name)
+        directory.mkdir()
+        (directory / "paths").write_text(str(self.state / name) + "\n")
+        (directory / "services").write_text("")
+        (directory / "firewall").write_text("0\n")
+        return directory
+
+    def wait_for(self, name):
+        deadline = time.monotonic() + 5
+        while not (self.state / name).exists():
+            self.assertLess(time.monotonic(), deadline, "timed out waiting for " + name)
+            time.sleep(0.02)
+
+    def test_two_concurrent_arms_preserve_the_first_snapshot(self):
+        first = self.run_guard("arm", "first", 120, self.request("first"),
+                               background=True, PAUSE_BEFORE_ARM="yes")
+        second = None
+        try:
+            self.wait_for("snapshot-ready")
+            second = self.run_guard("arm", "second", 120, self.request("second"),
+                                    background=True, MARK_CONTENDER="yes")
+            self.wait_for("contender-started")
+        finally:
+            (self.state / "resume").touch()
+            first_out, first_err = first.communicate(timeout=10)
+            if second is not None:
+                second_out, second_err = second.communicate(timeout=10)
+        self.assertEqual(first.returncode, 0, first_out + first_err)
+        self.assertEqual(second.returncode, 3, second_out + second_err)
+        self.assertTrue((self.state / "armed").read_text().startswith("first "))
+        self.assertEqual((self.state / "snap/absent").read_text(), str(self.state / "first") + "\n")
+        self.assertEqual((self.state / "schedules").read_text(), "120 first\n")
+
+    def test_extend_checks_id_before_changing_the_deadline(self):
+        armed = self.run_guard("arm", "current", 120, self.request("current"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        before = (self.state / "armed").read_bytes()
+        stale = self.run_guard("extend", 600, "previous")
+        self.assertEqual(stale.returncode, 3, stale.stdout + stale.stderr)
+        self.assertEqual((self.state / "armed").read_bytes(), before)
+        self.assertEqual((self.state / "schedules").read_text(), "120 current\n")
+
+        extended = self.run_guard("extend", 600, "current")
+        self.assertEqual(extended.returncode, 0, extended.stdout + extended.stderr)
+        self.assertIn("id=current", extended.stdout)
+        self.assertEqual((self.state / "schedules").read_text(), "120 current\n600 current\n")
+
+    def test_late_timer_cannot_revert_another_id(self):
+        armed = self.run_guard("arm", "new", 120, self.request("new"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        late = self.run_guard("revert", "timeout", "old")
+        self.assertEqual(late.returncode, 3, late.stdout + late.stderr)
+        self.assertTrue((self.state / "armed").read_text().startswith("new "))
+
+    def test_failed_extension_restores_snapshot_instead_of_leaving_no_timer(self):
+        armed = self.run_guard("arm", "current", 120, self.request("current"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        changed = self.state / "current"
+        changed.write_text("new data\n")
+        result = self.run_guard("extend", 600, "current", FAIL_SCHEDULE="yes")
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertIn("state=reverted", result.stdout)
+        self.assertFalse(changed.exists())
+        self.assertFalse((self.state / "armed").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

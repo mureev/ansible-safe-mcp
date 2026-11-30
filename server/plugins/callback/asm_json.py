@@ -28,7 +28,7 @@ def _cut(v):
     return v
 
 
-def _slim(r, no_log):
+def _slim(r, no_log, task_args=None):
     out = {'changed': bool(r.get('changed'))}
     if no_log:
         out['no_log'] = True
@@ -42,8 +42,13 @@ def _slim(r, no_log):
     if isinstance(inv, dict):
         out['args'] = {k: v for k, v in inv.items() if k in ('dest', 'path', 'name', 'src', 'state', 'cron_file',
                                                                 'service', 'unit', 'daemon_reload', 'enabled')}
+    # Copy and template may return a controller-side diff without module invocation in check mode.
+    for key in ('dest', 'path'):
+        value = r.get(key) or (task_args or {}).get(key)
+        if isinstance(value, str) and value.startswith('/') and not any(c in value for c in ('{{', '{%', '\n')):
+            out.setdefault('args', {}).setdefault(key, value)
     if isinstance(r.get('results'), list):
-        out['items'] = [_slim(x, x.get('_ansible_no_log')) for x in r['results'] if isinstance(x, dict)]
+        out['items'] = [_slim(x, x.get('_ansible_no_log'), task_args) for x in r['results'] if isinstance(x, dict)]
     return out
 
 
@@ -79,7 +84,7 @@ class CallbackModule(CallbackBase):
     def _record(self, result, status):
         r = result._result
         host = result._host.get_name()
-        e = _slim(r, result._task.no_log or r.get('_ansible_no_log'))
+        e = _slim(r, result._task.no_log or r.get('_ansible_no_log'), result._task.args)
         e['status'] = status
         if self.cur is not None:
             self.cur['hosts'][host] = e

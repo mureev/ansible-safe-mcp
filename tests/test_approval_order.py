@@ -139,6 +139,22 @@ class ApprovalOrderTest(unittest.TestCase):
             self.assertNotEqual(digest(["ssh"]), digest(["ssh", "service:app"]))
             self.assertNotEqual(digest(["ssh"]), digest(["ssh"], ("web",)))
 
+    def test_snapshot_uses_copy_destinations_instead_of_controller_headers(self):
+        for action in ("ansible.builtin.copy", "ansible.builtin.template"):
+            with self.subTest(action=action):
+                report = {"tasks": [{
+                    "name": "Install a unit",
+                    "action": action,
+                    "hosts": {"web": {
+                        "status": "changed",
+                        "args": {"dest": "/etc/systemd/system/example.timer"},
+                        "diff": {"after_header": "/tmp/controller/example.timer.j2"},
+                    }},
+                }]}
+                plan = asm.summarize_plan(report)["web"]
+                self.assertEqual(plan["paths"], {"/etc/systemd/system/example.timer"})
+                self.assertEqual(plan["services"], ["example.timer"])
+
     def test_failed_dry_run_skips_the_guarded_apply(self):
         self.server._plan.side_effect = asm.ToolError("dry run failed")
         self.run_flow()

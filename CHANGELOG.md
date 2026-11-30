@@ -7,6 +7,8 @@
   connection. The reusable approval binds the host set and the supplied guard options.
 - **Linux job status:** after Ansible exits, a live server can finish reporting the result or handling a failure
   without a concurrent status read marking the job interrupted.
+- **Linux rollback paths:** use the remote destinations of copy and template tasks when building the snapshot.
+  Check-mode diff headers can point to source files on the controller.
 - **Approval first on Linux:** `apply` shows the native dialog after local validation and returns its job ID as
   soon as the dialog is pending. The remote dry run and rollback snapshot discovery follow approval. A failing
   dry run or a changed playbook or target inventory stops the apply before the guard is armed.

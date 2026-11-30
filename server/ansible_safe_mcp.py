@@ -729,6 +729,9 @@ def _effects(action, e, paths, services, flags):
                     if not (isinstance(before, dict) and before.get('state') == 'absent'):
                         continue  # don't tar a whole existing tree for a mode/owner change
                 paths.add(os.path.normpath(v))
+    if a in ('copy', 'template'):
+        # Their diff headers can name the source or a rendered file on the controller.
+        return
     d = e.get('diff')
     for x in (d if isinstance(d, list) else [d]):
         if isinstance(x, dict):

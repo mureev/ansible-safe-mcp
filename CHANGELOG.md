@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **One approval for sequential Linux runs:** `plan` and `apply` accept an optional `approval_limit` covering the
+  fixed set of eligible hosts. Each apply still has one target and its own dry run, rollback guard and fresh
+  connection. The reusable approval binds the host set and the supplied guard options.
 - **Approval first on Linux:** `apply` shows the native dialog after local validation and returns its job ID as
   soon as the dialog is pending. The remote dry run and rollback snapshot discovery follow approval. A failing
   dry run or a changed playbook or target inventory stops the apply before the guard is armed.

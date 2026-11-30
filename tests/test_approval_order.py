@@ -20,6 +20,7 @@ class ApprovalOrderTest(unittest.TestCase):
         return value
 
     def setUp(self):
+        self.real_version_hash = asm.version_hash
         project = self.context(tempfile.TemporaryDirectory())
         self.server = asm.Server.__new__(asm.Server)
         self.server.cfg = SimpleNamespace(project=project, jobs=project, playbook_bin="test-ansible")
@@ -90,6 +91,52 @@ class ApprovalOrderTest(unittest.TestCase):
             self.run_flow()
         ask.assert_not_called()
         self.assertEqual(self.order, ["plan", "run"])
+
+    def test_one_scope_approval_covers_separate_guarded_runs(self):
+        scope = ["web", "worker"]
+        self.inventory["worker"] = {"asm_kind": "linux"}
+        approved = set()
+        self.server.approvals.approved.side_effect = lambda h, rel, hosts: (h, rel, tuple(hosts)) in approved
+        self.server.approvals.add.side_effect = lambda h, rel, hosts: approved.add((h, rel, tuple(hosts)))
+        self.server._approve = asm.Server._approve.__get__(self.server)
+        self.server._plan.side_effect = lambda _path, limit, *args, **kw: self.order.append(limit) or {}
+        options = {"approval_options": {"checks": ["ssh"], "paths": [], "services": []}}
+        with patch.object(asm, "ask", return_value=(True, "test")) as ask:
+            for host in ["web", "worker", "web"]:
+                self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, [host], 60,
+                                        ["ssh"], [], [], "approved", {host: self.inventory[host]}, "", self.ready,
+                                        scope, options)
+        self.assertEqual(ask.call_count, 1)
+        self.assertIn("This run changes only web", ask.call_args.args[-1])
+        self.assertEqual(self.order, ["web", "run", "worker", "run", "web", "run"])
+        self.assertEqual([call.args[0][-3] for call in self.launch.call_args_list], ["web", "worker", "web"])
+
+    def test_scope_requires_one_linux_target_in_the_approved_set(self):
+        self.inventory["worker"] = {"asm_kind": "linux"}
+        self.inventory["pc"] = {"asm_kind": "windows"}
+        with patch.object(asm, "list_targets", return_value=["web", "worker"]):
+            scope, options = self.server._approval_scope({"approval_limit": "web:worker"}, "/test.yml", ["web"])
+            self.assertEqual(scope, ["web", "worker"])
+            self.assertEqual(options["approval_options"]["checks"], ["ssh"])
+            with self.assertRaisesRegex(asm.ToolError, "single host"):
+                self.server._approval_scope({"approval_limit": "web:worker"}, "/test.yml", scope)
+            with self.assertRaisesRegex(asm.ToolError, "must cover"):
+                self.server._approval_scope({"approval_limit": "web:worker"}, "/test.yml", ["pc"])
+        with patch.object(asm, "list_targets", return_value=["web", "pc"]):
+            with self.assertRaisesRegex(asm.ToolError, "only Linux"):
+                self.server._approval_scope({"approval_limit": "web:pc"}, "/test.yml", ["web"])
+
+    def test_scope_approval_binds_the_guard_options(self):
+        project = Path(self.server.cfg.project)
+        (project / "playbooks").mkdir()
+        (project / "playbooks/test.yml").write_text("- hosts: web:worker\n")
+        with patch.object(asm, "version_hash", self.real_version_hash):
+            def digest(checks, targets=("web", "worker")):
+                return asm.version_hash(self.server.cfg, "playbooks/test.yml", targets,
+                                        approval_options={"checks": checks})
+
+            self.assertNotEqual(digest(["ssh"]), digest(["ssh", "service:app"]))
+            self.assertNotEqual(digest(["ssh"]), digest(["ssh"], ("web",)))
 
     def test_failed_dry_run_skips_the_guarded_apply(self):
         self.server._plan.side_effect = asm.ToolError("dry run failed")

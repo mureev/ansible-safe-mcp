@@ -530,10 +530,10 @@ def playbook_path(cfg, rel):
 HASH_SKIP_DIRS = {'.git', 'checks', 'oneoffs', 'playbooks', '__pycache__', 'docs'}
 
 
-def version_hash(cfg, rel, targets, tags=()):
+def version_hash(cfg, rel, targets, tags=(), *, approval_options=None):
     """What an approval binds to: this playbook, everything in the project it can pull in (roles, files,
-    templates, vars, inventory group_vars/host_vars), the tags and the hosts. Not sibling playbooks or one-offs,
-    and not the server-written inventory/hosts.yml (accounts and addresses; the hosts are bound by name)."""
+    templates, vars, inventory group_vars/host_vars), the tags and the hosts. Not sibling playbooks or one-offs.
+    Scoped approvals also bind the guard options and the scoped inventory records supplied by the caller."""
     h = hashlib.sha256()
 
     def add(label, data):
@@ -579,6 +579,8 @@ def version_hash(cfg, rel, targets, tags=()):
     if tags:
         add('tags', json.dumps(list(tags)).encode())
     add('targets', json.dumps(sorted(targets)).encode())
+    if approval_options is not None:
+        add('approval-options', json.dumps(approval_options, sort_keys=True).encode())
     return h.hexdigest()
 
 
@@ -1935,6 +1937,23 @@ class Server:
             raise ToolError('the dry run failed; nothing was changed.\n\n%s' % plan_text(plan))
         return plan
 
+    def _approval_scope(self, a, path, targets):
+        limit = a.get('approval_limit')
+        if limit is None:
+            return targets, {}
+        if not isinstance(limit, str) or not PATTERN_RE.fullmatch(limit) or re.search(r'localhost|127\.|::1', limit):
+            raise ToolError('approval_limit: a host pattern from the inventory')
+        if len(targets) != 1:
+            raise ToolError('approval_limit requires a single host in limit; apply one host at a time')
+        scope = list_targets(self.cfg, path, limit)
+        inventory = hosts_of(load_inventory(self.cfg))
+        if targets[0] not in scope or any(
+                h not in inventory or inventory[h].get('asm_kind', 'linux') != 'linux' for h in scope):
+            raise ToolError('approval_limit must cover the selected host and only Linux playbook targets')
+        options = {'checks': a.get('checks') or ['ssh'], 'paths': a.get('paths') or [],
+                   'services': a.get('services') or [], 'inventory': {h: inventory[h] for h in scope}}
+        return scope, {'approval_options': options}
+
     # ---- tool: plan
     def t_plan(self, a):
         """A full converge plan can outlast the desktop bridge's ~80 s per call, so it runs in a thread: the answer
@@ -1978,6 +1997,7 @@ class Server:
             time.sleep(float(os.environ['ASM_TEST_PLAN_DELAY']))  # tests only: a plan that outlasts wait_s
         path, rel, limit, params, targets, tag_args = self._prepare(a)
         kind = self._kind_of(targets)
+        approval_targets, hash_options = self._approval_scope(a, path, targets)
         if kind in SERVER_GUARDED:
             h = version_hash(self.cfg, rel, targets)
             approved = self.approvals.approved(h, rel, targets)
@@ -1989,13 +2009,14 @@ class Server:
                  'synology': lambda p, t: macos_plan_text(p, t, 'a systemd timer'),
                  'windows': windows_plan_text}[kind](path, targets))
         plan = self._plan(path, limit, params, tag_args)
-        h = version_hash(self.cfg, rel, targets, tag_args)
-        approved = self.approvals.approved(h, rel, targets)
+        h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
+        approved = self.approvals.approved(h, rel, approval_targets)
         self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
                                                          if tag_args else ''), version=h[:12])
-        return '%s on %s%s\nversion %s: %s\n\n%s' % (
+        scope = '\napproval also covers one-host runs on: %s' % ', '.join(approval_targets) if hash_options else ''
+        return '%s on %s%s\nversion %s: %s%s\n\n%s' % (
             rel, ', '.join(targets), (' (%s)' % ' '.join(tag_args)) if tag_args else '', h[:12],
-            'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user',
+            'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user', scope,
             plan_text(plan))
 
     # ---- tool: apply
@@ -2020,6 +2041,7 @@ class Server:
         for s in extra_services:
             if not isinstance(s, str) or not re.match(r'^[A-Za-z0-9@._-]{1,120}$', s):
                 raise ToolError('services: unit names')
+        approval_targets, hash_options = self._approval_scope(a, path, targets)
         if kind in ('macos', 'synology', 'windows'):
             other = non_raw_tasks(path)
             if other:
@@ -2038,7 +2060,7 @@ class Server:
                 raise ToolError('Windows playbooks run their raw commands as written (no templating): remove {{ }}')
         inventory = hosts_of(load_inventory(self.cfg))
         target_inventory = {host: inventory[host] for host in targets}
-        h = version_hash(self.cfg, rel, targets, tag_args)
+        h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
         job_id = time.strftime('%m%d%H%M') + secrets.token_hex(2)
         os.makedirs(os.path.join(self.cfg.jobs, job_id), mode=0o700)
         job = {'id': job_id, 'playbook': rel, 'targets': targets, 'version': h, 'params': params, 'window': window,
@@ -2047,7 +2069,7 @@ class Server:
         self._save_job(job)
         ready = threading.Event()
         args = (job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h, target_inventory,
-                str(a.get('why') or '').strip()[:280], ready)
+                str(a.get('why') or '').strip()[:280], ready, approval_targets, hash_options)
         t = threading.Thread(target=self._apply_flow, args=args, daemon=True)
         t.start()
         ready.wait(timeout=max(0, min(int(a.get('wait_s', 55)), 70)))
@@ -2060,8 +2082,10 @@ class Server:
         return job
 
     def _apply_flow(self, job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h,
-                    target_inventory, why, ready):
+                    target_inventory, why, ready, approval_targets=None, hash_options=None):
         try:
+            approval_targets = targets if approval_targets is None else approval_targets
+            hash_options = hash_options or {}
             job = self._load_job(job_id)
             kind, tags = job['kind'], job['tags']
             plan = None
@@ -2077,15 +2101,18 @@ class Server:
                 preview = ('The remote dry run will run after approval to check the change and discover rollback '
                            'paths. Use the Plan tool first if you want to review its diff before approving.')
             details = [why] if why else []
+            if hash_options:
+                details.insert(0, 'This run changes only %s. This approval also allows future one-host runs '
+                                  'on the listed hosts.' % targets[0])
             for label, values in (('Tags', tags), ('Checks', checks), ('Extra rollback paths', extra_paths),
                                   ('Services to restart on rollback', extra_services)):
                 if values:
                     details.append('%s: %s' % (label, ', '.join(values)[:320]))
             preview = '\n'.join(details + [preview])
-            if not self.approvals.approved(h, rel, targets):
+            if not self.approvals.approved(h, rel, approval_targets):
                 self._set(job_id, status='awaiting-approval', plan=preview[:6000])
                 ready.set()
-            ok, asked, how = self._approve(rel, targets, h, params, window, preview)
+            ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
             if not ok:
                 self._set(job_id, status='declined', asked=True, error=how)
                 self.audit.write('apply', summary='%s declined (%s)' % (rel, how), version=h[:12])
@@ -2097,9 +2124,11 @@ class Server:
                     raise ToolError('Lint refuses the project, so nothing runs:\n' + lint.format_findings(findings))
                 check_inventory(self.cfg)
                 current = hosts_of(load_inventory(self.cfg))
-                if version_hash(self.cfg, rel, targets, tags) != h or any(
+                approved_inventory = hash_options.get('approval_options', {}).get('inventory', {})
+                if any(current.get(host) != record for host, record in approved_inventory.items()) or any(
                         current.get(host) != target_inventory[host]
-                        or target_inventory[host].get('asm_kind', 'linux') != kind for host in targets):
+                        or target_inventory[host].get('asm_kind', 'linux') != kind for host in targets) or (
+                            version_hash(self.cfg, rel, approval_targets, tags, **hash_options) != h):
                     raise ToolError('the approved playbook or target inventory changed; submit a new apply.')
 
             verify_version()
@@ -3125,6 +3154,10 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern to plan for. Default: the play\'s hosts'),
+         'approval_limit': S('optional Linux host scope for one-host-at-a-time approvals; match the apply options'),
+         'checks': A('checks for the reusable approval, matching apply'),
+         'paths': A('extra rollback paths for the reusable approval, matching apply'),
+         'services': A('extra rollback services for the reusable approval, matching apply'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
          'tags': TAGS, 'skip_tags': SKIP_TAGS,
          'wait_s': I('seconds to wait for the answer before returning a job id (5-70). Default 60')},
@@ -3135,11 +3168,13 @@ TOOLS = [
                     'then a fresh connection and the checks must pass before the change is kept; otherwise the host '
                     'puts itself back. The first run of a playbook version (content, everything it pulls in, tags, '
                     'hosts) asks the user in a dialog on the Mac before the remote dry run on Linux; unchanged versions '
-                    'rerun without asking. Never ask '
+                    'rerun without asking. Use approval_limit to approve a fixed Linux host set once, with each apply '
+                    'limited to one host. Never ask '
                     'the user to approve in the chat. Waits up to wait_s, then returns a job id.' + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),
+         'approval_limit': S('optional fixed Linux host set approved for sequential applies; limit must select one of them'),
          'why': S('short summary of the change for the approval dialog. Optional'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
          'tags': TAGS, 'skip_tags': SKIP_TAGS,

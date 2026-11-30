@@ -40,6 +40,12 @@ On Linux the native dialog appears after local validation of the requested playb
 dry run. Agents can pass `why` to show the purpose in the dialog. The dry run must pass before the guard is armed.
 If you want to see the remote diff before you decide, run the read-only `plan` first.
 
+For a Linux playbook you want to run on one host at a time, send `approval_limit` with the entire agreed set and
+`limit` with just the current host. The dialog names both the current host and the set it is approving. Run and
+verify each job before starting the next. Keep `approval_limit`, checks, extra rollback paths and services the same
+when planning and applying so each one-host run uses the same approval. Changing the playbook version or scope
+requires a new approval.
+
 The timer runs on the target, against the target's own clock. If Claude's session ends, your laptop sleeps, or the
 change kills SSH, the host still undoes the change. Arming is checked before anything is applied: no armed timer, no
 change.

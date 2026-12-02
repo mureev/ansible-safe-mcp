@@ -10,6 +10,10 @@ import check_grant
 
 
 class CheckGrantTest(unittest.TestCase):
+    def test_apply_review_id_matches_existing_policy_entries(self):
+        self.assertEqual(check_grant.apply_review_id('approved', {'mode': 'test'}, 600),
+                         '73fc8ed5ee8a4d6fc421df2d25276601c3b8c4163266b9613a2d0e6196f92444')
+
     def test_chat_selection_is_exact_and_is_not_an_owner_grant(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'chat-policy.json'

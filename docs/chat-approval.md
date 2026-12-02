@@ -8,30 +8,34 @@ response cannot run a job selected for in-chat approval.
 ## Test the client
 
 Ask the client to run `approval_probe`. It submits a real MCP form and reports the result without contacting a host.
-The form opens in the chat and requires no passkey or web page. Verify that each device you plan to use can display
-the form and return a decision. Push delivery depends on the client and may be absent even when the form appears.
+The form opens in the chat. Run the probe in the desktop client before enabling it for real operations.
 Keep the client's approval settings manual. Ansible Safe trusts the MCP client's response, so a client with rules
 or hooks that can answer forms automatically is unsuitable for this mode.
 
-## Enable reviewed operations
+## Enable in Codex
 
-1. Create `chat-policy.json` in the private controller install directory with `{"digests": []}`. The file must have
-   mode `0600` and be owned by the controller user. A missing or invalid file blocks eligible operations in clients
-   that have opted in.
-2. Set `ASM_CHAT_APPROVALS=1` for the verified MCP client and reconnect it. Each client is configured separately.
-3. Run `plan` with the exact single-host Linux playbook, parameters, tags, checks, rollback paths, and window.
-   It shows a Chat approval ID. Review the plan before selecting the ID.
-4. Put the exact IDs in the `digests` array. This selects the approval channel. The card still asks each time.
-5. Run `apply` with the same options. The client presents the host, staged version and run details. An explicit
-   approval starts the existing dry run and rollback guard. Later runs require a fresh approval.
+Set `ASM_CHAT_APPROVALS=1` in the verified client's MCP configuration and reconnect it. Eligible single-host
+Linux checks and playbooks that would need a new approval ask in chat. Existing approvals and exact temporary
+owner grants continue to apply. For `apply`, the client presents the host, staged version and run details.
+An explicit approval starts the existing dry run and rollback guard. A chat approval authorizes one run.
 
-For a reviewed single-host Linux check, the ID is the same check fingerprint used in an owner grant. It covers the
-actual host record, project, script and shared library. The card identifies the check, host, execution account and
-version. The check is verified again immediately before dispatch. A group or pattern matching the selected host
-must resolve to that host alone. Follow the returned job ID for the check result.
+An existing `chat-policy.json` can still require a fresh card for an exact operation even if it has another
+approval. This file is optional and must be private and owner-controlled if present. The card identifies the check,
+host, execution account and version. The check scope, script and policy are verified again before dispatch.
+Follow the returned job ID for the check result.
 
 Keep access-affecting operations on the existing local approval path. Router changes, one-offs and multi-host
 scopes are excluded. Before using an alternate approval method, the server inspects effective static task tags
 in the captured playbook, including recovery blocks and handlers. A selected `t2` task, a `t2` handler, or an
-unavailable inspection retains the local approval policy. The owner reviews untagged and dynamically included
-behavior before adding an ID. Removing an ID invalidates a pending approval.
+unavailable inspection retains the local approval policy. Tag access-affecting tasks and their dynamic includes
+with `t2` so they keep their local approval route.
+
+## Temporary owner grants
+
+The controller owner can place `check-grant.json` in the same private install directory. Use mode `0600` and
+restrict the parent directory to the same owner. The file holds a `digests` array from `server/check_grant.py`,
+plus Unix timestamps `issued` and `expires` at most 24 hours apart. List only reviewed operations. A grant covers
+each exact check or eligible single-host `apply`, with the same version and options. Removing the file revokes
+the grant. The controller checks again after the apply dry run, keeps the normal rollback guard, and records
+use in the audit log. A grant creates no reusable approval. An operation selected for in-chat approval still
+requires a card response.

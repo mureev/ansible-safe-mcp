@@ -86,9 +86,8 @@ if action == "set":
     masks = os.environ.get("ASM_MASK_DOMAINS") or old_env.get("ASM_MASK_DOMAINS", "")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
-    for option in ("ASM_PHONE_APPROVALS", "ASM_CHAT_APPROVALS"):
-        if os.environ.get(option, old_env.get(option)) == "1":
-            env[option] = "1"
+    if os.environ.get("ASM_CHAT_APPROVALS", old_env.get("ASM_CHAT_APPROVALS")) == "1":
+        env["ASM_CHAT_APPROVALS"] = "1"
     entry = {"command": f"{venv}/bin/python", "args": ["-I", "-B", f"{app}/server/ansible_safe_mcp.py"], "env": env}
     what = "unchanged" if servers.get(name) == entry else ("replaced" if name in servers else "added")
     servers[name] = entry
@@ -141,9 +140,8 @@ if act == "set":
     masks = os.environ.get("ASM_MASK_DOMAINS") or previous.get("ASM_MASK_DOMAINS")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
-    for option in ("ASM_PHONE_APPROVALS", "ASM_CHAT_APPROVALS"):
-        if os.environ.get(option, previous.get(option)) == "1":
-            env[option] = "1"
+    if os.environ.get("ASM_CHAT_APPROVALS", previous.get("ASM_CHAT_APPROVALS")) == "1":
+        env["ASM_CHAT_APPROVALS"] = "1"
     text += ("\n# ansible-safe-mcp (written by its install.sh)\n[mcp_servers.ansible-safe]\n"
              "command = %s\nargs = [\"-I\", \"-B\", %s]\n"
              "startup_timeout_sec = 30\ntool_timeout_sec = 120\n\n[mcp_servers.ansible-safe.env]\n"

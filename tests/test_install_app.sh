@@ -59,7 +59,8 @@ current, preserved = (json.load(open(path))["mcpServers"] for path in sys.argv[1
 assert current["fixture"] == preserved["fixture"] == {"command": "unchanged"}
 assert preserved["ansible-safe"]["env"]["ASM_CHAT_APPROVALS"] == "1"
 assert "ASM_CHAT_APPROVALS" not in current["ansible-safe"]["env"]
-assert current["ansible-safe"]["env"]["ASM_PHONE_APPROVALS"] == "1"
+for config in (current, preserved):
+    assert "ASM_PHONE_APPROVALS" not in config["ansible-safe"]["env"]
 PY
 )
 

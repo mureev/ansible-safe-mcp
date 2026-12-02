@@ -178,15 +178,9 @@ def run_apply_fixture():
             host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
                     'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
             asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host}}})
+            self.cfg.chat_approvals = True
             self.cfg.chat_policy = str(Path(self.cfg.state) / 'chat-policy.json')
-            with tempfile.TemporaryDirectory(dir=self.cfg.state) as directory:
-                staged = asm.stage_project(self.cfg, rel, directory)
-                version = asm.version_hash(staged, rel, ['fixture'], [], approval_options={
-                    'checks': ['ssh'], 'paths': [], 'services': [], 'inventory': {'fixture': host}})
-            review = asm.phone_approval.review_id(version, {}, 600)
-            policy = Path(self.cfg.chat_policy)
-            policy.write_text(json.dumps({'digests': [asm.check_grant.apply_digest(self.cfg.project, review)]}))
-            policy.chmod(0o600)
+            self.cfg.check_grant = str(Path(self.cfg.state) / 'check-grant.json')
 
         def _plan(self, *args, **kwargs):
             raise asm.ToolError('fixture stopped before SSH')

@@ -18,6 +18,13 @@ def digest(project, rel, version, host, inventory_record):
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def apply_review_id(version, params, window):
+    # Keep the original format so existing owner grants and chat policy entries still match.
+    scope = ['phone-apply-v1', version, params, window]
+    body = json.dumps(scope, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def apply_digest(project, review_id):
     return hashlib.sha256(json.dumps(
         ['local-apply-grant-v1', os.path.realpath(project), review_id],

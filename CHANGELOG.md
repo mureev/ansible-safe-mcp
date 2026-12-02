@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Remove the separate HTTPS approval service, WebAuthn enrollment, approval links, and their configuration.
+- Route eligible new single-host Linux approval requests through the configured Codex chat without manual selection.
+- Keep existing in-chat approval IDs and scoped temporary owner grants compatible.
+
 ## 0.4.6 — 2026-12-02
 
 - Keep static `t2` tasks, including tasks in recovery blocks and tagged handlers, on the local approval path.

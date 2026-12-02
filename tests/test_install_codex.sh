@@ -34,7 +34,7 @@ import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
 assert env["ASM_PROJECT"] == "/old" and env["ASM_MASK_DOMAINS"] == "old.example", env
-assert env["ASM_PHONE_APPROVALS"] == env["ASM_CHAT_APPROVALS"] == "1", env
+assert env["ASM_CHAT_APPROVALS"] == "1" and "ASM_PHONE_APPROVALS" not in env, env
 PY
 ok "update without overrides keeps the Codex project and mask"
 
@@ -49,7 +49,7 @@ e = d["mcp_servers"]["ansible-safe"]
 assert e["command"].endswith("/venv/bin/python") and e["args"][-1] == "/app/server/ansible_safe_mcp.py", e
 assert e["env"]["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and e["env"]["ASM_MASK_DOMAINS"] == "example.org"
 assert e["tool_timeout_sec"] == 120
-assert e["env"]["ASM_PHONE_APPROVALS"] == "1" and "ASM_CHAT_APPROVALS" not in e["env"]
+assert "ASM_PHONE_APPROVALS" not in e["env"] and "ASM_CHAT_APPROVALS" not in e["env"]
 assert d["model"] == "gpt-5-codex" and d["mcp_servers"]["github"]["command"] == "gh-mcp" and d["profiles"]["fast"]
 PY
 ok "set: our entry written, the rest kept"

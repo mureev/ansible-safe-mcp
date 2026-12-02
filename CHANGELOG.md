@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4 — 2026-12-02
+
+- Add an opt-in MCP card for exact, owner-reviewed single-host Linux applies and checks.
+- Consume the card decision once and check eligibility again before remote work. Keep the existing guarded workflow.
+
 ## 0.4.3 — 2026-12-02
 
 - Added `approval_probe` to test a client-rendered MCP approval card without contacting hosts.

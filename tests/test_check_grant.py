@@ -10,6 +10,18 @@ import check_grant
 
 
 class CheckGrantTest(unittest.TestCase):
+    def test_chat_selection_is_exact_and_is_not_an_owner_grant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'chat-policy.json'
+            selected = 'a' * 64
+            path.write_text(json.dumps({'digests': [selected]}))
+            path.chmod(0o600)
+            self.assertTrue(check_grant.selects(path, selected))
+            self.assertFalse(check_grant.selects(path, 'b' * 64))
+            self.assertFalse(check_grant.permits(path, selected))
+            path.chmod(0o644)
+            self.assertFalse(check_grant.selects(path, selected))
+
     def test_only_exact_live_grant_in_private_file_is_allowed(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

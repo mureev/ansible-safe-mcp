@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import secrets
 import threading
+import time
 
 
 @dataclass
@@ -10,6 +11,8 @@ class Request:
     id: str = field(default_factory=lambda: 'approval-' + secrets.token_hex(16))
     ready: threading.Event = field(default_factory=threading.Event)
     outcome: str | None = None
+    deadline: float | None = None
+    consumed: bool = False
 
 
 class ChatApproval:
@@ -50,13 +53,15 @@ class ChatApproval:
         with self.lock:
             if request.outcome is not None:
                 return request.outcome
+            request.deadline = time.monotonic() + timeout
             self.send({'jsonrpc': '2.0', 'id': request.id, 'method': 'elicitation/create', 'params': params})
-        completed = request.ready.wait(timeout)
+        request.ready.wait(max(0, request.deadline - time.monotonic()))
         with self.lock:
-            if not completed:
+            if request.outcome is None:
                 request.outcome = 'expired'
             outcome = request.outcome
-        if not completed or outcome == 'cancelled':
+            request.consumed = True
+        if outcome in ('expired', 'cancelled'):
             self.send({'jsonrpc': '2.0', 'method': 'notifications/cancelled',
                        'params': {'requestId': request.id, 'reason': 'Approval timed out or the tool call was cancelled'}})
         return outcome
@@ -83,13 +88,13 @@ class ChatApproval:
             outcome = 'unavailable'
         with self.lock:
             request = self.pending.get(request_id)
-            if request is not None and request.outcome is None:
-                request.outcome = outcome
+            if request is not None and request.deadline is not None and request.outcome is None:
+                request.outcome = outcome if time.monotonic() < request.deadline else 'expired'
                 request.ready.set()
 
     def cancel(self, tool_id):
         with self.lock:
             for request in self.pending.values():
-                if request.tool_id == tool_id and request.outcome is None:
+                if request.tool_id == tool_id and not request.consumed:
                     request.outcome = 'cancelled'
                     request.ready.set()

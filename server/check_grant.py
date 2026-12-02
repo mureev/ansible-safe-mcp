@@ -23,22 +23,40 @@ def apply_digest(project, review_id):
         separators=(',', ':')).encode()).hexdigest()
 
 
-def permits(path, fingerprint):
-    """The grant file lives in the controller's installation directory, outside the project."""
+def _read_private(path):
+    """Owner policy files live in the controller's install directory, outside the project."""
     try:
         directory = os.stat(os.path.dirname(path), follow_symlinks=False)
         if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
-            return False
+            return None
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as grant_file:
             file = os.fstat(grant_file.fileno())
             if not stat.S_ISREG(file.st_mode) or file.st_uid != os.getuid() or file.st_mode & 0o077:
-                return False
+                return None
             raw = grant_file.read(MAX_FILE_BYTES + 1)
         if len(raw) > MAX_FILE_BYTES:
-            return False
-        grant = json.loads(raw)
-        digests = grant.get('digests', [grant.get('digest')]) if isinstance(grant, dict) else None
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def selects(path, fingerprint):
+    """Select the chat channel without authorizing the operation."""
+    data = _read_private(path)
+    if data is None or not isinstance(digests := data.get('digests'), list):
+        return False
+    return fingerprint in digests
+
+
+def permits(path, fingerprint):
+    grant = _read_private(path)
+    if grant is None:
+        return False
+    try:
+        digests = grant.get('digests', [grant.get('digest')])
         if not isinstance(digests, list) or not digests or any(type(entry) is not str for entry in digests):
             return False
         now = time.time()

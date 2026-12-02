@@ -56,6 +56,7 @@ is a plain Ansible collection on Galaxy.
 
 To check whether your MCP client displays an approval card, ask it to run `approval_probe`. The test contacts no
 hosts or approval website. It reports whether the client returned an explicit decision, declined, or timed out.
+See [In-chat approvals](docs/chat-approval.md) for the opt-in policy for reviewed Linux operations.
 
 For approval links that work from both Claude and Codex, see [Phone approval](docs/phone-approval.md).
 

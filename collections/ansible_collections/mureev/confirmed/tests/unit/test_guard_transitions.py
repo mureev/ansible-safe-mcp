@@ -20,7 +20,7 @@ has_systemd() {
   if [ "${MARK_CONTENDER:-}" = yes ]; then : > "$D/contender-started"; fi
   return 0
 }
-is_darwin() { return 1; }
+is_darwin() { [ "${FAKE_DARWIN:-}" = yes ]; }
 install_boot_unit() { [ "${FAIL_BOOT_UNIT:-}" != yes ]; }
 systemctl() { return 0; }
 schedule() {
@@ -44,7 +44,8 @@ class GuardTransitions(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.state = Path(self.tmp.name)
+        # BSD tar refuses to restore through macOS's /var symlink.
+        self.state = Path(self.tmp.name).resolve()
         self.script = self.state / "guard.sh"
         entry = 'mkdir -p "$D"; chmod 755 "$D"'
         self.script.write_text(guard.GUARD_SH.replace(entry, FAKE_SCHEDULER + entry))
@@ -139,6 +140,23 @@ class GuardTransitions(unittest.TestCase):
         self.assertIn("could not enable boot recovery", result.stdout)
         self.assertFalse((self.state / "armed").exists())
         self.assertFalse((self.state / "schedules").exists())
+
+    def test_darwin_rejects_symbolic_path_parents_before_arming(self):
+        target = self.state / "actual"
+        target.mkdir()
+        (target / "existing").write_text("original\n")
+        alias = self.state / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        for path in (alias / "existing", alias / "absent" / "file"):
+            with self.subTest(path=path):
+                request = self.request("current")
+                (request / "paths").write_text(str(path) + "\n")
+                arm = self.run_guard("arm", "current", 120, request, FAKE_DARWIN="yes")
+                self.assertEqual(arm.returncode, 4, arm.stdout + arm.stderr)
+                self.assertIn("symbolic-link parent", arm.stdout)
+                self.assertFalse((self.state / "armed").exists())
+                self.assertFalse((self.state / "schedules").exists())
+                self.assertEqual((target / "existing").read_text(), "original\n")
 
     def interrupt_restore(self):
         target = self.state / "target"

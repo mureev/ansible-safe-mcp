@@ -200,6 +200,19 @@ EOF
   [ "$(systemctl is-enabled ansible-confirmed-boot.service)" = enabled ]
 }
 
+# BSD tar refuses extraction through symbolic links, including macOS's /var and /tmp aliases.
+# A symlink at the final path is safe to archive as a link.
+darwin_snapshot_path_supported() {
+  ancestor=$1
+  while [ "${ancestor%/}" != "$ancestor" ]; do ancestor=${ancestor%/}; done
+  if [ "$ancestor" != "$1" ] && [ -L "$ancestor" ]; then return 1; fi
+  while [ "${ancestor%/*}" != "$ancestor" ]; do
+    ancestor=${ancestor%/*}
+    [ ! -L "${ancestor:-/}" ] || return 1
+  done
+  return 0
+}
+
 arm() {
   id=$1; secs=$2; req=$3
   case "$secs" in ''|*[!0-9]*) echo "error=arm needs a number of seconds"; return 2;; esac
@@ -213,6 +226,10 @@ arm() {
   : > "$D/snap/present"; : > "$D/snap/absent"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
+    if is_darwin && ! darwin_snapshot_path_supported "$p"; then
+      echo "error=snapshot path has a symbolic-link parent: $p; use its physical path"
+      rm -rf "${D:?}/snap"; return 4
+    fi
     if [ -e "$p" ] || [ -L "$p" ]; then
       echo "${p#/}" >> "$D/snap/present"
       if [ -d "$p" ] && [ ! -L "$p" ]; then find "$p" > "$D/snap/tree.$(key "$p")"; fi

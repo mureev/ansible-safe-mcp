@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.6 — 2026-12-02
+
+- Keep static `t2` tasks, including tasks in recovery blocks and tagged handlers, on the local approval path.
+- Enforce chat check policy for resolved host patterns and stop eligible operations when the enabled policy is unreadable.
+- Return a job ID promptly after a check is approved in chat. Recheck phone eligibility before a mutation starts.
+- Keep the existing Python environment intact on app-only upgrades.
+- Reject macOS snapshot paths through symlinked parents before arming the guard.
+
 ## 0.4.5 — 2026-12-02
 
 - Check the captured apply's effective task tags locally before showing a chat card.

@@ -12,6 +12,26 @@ import ansible_safe_mcp as asm
 
 
 class StagedAnsibleTest(unittest.TestCase):
+    def test_chat_tag_preflight_uses_effective_tags_of_imported_tasks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.dict(os.environ, ASM_PROJECT=str(root / "project"), ASM_STATE=str(root / "state")):
+                cfg = asm.Config()
+                cfg.setup()
+            playbook = Path(cfg.project) / "playbooks" / "main.yml"
+            playbook.write_text("- import_playbook: child.yml\n")
+            playbook.with_name("child.yml").write_text(
+                "- hosts: fixture\n  gather_facts: false\n  tasks:\n"
+                "    - ansible.builtin.debug: {msg: routine}\n      tags: [routine]\n"
+                "    - ansible.builtin.debug: {msg: access}\n      tags: [t2, routine]\n")
+            asm.save_inventory(cfg, {"all": {"hosts": {"fixture": {}}}})
+            staged = asm.stage_project(cfg, "playbooks/main.yml", asm.scratch(cfg, "inputs"))
+            captured = str(Path(staged.project) / "playbooks" / "main.yml")
+            self.assertFalse(asm.permits_chat_tags(staged, captured, "fixture", {}, []))
+            self.assertFalse(asm.permits_chat_tags(staged, captured, "fixture", {}, ["--tags", "routine"]))
+            self.assertTrue(asm.permits_chat_tags(
+                staged, captured, "fixture", {}, ["--tags", "routine", "--skip-tags", "t2"]))
+
     def test_inventory_role_and_relative_assets_survive_checkout_edits(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

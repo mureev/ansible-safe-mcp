@@ -42,7 +42,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.4.4'
+VERSION = '0.4.5'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$')
@@ -439,6 +439,33 @@ def list_targets(cfg, playbook, limit):
         else:
             grab = False
     return sorted(hosts)
+
+
+def permits_chat_tags(cfg, playbook, target, params, tags):
+    """Ask the local executor for the effective static tags, without contacting the target."""
+    directory = scratch(cfg, 'tags')
+    try:
+        vf = os.path.join(directory, 'vars.yml')
+        write_vars(vf, 'change', params)
+        cmd = [cfg.playbook_bin, playbook, '--list-tags', '-e', '@' + vf, '--limit', target, *tags]
+        env = ansible_env(cfg)
+        env['ANSIBLE_STDOUT_CALLBACK'] = 'default'
+        result = subprocess.run(cmd, cwd=cfg.project, env=env, capture_output=True, text=True, timeout=15,
+                                stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    if result.returncode:
+        return False
+    task_lists = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('TASK TAGS:')]
+    if not task_lists:
+        return False
+    for line in task_lists:
+        match = re.fullmatch(r'TASK TAGS: \[([^\[\]]*)\]', line)
+        if not match or any(tag.strip().casefold() == 't2' for tag in match[1].split(',')):
+            return False
+    return True
 
 
 # ------------------------------------------------------------------------------------------------ approvals
@@ -2119,7 +2146,7 @@ class Server:
     def _exact_review(self, rel, targets, scope, kind, tags, version, params, window):
         if (kind == 'linux' and rel.startswith('playbooks/')
                 and len(targets) == 1 and targets == scope
-                and not (tags and tags[0] == '--tags' and 't2' in tags[1].split(','))):
+                and not (tags and tags[0] == '--tags' and 't2' in tags[1].casefold().split(','))):
             return phone_approval.review_id(version, params, window)
         return None
 
@@ -2221,7 +2248,9 @@ class Server:
                     fingerprints.append('Chat approval ID: %s' %
                                         check_grant.apply_digest(self.cfg.source_project, candidate))
                 if self._chat_apply_selected(candidate):
-                    local = 'one-time in-chat approval required'
+                    local = ('one-time in-chat approval required' if
+                             permits_chat_tags(self.cfg, path, targets[0], params, tag_args) else
+                             'selected task tags require local approval')
                 elif self._has_apply_grant(candidate):
                     local = 'approved by a temporary owner grant'
                 elif getattr(self.cfg, 'phone_approvals', False):
@@ -2290,7 +2319,9 @@ class Server:
         h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
         chat_review = None
-        if self._chat_apply_selected(review):
+        chat_selected = self._chat_apply_selected(review)
+        local_only = chat_selected and not permits_chat_tags(self.cfg, path, targets[0], params, tag_args)
+        if chat_selected and not local_only:
             details = json.dumps({'parameters': params, 'tags': tag_args, 'checks': checks,
                                   'rollback_paths': extra_paths, 'restart_services': extra_services})
             if len(details) > 4000:
@@ -2316,7 +2347,8 @@ class Server:
         ready = threading.Event()
         args = (job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h, target_inventory,
                 str(a.get('why') or '').strip()[:280], ready, approval_targets, hash_options, directory)
-        t = threading.Thread(target=self._apply_flow, args=args, kwargs={'chat_review': chat_review}, daemon=True)
+        t = threading.Thread(target=self._apply_flow, args=args,
+                             kwargs={'chat_review': chat_review, 'local_only': local_only}, daemon=True)
         t.start()
         return job_id, ready
 
@@ -2328,7 +2360,7 @@ class Server:
 
     def _apply_flow(self, job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h,
                     target_inventory, why, ready, approval_targets=None, hash_options=None, directory=None,
-                    chat_review=None):
+                    chat_review=None, local_only=False):
         try:
             approval_targets = targets if approval_targets is None else approval_targets
             hash_options = hash_options or {}
@@ -2356,8 +2388,9 @@ class Server:
                     details.append('%s: %s' % (label, ', '.join(values)[:320]))
             preview = '\n'.join(details + [preview])
             review = self._exact_review(rel, targets, approval_targets, kind, tags, h, params, window)
-            delegated = not chat_review and self._has_apply_grant(review)
-            phone = review and getattr(self.cfg, 'phone_approvals', False) and not delegated and not chat_review
+            delegated = not local_only and not chat_review and self._has_apply_grant(review)
+            phone = (not local_only and review and getattr(self.cfg, 'phone_approvals', False)
+                     and not delegated and not chat_review)
             decision = self._approve_on_phone(review, job_id, rel, targets[0], h, window, ready) if phone else None
             if chat_review:
                 if chat_review != review or not self._chat_apply_selected(review):

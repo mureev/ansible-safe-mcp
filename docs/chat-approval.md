@@ -27,6 +27,8 @@ For a reviewed single-host Linux check, the ID is the same check fingerprint use
 actual host record, project, script and shared library. The card identifies the check, host, execution account and
 version. The check is verified again immediately before dispatch.
 
-Keep access-affecting operations on the existing local approval path. Router changes, one-offs, applies tagged
-`t2` and multi-host scopes are excluded from chat approval. The owner still reviews other exact scopes for
-access-affecting behavior before adding their IDs. A removed ID invalidates a pending approval.
+Keep access-affecting operations on the existing local approval path. Router changes, one-offs and multi-host
+scopes are excluded. Before showing an apply card, the local Ansible executor lists effective static task tags
+for the captured playbook and filters. A selected `t2` task or an unreadable tag listing requires local approval.
+The owner reviews untagged and dynamically included behavior before adding an ID. A removed ID invalidates a
+pending approval.

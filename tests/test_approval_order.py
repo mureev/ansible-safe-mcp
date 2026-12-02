@@ -121,6 +121,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertIn("revoked", self.server._set.call_args.kwargs["error"])
 
     def test_chat_approval_precedes_guard_and_is_never_cached(self):
+        self.context(patch.object(asm, "permits_chat_tags", return_value=True))
         project = Path(self.server.cfg.project)
         self.server.cfg.source_project = str(project)
         self.server.cfg.chat_policy = str(project / "chat-policy.json")
@@ -176,6 +177,27 @@ class ApprovalOrderTest(unittest.TestCase):
                   ("linux", [], [host, "other"], rel), ("linux", [], [host], "oneoffs/what.yml")]
         for kind, tags, scope, path in checks:
             self.assertIsNone(self.server._exact_review(path, [host], scope, kind, tags, version, {}, 60))
+
+    def test_selected_t2_falls_back_to_local_without_phone_or_owner_grant(self):
+        self.server.cfg.phone_approvals = True
+        self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"],
+                                                  ["--tags", "web"]))
+        self.server._save_job = Mock()
+        confirm = Mock(return_value="approved")
+        with patch.object(asm, "permits_chat_tags", return_value=False), \
+                patch.object(self.server, "_chat_apply_selected", return_value=True), \
+                patch.object(self.server, "_has_apply_grant", return_value=True) as grant, \
+                patch.object(self.server, "_approve_on_phone", return_value="approve") as phone, \
+                patch.object(self.server, "_approve", return_value=(False, True, "local test")) as local, \
+                patch.object(asm.threading, "Thread") as thread:
+            self.server._start_apply({"playbook": "playbooks/test.yml", "limit": "web"}, None, confirm)
+            worker = thread.call_args.kwargs
+            worker["target"](*worker["args"], **worker["kwargs"])
+        confirm.assert_not_called()
+        grant.assert_not_called()
+        phone.assert_not_called()
+        local.assert_called_once()
+        self.launch.assert_not_called()
 
     def test_chat_check_uses_reviewed_bytes_on_one_host_and_never_caches(self):
         project = Path(self.server.cfg.project)

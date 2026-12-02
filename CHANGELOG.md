@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.5 — 2026-12-02
+
+- Check the captured apply's effective task tags locally before showing a chat card.
+- Keep jobs with selected `t2` tasks or an unavailable tag listing on the local approval path.
+
 ## 0.4.4 — 2026-12-02
 
 - Add an opt-in MCP card for exact, owner-reviewed single-host Linux applies and checks.

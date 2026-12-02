@@ -1,6 +1,7 @@
 #!/bin/bash
 # ansible-safe-mcp installer for macOS and the Claude desktop app.
 #   bash install.sh            install or update
+#   bash install.sh --app-only update the app copy without editing client configs or closing Claude
 #   bash install.sh --check    show what is installed; changes nothing
 #   bash install.sh --remove   take out the Claude entry and the installed copy (keeps state, project and venv)
 # What it does:
@@ -85,6 +86,9 @@ if action == "set":
     masks = os.environ.get("ASM_MASK_DOMAINS") or old_env.get("ASM_MASK_DOMAINS", "")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
+    phone = os.environ.get("ASM_PHONE_APPROVALS", old_env.get("ASM_PHONE_APPROVALS"))
+    if phone == "1":
+        env["ASM_PHONE_APPROVALS"] = phone
     entry = {"command": f"{venv}/bin/python", "args": ["-I", "-B", f"{app}/server/ansible_safe_mcp.py"], "env": env}
     what = "unchanged" if servers.get(name) == entry else ("replaced" if name in servers else "added")
     servers[name] = entry
@@ -137,6 +141,9 @@ if act == "set":
     masks = os.environ.get("ASM_MASK_DOMAINS") or previous.get("ASM_MASK_DOMAINS")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
+    phone = os.environ.get("ASM_PHONE_APPROVALS", previous.get("ASM_PHONE_APPROVALS"))
+    if phone == "1":
+        env["ASM_PHONE_APPROVALS"] = phone
     text += ("\n# ansible-safe-mcp (written by its install.sh)\n[mcp_servers.ansible-safe]\n"
              "command = %s\nargs = [\"-I\", \"-B\", %s]\n"
              "startup_timeout_sec = 30\ntool_timeout_sec = 120\n\n[mcp_servers.ansible-safe.env]\n"
@@ -193,7 +200,7 @@ if [ "$MODE" = remove ]; then
   exit 0
 fi
 
-[ "$MODE" = install ] || die "usage: bash install.sh [--check|--remove]"
+[ "$MODE" = install ] || [ "$MODE" = app-only ] || die "usage: bash install.sh [--check|--app-only|--remove]"
 say "ansible-safe-mcp: install"
 mkdir -p "$DEST"; chmod 700 "$DEST"
 UV="$(command -v uv || true)"
@@ -274,6 +281,11 @@ ok "installed a read-only copy at $APP"
 [ ! -d "$previous" ] || ok "previous app retained at $previous"
 rm -rf "$stage"
 trap - EXIT
+
+if [ "$MODE" = app-only ]; then
+  ok "client configs are unchanged; reconnect the MCP server to load this copy"
+  exit 0
+fi
 
 quit_claude
 backup_cfg

@@ -54,6 +54,8 @@ is a plain Ansible collection on Galaxy.
 
 ## For agents
 
+For approval links that work from both Claude and Codex, see [Phone approval](docs/phone-approval.md).
+
 Everything an agent needs, to install it and then to use it, is in **[AGENTS.md](AGENTS.md)**. Read it before installing.
 
 ## License

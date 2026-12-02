@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 — 2026-12-02
+
+- Optional passkey approval links for explicitly reviewed single-host Linux runs from either desktop client.
+- The controller owner can grant an exact Linux check temporarily without creating a reusable approval.
+- `install.sh --app-only` updates the installed copy without closing the clients or rewriting their settings.
+
 ## 0.4.0 — 2026-11-30
 
 - Linux apply refuses tag filters that would suppress the rollback guard. Confirmation requires a successful

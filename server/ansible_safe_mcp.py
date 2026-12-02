@@ -34,12 +34,14 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import check_grant  # noqa: E402
 import lint  # noqa: E402
+import phone_approval  # noqa: E402
 import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$')
@@ -86,6 +88,8 @@ class Config:
             'ASM_STATE', os.path.join(home, '.local', 'state', 'ansible-safe-mcp'))))
         self.collections = os.environ.get('ASM_COLLECTIONS', os.path.join(ROOT, 'collections'))
         self.approver = os.environ.get('ASM_APPROVER', '')
+        self.phone_approvals = os.environ.get('ASM_PHONE_APPROVALS') == '1'
+        self.check_grant = os.path.join(home, '.config', 'claude-mcp', 'ansible-safe-mcp', 'check-grant.json')
         bindir = os.environ.get('ASM_ANSIBLE_BIN', '')
         self.playbook_bin = os.path.join(bindir, 'ansible-playbook') if bindir else (
             shutil.which('ansible-playbook') or os.path.join(os.path.dirname(sys.executable), 'ansible-playbook'))
@@ -1754,7 +1758,13 @@ class Server:
             blocks = parse_routeros_check(script) if kind == 'routeros' else None
             v = check_version(kind, name, script, lib)
             rel = 'checks/%s/%s%s' % (kind, name, CHECK_EXT[kind])
-            if not self.approvals.approved(v, rel, ['*']):
+            grant = getattr(self.cfg, 'check_grant', '')
+            reviewed = kind == 'linux' and len(hosts) == 1 and grant and check_grant.permits(
+                grant, check_grant.digest(self.cfg.project, rel, v, hosts[0], hs[hosts[0]]))
+            if reviewed:
+                self.audit.write('check-approval', summary='%s %s on %s under the temporary owner grant' %
+                                 (rel, v[:12], hosts[0]))
+            elif not self.approvals.approved(v, rel, ['*']):
                 who = {'routeros': 'the read-only router account', 'windows': 'the PC\'s administrator account',
                        'openwrt': 'root'}.get(kind, 'root (sudo)')
                 text = ('Run the check %s on %s hosts, as %s?\n\nversion %s\nOnce approved, this version runs on any '
@@ -2073,6 +2083,13 @@ class Server:
                    'services': a.get('services') or [], 'inventory': {h: inventory[h] for h in scope}}
         return scope, {'approval_options': options}
 
+    def _phone_review(self, rel, targets, scope, kind, tags, version, params, window):
+        if (getattr(self.cfg, 'phone_approvals', False) and kind == 'linux' and rel.startswith('playbooks/')
+                and len(targets) == 1 and targets == scope
+                and not (tags and tags[0] == '--tags' and 't2' in tags[1].split(','))):
+            return phone_approval.review_id(version, params, window)
+        return None
+
     # ---- tool: plan
     def t_plan(self, a):
         """A full converge plan can outlast the desktop bridge's ~80 s per call, so it runs in a thread: the answer
@@ -2144,10 +2161,19 @@ class Server:
                                                          if tag_args else ''), version=h[:12])
         scope = ('\napproval also covers one-host runs on: %s' % ', '.join(approval_targets)
                  if a.get('approval_limit') is not None else '')
-        return '%s on %s%s\nversion %s: %s%s\n\n%s' % (
+        phone = ''
+        local = 'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user'
+        if getattr(self.cfg, 'phone_approvals', False):
+            window = parse_window(a.get('window', '10m'))
+            candidate = self._phone_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
+            if candidate:
+                store = phone_approval.Store(os.path.join(self.cfg.state, 'phone'))
+                phone = '\nPhone review ID: %s' % candidate
+                if store.allowed(candidate):
+                    local = 'phone approval required for each run'
+        return '%s on %s%s\nversion %s: %s%s%s\n\n%s' % (
             rel, ', '.join(targets), (' (%s)' % ' '.join(tag_args)) if tag_args else '', h[:12],
-            'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user', scope,
-            plan_text(plan))
+            local, scope, phone, plan_text(plan))
 
     # ---- tool: apply
     def t_apply(self, a):
@@ -2258,10 +2284,17 @@ class Server:
                 if values:
                     details.append('%s: %s' % (label, ', '.join(values)[:320]))
             preview = '\n'.join(details + [preview])
-            if not self.approvals.approved(h, rel, approval_targets):
-                self._set(job_id, status='awaiting-approval', plan=preview[:6000])
-                ready.set()
-            ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
+            phone = self._phone_review(rel, targets, approval_targets, kind, tags, h, params, window)
+            decision = self._approve_on_phone(phone, job_id, rel, targets[0], h, window, ready) if phone else None
+            if decision is None:
+                if not self.approvals.approved(h, rel, approval_targets):
+                    self._set(job_id, status='awaiting-approval', plan=preview[:6000])
+                    ready.set()
+                ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
+            else:
+                ok, asked, how = decision == 'approve', True, 'phone: ' + decision
+                self._set(job_id, status='preparing', approval_url=None)
+                self.audit.write('phone-approval', summary='%s %s (job %s)' % (decision, rel, job_id), version=h[:12])
             if not ok:
                 self._set(job_id, status='declined', asked=True, error=how)
                 self.audit.write('apply', summary='%s declined (%s)' % (rel, how), version=h[:12])
@@ -2382,6 +2415,25 @@ class Server:
         if ok:
             self.approvals.add(h, rel, targets)
         return ok, True, how
+
+    def _approve_on_phone(self, review, job, rel, host, version, window, ready):
+        store = phone_approval.Store(os.path.join(self.cfg.state, 'phone'))
+        identifier = store.publish(review, {'job': job, 'playbook': rel, 'host': host,
+                                            'version': version, 'window': fmt_window(window)})
+        if identifier is None:
+            return None
+        deadline = time.monotonic() + phone_approval.REQUEST_TTL
+        try:
+            self._set(job, status='awaiting-approval', approval_url=f'{store.origin}/request/{identifier}')
+            ready.set()
+            while time.monotonic() < deadline:
+                decision = store.claim(identifier)
+                if decision:
+                    return decision
+                time.sleep(0.5)
+            return 'expired'
+        finally:
+            store.drop(identifier)
 
     def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed'):
         """macOS and Synology: the collection's guard script installed over SSH (launchd or systemd backend); no
@@ -2895,10 +2947,17 @@ class Server:
             return 'Job %s: planning %s on %s. Follow it with job(id="%s", wait_s=50).' % (
                 job_id, job['playbook'], ', '.join(job['targets']), job_id)
         if st == 'awaiting-approval':
+            if job.get('approval_url'):
+                return ('Job %s: show the user this phone review link for %s on %s (version %s). '
+                        'It expires within 5 minutes. Follow with job(id="%s", wait_s=50).\n\n%s' % (
+                            job_id, job['playbook'], ', '.join(job['targets']), v, job_id, job['approval_url']))
             return ('Job %s: waiting for the user to approve %s (version %s) in the dialog on the Mac; it waits up '
                     'to 5 minutes. Tell the user, then follow with job(id="%s", wait_s=50).\n\n%s' % (
                         job_id, job['playbook'], v, job_id, job.get('plan', '')))
         if st == 'declined':
+            if str(job.get('error', '')).startswith('phone: '):
+                return 'Job %s: phone approval %s for %s (version %s). Nothing changed.' % (
+                    job_id, job['error'][7:], job['playbook'], v)
             return 'Job %s: not run: the user declined %s (version %s; %s). Nothing changed.' % (
                 job_id, job['playbook'], v, job.get('error', ''))
         if st == 'failed':
@@ -3372,6 +3431,7 @@ TOOLS = [
          'paths': A('extra rollback paths for the reusable approval, matching apply'),
          'services': A('extra rollback services for the reusable approval, matching apply'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
+         'window': S('rollback window for the phone review ID, matching apply. Default 10m'),
          'tags': TAGS, 'skip_tags': SKIP_TAGS,
          'wait_s': I('seconds to wait for the answer before returning a job id (5-70). Default 60')},
         'required': ['playbook']},
@@ -3381,9 +3441,10 @@ TOOLS = [
                     'then a fresh connection and the checks must pass before the change is kept; otherwise the host '
                     'puts itself back. The first run of a playbook version (content, everything it pulls in, tags, '
                     'hosts) asks the user in a dialog on the Mac before the remote dry run on Linux; unchanged versions '
-                    'rerun without asking. Use approval_limit to approve a fixed Linux host set once, with each apply '
-                    'limited to one host. Never ask '
-                    'the user to approve in the chat. Waits up to wait_s, then returns a job id.' + UNTRUSTED,
+                    'rerun without asking. An optional controller-owned policy can require a one-use phone approval '
+                    'for an exact reviewed run. If a phone review link is returned, show it to the user promptly. '
+                    'Use approval_limit to approve a fixed Linux host set once, with each apply limited to one host. '
+                    'A chat reply is not approval. Waits up to wait_s, then returns a job id.' + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),

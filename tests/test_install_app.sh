@@ -18,6 +18,7 @@ install_fixture() (
   DEST="$dest"
   APP="$dest/app"
   VENV="$fixture/runtime"
+  MODE=app-only
   ok() { :; }
   die() { printf '%s\n' "$*" >&2; exit 1; }
   source "$fixture/promote.sh"

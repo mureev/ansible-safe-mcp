@@ -1,30 +1,34 @@
-"""Exercise the MCP approval probe over stdio with a scripted client."""
+"""Exercise MCP chat approvals over stdio with a scripted client and no SSH."""
 import json
 import os
 from pathlib import Path
 from queue import Queue
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 SERVER = Path(__file__).resolve().parents[1] / 'server/ansible_safe_mcp.py'
 
 
 class ChatApprovalTest(unittest.TestCase):
-    def start(self, capability, version='2025-11-25'):
+    def start(self, capability, version='2025-11-25', *, apply_fixture=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         folder = Path(temporary.name)
-        self.process = subprocess.Popen([sys.executable, '-B', str(SERVER)], text=True, stdin=subprocess.PIPE,
+        self.state = folder / 'state'
+        entry = [__file__, '--apply-fixture'] if apply_fixture else [str(SERVER)]
+        self.process = subprocess.Popen([sys.executable, '-B', *entry], text=True, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        env={**os.environ, 'ASM_STATE': str(folder / 'state'),
+                                        env={**os.environ, 'ASM_STATE': str(self.state),
                                              'ASM_PROJECT': str(folder / 'project')})
         self.addCleanup(self.close)
         self.messages = Queue()
-        reader = threading.Thread(target=self.read, daemon=True)
-        reader.start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         self.send(id=1, method='initialize', params={'protocolVersion': version, 'capabilities': capability})
         self.assertEqual(self.receive()['result']['protocolVersion'], version)
         self.send(method='notifications/initialized')
@@ -36,7 +40,10 @@ class ChatApprovalTest(unittest.TestCase):
     def close(self):
         if self.process.poll() is None:
             self.process.terminate()
-        self.process.communicate(timeout=5)
+        self.process.wait(timeout=5)
+        self.reader.join(timeout=2)
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            stream.close()
 
     def send(self, **message):
         self.process.stdin.write(json.dumps({'jsonrpc': '2.0', **message}) + '\n')
@@ -106,6 +113,93 @@ class ChatApprovalTest(unittest.TestCase):
         self.send(id=3, method='ping')
         self.assertEqual(self.receive()['id'], 3)
 
+    def test_apply_requires_fresh_card_and_rejects_replayed_or_cancelled_decisions(self):
+        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        apply = {'name': 'apply', 'arguments': {'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'wait_s': 0}}
+        approved = {'action': 'accept', 'content': {'decision': 'Approve once'}}
+
+        self.send(id=2, method='tools/call', params=apply)
+        first = self.receive()
+        self.assertEqual(first['method'], 'elicitation/create')
+        self.assertIn('Run playbooks/demo.yml on fixture once?', first['params']['message'])
+        self.assertRegex(first['params']['message'], r'Version: [a-f0-9]{64}')
+        self.send(id=first['id'], result={'action': 'decline'})
+        response = self.receive()
+        self.assertEqual(response['id'], 2)
+        self.assertTrue(response['result']['isError'])
+        self.assertIn('nothing ran', response['result']['content'][0]['text'])
+        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+
+        self.send(id=3, method='tools/call', params=apply)
+        second = self.receive()
+        self.assertNotEqual(first['id'], second['id'])
+        self.send(id=first['id'], result=approved)
+        self.send(id=4, method='ping')
+        self.assertEqual(self.receive()['id'], 4)
+        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+        self.send(method='notifications/cancelled', params={'requestId': 3})
+        cancellation = self.receive()
+        self.assertEqual(cancellation['method'], 'notifications/cancelled')
+        self.assertEqual(cancellation['params']['requestId'], second['id'])
+        self.send(id=second['id'], result=approved)
+
+        self.send(id=5, method='tools/call', params=apply)
+        third = self.receive()
+        self.assertNotEqual(second['id'], third['id'])
+        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+        self.send(id=third['id'], result=approved)
+        response = self.receive()
+        self.assertEqual(response['id'], 5)
+        self.assertFalse(response['result']['isError'])
+        job = re.search(r'Job ([a-f0-9]+)', response['result']['content'][0]['text'])[1]
+        self.send(id=6, method='tools/call', params={'name': 'job', 'arguments': {'id': job, 'wait_s': 5}})
+        response = self.receive()
+        self.assertIn('fixture stopped before SSH', response['result']['content'][0]['text'])
+
+        self.send(id=7, method='tools/call', params=apply)
+        retry = self.receive()
+        self.assertEqual(retry['method'], 'elicitation/create')
+        self.assertNotEqual(retry['id'], third['id'])
+        self.send(id=retry['id'], result={'action': 'cancel'})
+        response = self.receive()
+        self.assertTrue(response['result']['isError'])
+        self.assertEqual([path.name for path in (self.state / 'jobs').iterdir()], [job])
+
+
+def run_apply_fixture():
+    sys.path.insert(0, str(SERVER.parent))
+    import ansible_safe_mcp as asm
+
+    class FixtureController(asm.Server):
+        def __init__(self):
+            super().__init__()
+            rel = 'playbooks/demo.yml'
+            (Path(self.cfg.project) / rel).write_text('- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
+            host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
+                    'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
+            asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host}}})
+            self.cfg.chat_policy = str(Path(self.cfg.state) / 'chat-policy.json')
+            with tempfile.TemporaryDirectory(dir=self.cfg.state) as directory:
+                staged = asm.stage_project(self.cfg, rel, directory)
+                version = asm.version_hash(staged, rel, ['fixture'], [], approval_options={
+                    'checks': ['ssh'], 'paths': [], 'services': [], 'inventory': {'fixture': host}})
+            review = asm.phone_approval.review_id(version, {}, 600)
+            policy = Path(self.cfg.chat_policy)
+            policy.write_text(json.dumps({'digests': [asm.check_grant.apply_digest(self.cfg.project, review)]}))
+            policy.chmod(0o600)
+
+        def _plan(self, *args, **kwargs):
+            raise asm.ToolError('fixture stopped before SSH')
+
+        def _approve(self, *args, **kwargs):
+            raise AssertionError('local dialog called for a selected chat approval')
+
+    with patch.object(asm, 'Server', FixtureController), patch.object(asm, 'list_targets', return_value=['fixture']):
+        asm.main()
+
 
 if __name__ == '__main__':
-    unittest.main()
+    if sys.argv[1:] == ['--apply-fixture']:
+        run_apply_fixture()
+    else:
+        unittest.main()

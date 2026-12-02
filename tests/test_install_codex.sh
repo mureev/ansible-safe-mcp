@@ -17,6 +17,8 @@ command = "/old/python"
 [mcp_servers.ansible-safe.env]
 ASM_PROJECT = "/old"
 ASM_MASK_DOMAINS = "old.example"
+ASM_PHONE_APPROVALS = "1"
+ASM_CHAT_APPROVALS = "1"
 
 [profiles.fast]
 model = "o4"
@@ -25,18 +27,20 @@ ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; exit 1; }
 eval "$(sed -n '/^CODEX_CFG=/,/^backup_cfg() {/p' "$here/install.sh" | sed '$d')"
 CODEX_CFG="$t/config.toml" APP=/app VENV="$t/venv" PROJECT='/Users/x/my "repo"/ansible'
 PROJECT_OVERRIDE=""
-unset ASM_MASK_DOMAINS
+unset ASM_MASK_DOMAINS ASM_PHONE_APPROVALS ASM_CHAT_APPROVALS
 edit_codex set >/dev/null
 python3 - "$t/config.toml" <<'PY' || bad "set: existing settings"
 import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
 assert env["ASM_PROJECT"] == "/old" and env["ASM_MASK_DOMAINS"] == "old.example", env
+assert env["ASM_PHONE_APPROVALS"] == env["ASM_CHAT_APPROVALS"] == "1", env
 PY
 ok "update without overrides keeps the Codex project and mask"
 
 PROJECT_OVERRIDE="$PROJECT"
 export ASM_MASK_DOMAINS=example.org
+export ASM_CHAT_APPROVALS=0
 edit_codex set >/dev/null
 python3 - "$t/config.toml" <<'PY' || bad "set: content"
 import sys, tomllib
@@ -45,6 +49,7 @@ e = d["mcp_servers"]["ansible-safe"]
 assert e["command"].endswith("/venv/bin/python") and e["args"][-1] == "/app/server/ansible_safe_mcp.py", e
 assert e["env"]["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and e["env"]["ASM_MASK_DOMAINS"] == "example.org"
 assert e["tool_timeout_sec"] == 120
+assert e["env"]["ASM_PHONE_APPROVALS"] == "1" and "ASM_CHAT_APPROVALS" not in e["env"]
 assert d["model"] == "gpt-5-codex" and d["mcp_servers"]["github"]["command"] == "gh-mcp" and d["profiles"]["fast"]
 PY
 ok "set: our entry written, the rest kept"

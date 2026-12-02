@@ -202,38 +202,51 @@ fi
 
 [ "$MODE" = install ] || [ "$MODE" = app-only ] || die "usage: bash install.sh [--check|--app-only|--remove]"
 say "ansible-safe-mcp: install"
-mkdir -p "$DEST"; chmod 700 "$DEST"
-UV="$(command -v uv || true)"
-for c in /opt/homebrew/bin/uv /usr/local/bin/uv "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
-  [ -z "$UV" ] && [ -x "$c" ] && UV="$c"
-done
-if [ -z "$UV" ] && command -v brew >/dev/null 2>&1; then
-  say "Installing uv (a Python manager) with Homebrew"; brew install uv >/dev/null && UV="$(command -v uv)"
-fi
 framework() { "$1" -I -c 'import sysconfig,sys; sys.exit(0 if sysconfig.get_config_var("PYTHONFRAMEWORK") else 1)' 2>/dev/null; }
-if [ -x "$VENV/bin/python" ] && framework "$VENV/bin/python" && [ -n "$UV" ]; then
-  warn "the old venv runs on a framework Python (Python.app); replacing it"
-  rm -rf "$VENV"
-fi
-if [ ! -x "$VENV/bin/python" ]; then
-  if [ -n "$UV" ]; then
-    "$UV" python install 3.12 >/dev/null 2>&1 || true
-    "$UV" venv -q --python 3.12 --python-preference only-managed "$VENV" || die "uv could not make the venv"
-  else
-    PY="$(find_python)" || die "needs uv (brew install uv) or Python 3.10+."
-    "$PY" -m venv "$VENV"
-  fi
-  ok "venv created at $VENV"
-fi
-framework "$VENV/bin/python" && warn "this Python is a framework build: allow \"Python\" in System Settings > Privacy & Security > Local Network, or install uv and run this again"
-ok "Python: $("$VENV/bin/python" -c 'import platform,sys; print(platform.python_version(), sys.base_prefix)')"
-if ! "$VENV/bin/python" -I -c 'from ansible.release import __version__ as v
+runtime_ok() {
+  [ -x "$VENV/bin/python" ] && [ -x "$VENV/bin/ansible-playbook" ] &&
+    "$VENV/bin/python" -I -c 'from ansible.release import __version__ as v
 import sys
-sys.exit(0 if (2,17) <= tuple(map(int, v.split(".")[:2])) < (2,24) else 1)' 2>/dev/null; then
-  if [ -n "$UV" ]; then "$UV" pip install -q --python "$VENV/bin/python" "ansible-core>=2.17,<2.24"
-  else "$VENV/bin/python" -m pip install -q "ansible-core>=2.17,<2.24"; fi
+sys.exit(0 if sys.version_info >= (3,10) and (2,17) <= tuple(map(int, v.split(".")[:2])) < (2,24) else 1)' 2>/dev/null
+}
+if [ "$MODE" = app-only ]; then
+  runtime_ok || die "--app-only requires an existing supported Ansible runtime; run a full install to repair it"
+else
+  mkdir -p "$DEST"; chmod 700 "$DEST"
+  UV="$(command -v uv || true)"
+  for c in /opt/homebrew/bin/uv /usr/local/bin/uv "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
+    [ -z "$UV" ] && [ -x "$c" ] && UV="$c"
+  done
+  if [ -z "$UV" ] && command -v brew >/dev/null 2>&1; then
+    say "Installing uv (a Python manager) with Homebrew"; brew install uv >/dev/null && UV="$(command -v uv)"
+  fi
+  if [ -x "$VENV/bin/python" ] && framework "$VENV/bin/python" && [ -n "$UV" ]; then
+    warn "the old venv runs on a framework Python (Python.app); replacing it"
+    rm -rf "$VENV"
+  fi
+  if [ ! -x "$VENV/bin/python" ]; then
+    if [ -n "$UV" ]; then
+      "$UV" python install 3.12 >/dev/null 2>&1 || true
+      "$UV" venv -q --python 3.12 --python-preference only-managed "$VENV" || die "uv could not make the venv"
+    else
+      PY="$(find_python)" || die "needs uv (brew install uv) or Python 3.10+."
+      "$PY" -m venv "$VENV"
+    fi
+    ok "venv created at $VENV"
+  fi
+  if ! runtime_ok; then
+    if [ -n "$UV" ]; then "$UV" pip install -q --python "$VENV/bin/python" "ansible-core>=2.17,<2.24"
+    else "$VENV/bin/python" -m pip install -q "ansible-core>=2.17,<2.24"; fi
+    runtime_ok || die "could not prepare a supported Ansible runtime"
+  fi
+  if codex_wanted && ! "$VENV/bin/python" -I -c 'import tomllib' 2>/dev/null; then
+    die "Codex configuration requires Python 3.11 or newer; use a supported runtime and retry"
+  fi
 fi
-ok "$("$VENV/bin/ansible-playbook" --version | head -1)"
+framework "$VENV/bin/python" && warn "this Python is a framework build: allow \"Python\" in System Settings > Privacy & Security > Local Network"
+ok "Python: $("$VENV/bin/python" -c 'import platform,sys; print(platform.python_version(), sys.base_prefix)')"
+ansible_version=$("$VENV/bin/ansible-playbook" --version) || die "ansible-playbook failed its version check"
+ok "${ansible_version%%$'\n'*}"
 
 stage=$(mktemp -d "$DEST/.app-stage.XXXXXXXX")
 new_app="$DEST/.app-new.${stage##*.}"

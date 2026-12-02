@@ -191,13 +191,15 @@ The timers are a normal Ansible collection, [`mureev.confirmed` on Galaxy](https
 
 ## Install
 
-**Requirements:** macOS with the Claude desktop app (chat or Cowork) or OpenAI Codex (CLI or app); Python 3.10+ (the installer gets one with `uv` if needed);
+**Requirements:** macOS with the Claude desktop app (chat or Cowork) or OpenAI Codex (CLI or app), and Python
+3.10+ (3.11+ for Codex registration). The installer gets Python with `uv` if needed.
 SSH access to each host with two accounts: one that can only read (no sudo, not in the `docker` group) and one with
 passwordless sudo, both accepting a key from your ssh-agent.
 
 **Per kind of host:** Linux needs Python for Ansible's modules; `create_look=true` makes the look account for you. macOS needs nothing extra: reads, the guard and the
 change all go over plain SSH, so playbooks there are `raw` shell commands (run with sudo), and changes take
-`paths=[...]`. Windows needs the OpenSSH server and an administrator change account; playbooks there are
+`paths=[...]`. Use physical snapshot paths such as `/private/var/tmp/...` on macOS, where `/var` is a symlink.
+Windows needs the OpenSSH server and an administrator change account; playbooks there are
 `raw` PowerShell commands, and changes take `paths=[...]` (registry keys as `HKLM:\...`, or files). Synology NAS: `kind="synology"`
 (DSM's Python is too old for Ansible, so it works like macOS: raw commands over SSH, `paths=[...]`; DSM lets only
 administrators log in over SSH, so one account does both). RouterOS needs a
@@ -215,10 +217,15 @@ It makes a venv with `ansible-core` at `~/.config/claude-mcp/ansible-safe-mcp/ve
 server and the collection next to it, checks the copy answers the MCP handshake, backs up
 `claude_desktop_config.json` and adds only the `ansible-safe` entry. **Codex:** when `~/.codex` exists (or with
 `ASM_CODEX=1`), it also writes `[mcp_servers.ansible-safe]` into `~/.codex/config.toml` (backed up first; nothing
-else in it changes), with `tool_timeout_sec = 120`; restart Codex to load it. Codex reads this file (`AGENTS.md`)
-too. The approval dialog is the server's own, so it works the same from either client. `--check` shows what is installed and changes
-nothing; `--remove` takes the entry and the copy out. Your playbooks live in `~/ansible-safe` (a git repo: every file
+else in it changes), with `tool_timeout_sec = 120`; reconnect the MCP server to load it. Codex reads this file
+(`AGENTS.md`) too. The default approval is a local dialog. A compatible client can use the opt-in
+[in-chat approval](docs/chat-approval.md) for exact reviewed scopes. `--check` reports the installed copy.
+`--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` (a git repo: every file
 the agent writes is a commit), or in `ASM_PROJECT`; state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
+
+Run `bash install.sh --app-only` between jobs to update an existing installation. It validates the staged copy,
+keeps the previous copy for rollback, and preserves the Python environment and client settings. Reconnect MCP in
+each client to load the updated copy.
 
 **Local Network:** macOS asks before a new program may reach devices on your LAN. Allow "Python" when it asks
 (or in System Settings → Privacy & Security → Local Network); until then LAN hosts fail with "No route to host".

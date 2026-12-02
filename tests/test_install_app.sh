@@ -4,13 +4,64 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 fixture="$(mktemp -d)"
 trap 'chmod -R u+w "$fixture"; rm -rf "$fixture"' EXIT
+export ANSIBLE_LOCAL_TEMP="$fixture/ansible-local"
 mkdir -p "$fixture/source/server" "$fixture/source/collections" "$fixture/target/app" "$fixture/runtime/bin"
-ln -s "$(command -v python3)" "$fixture/runtime/bin/python"
+export ASM_FIXTURE_PYTHON="$(command -v python3)"
+cat > "$fixture/runtime/bin/python" <<'SH'
+#!/usr/bin/env bash
+if [[ "$*" == *PYTHONFRAMEWORK* ]]; then exit 0; fi
+exec "$ASM_FIXTURE_PYTHON" "$@"
+SH
+chmod +x "$fixture/runtime/bin/python"
+ln -s "$(command -v ansible-playbook)" "$fixture/runtime/bin/ansible-playbook"
+printf 'dependency\n' > "$fixture/runtime/optional-dependency"
 printf 'old\n' > "$fixture/target/app/version"
 chmod -R a-w "$fixture/target/app"
 touch "$fixture/source/LICENSE"
 sed -n '/^stage=\$(mktemp/,/^quit_claude$/{ /^quit_claude$/d; p; }' "$here/install.sh" > "$fixture/promote.sh"
 test -s "$fixture/promote.sh"
+sed -n '/^framework() /,/^stage=\$(mktemp/{ /^stage=\$(mktemp/d; p; }' "$here/install.sh" > "$fixture/runtime.sh"
+test -s "$fixture/runtime.sh"
+
+app_only_runtime() (
+  VENV="$1"
+  DEST="$fixture/runtime-target"
+  MODE=app-only
+  ok() { :; }
+  warn() { :; }
+  die() { printf '%s\n' "$*"; exit 1; }
+  source "$fixture/runtime.sh"
+)
+
+app_only_runtime "$fixture/runtime"
+test "$(cat "$fixture/runtime/optional-dependency")" = dependency
+test ! -e "$fixture/runtime-target"
+if app_only_runtime "$fixture/unavailable"; then
+  echo "expected app-only to refuse a missing runtime" >&2
+  exit 1
+fi
+test ! -e "$fixture/unavailable"
+test ! -e "$fixture/runtime-target"
+
+sed -n '/^edit_cfg() /,/^# OpenAI Codex/{ /^# OpenAI Codex/d; p; }' "$here/install.sh" > "$fixture/claude.sh"
+(
+  unset ASM_PHONE_APPROVALS ASM_CHAT_APPROVALS
+  CFG="$fixture/claude.json" NAME=ansible-safe APP="$fixture/target/app" VENV="$fixture/runtime" PROJECT=/fixture
+  printf '%s\n' '{"mcpServers":{"ansible-safe":{"env":{"ASM_PHONE_APPROVALS":"1","ASM_CHAT_APPROVALS":"1"}},"fixture":{"command":"unchanged"}}}' > "$CFG"
+  source "$fixture/claude.sh"
+  edit_cfg set >/dev/null
+  cp "$CFG" "$fixture/claude-preserved.json"
+  ASM_CHAT_APPROVALS=0 edit_cfg set >/dev/null
+  python3 - "$CFG" "$fixture/claude-preserved.json" <<'PY'
+import json, sys
+
+current, preserved = (json.load(open(path))["mcpServers"] for path in sys.argv[1:])
+assert current["fixture"] == preserved["fixture"] == {"command": "unchanged"}
+assert preserved["ansible-safe"]["env"]["ASM_CHAT_APPROVALS"] == "1"
+assert "ASM_CHAT_APPROVALS" not in current["ansible-safe"]["env"]
+assert current["ansible-safe"]["env"]["ASM_PHONE_APPROVALS"] == "1"
+PY
+)
 
 install_fixture() (
   dest="$1"

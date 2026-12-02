@@ -1,7 +1,6 @@
 """Send a form to the MCP client while its tool call is in progress."""
 from dataclasses import dataclass, field
 import secrets
-from textwrap import shorten
 import threading
 import time
 
@@ -13,13 +12,23 @@ def _inline(value):
     return ''.join(char if char.isprintable() else repr(char)[1:-1] for char in text) or '""'
 
 
-def apply_message(playbook, host, version, window, *, reason, params, tags, checks, paths, services):
-    lines = [f'Run once on {host}?', _inline(playbook.removeprefix('playbooks/'))]
+def apply_message(playbook, host, window, *, show_plan):
+    name = _inline(playbook.removeprefix('playbooks/'))
+    if len(name) > 48:
+        name = f'{name[:21]}…{name[-26:]}'
+        show_plan = True
+    rollback = f'Rollback · {window}'
+    if show_plan:
+        rollback += ' · See Plan'
+    return redact.redact(f'Run once on {host}?\n{name}\n{rollback}')
+
+
+def apply_details(window, *, reason, params, tags, checks, paths, services):
+    lines = []
+    reason = ' '.join(redact.redact(reason).split())
     if reason:
-        summary = shorten(redact.redact(reason), width=160, placeholder='…')
-        if summary:
-            lines.extend(('', f'Why · {_inline(summary)}'))
-    lines.extend(('', f'Rollback window · {window}', f'Version · {version[:12]}'))
+        lines.append(f'Why · {_inline(reason)}')
+    lines.append(f'Rollback window · {window}')
     if checks == ['ssh']:
         lines.append('Verify · SSH')
     else:
@@ -35,8 +44,8 @@ def apply_message(playbook, host, version, window, *, reason, params, tags, chec
     return redact.redact('\n'.join(lines))
 
 
-def check_message(name, host, version):
-    return f'Run check once on {host}?\n{name}\n\nRuns as root\nVersion · {version[:12]}'
+def check_message(name, host):
+    return f'Run check on {host} as root?\n{name}'
 
 
 @dataclass

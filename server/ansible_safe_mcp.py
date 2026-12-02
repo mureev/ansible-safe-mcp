@@ -34,7 +34,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from chat_approval import ChatApproval, apply_message, check_message  # noqa: E402
+from chat_approval import ChatApproval, apply_details, apply_message, check_message  # noqa: E402
 import check_grant  # noqa: E402
 import lint  # noqa: E402
 import redact  # noqa: E402
@@ -1774,7 +1774,7 @@ class Server:
         fingerprint = check_grant.digest(self.cfg.project, rel, version, target, hs[target])
         if not self._chat_check_selected(fingerprint, version, rel, self._chat_digests()):
             return None
-        self._ask_in_chat(confirm, check_message(name, target, version))
+        self._ask_in_chat(confirm, check_message(name, target))
         return fingerprint
 
     def _chat_check_selected(self, fingerprint, version, rel, digests):
@@ -2272,6 +2272,7 @@ class Server:
                 {'routeros': routeros_plan_text, 'openwrt': openwrt_plan_text, 'macos': macos_plan_text,
                  'synology': lambda p, t: macos_plan_text(p, t, 'a systemd timer'),
                  'windows': windows_plan_text}[kind](path, targets))
+        window = parse_window(a.get('window') or '10m')
         plan = self._plan(path, limit, params, tag_args)
         h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
         approved = self.approvals.approved(h, rel, approval_targets)
@@ -2283,7 +2284,6 @@ class Server:
         local = 'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user'
         chat_enabled = getattr(self.cfg, 'chat_policy', '')
         if a.get('window') is not None or chat_enabled or getattr(self.cfg, 'check_grant', ''):
-            window = parse_window(a.get('window') or '10m')
             candidate = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
             chat_selected = self._chat_apply_selected(candidate, h, rel, approval_targets)
             delegated = not chat_selected and self._has_apply_grant(candidate)
@@ -2296,9 +2296,12 @@ class Server:
                     local = 'one-time in-chat approval required'
                 elif delegated:
                     local = 'approved by a temporary owner grant'
-        return '%s on %s%s\nversion %s: %s%s%s\n\n%s' % (
-            rel, ', '.join(targets), (' (%s)' % ' '.join(tag_args)) if tag_args else '', h[:12],
-            local, scope, ''.join('\n' + line for line in fingerprints), plan_text(plan))
+        options = hash_options['approval_options']
+        details = apply_details(fmt_window(window), reason=str(a.get('why') or ''), params=params, tags=tag_args,
+                                checks=options['checks'], paths=options['paths'], services=options['services'])
+        return '%s on %s\nversion %s: %s%s%s\n\n%s\n\n%s' % (
+            rel, ', '.join(targets), h[:12], local, scope, ''.join('\n' + line for line in fingerprints),
+            details, plan_text(plan))
 
     # ---- tool: apply
     def t_apply(self, a, confirm_in_chat=None):
@@ -2360,11 +2363,13 @@ class Server:
         chat_selected = self._chat_apply_selected(review, h, rel, approval_targets)
         local_only = chat_selected and not permits_alternate_approval_tags(self.cfg, path, targets[0], params, tag_args)
         if chat_selected and not local_only:
-            message = apply_message(rel, targets[0], h, fmt_window(window), reason=str(a.get('why') or ''),
-                                    params=params, tags=tag_args, checks=checks, paths=extra_paths,
-                                    services=extra_services)
-            if len(message) > 4000:
+            window_text = fmt_window(window)
+            details = apply_details(window_text, reason='', params=params, tags=tag_args, checks=checks,
+                                    paths=extra_paths, services=extra_services)
+            if len(details) > 4000:
                 raise ToolError('too many run details to show in a chat approval; nothing ran')
+            show_plan = bool(a.get('why') or params or tag_args or checks != ['ssh'] or extra_paths or extra_services)
+            message = apply_message(rel, targets[0], window_text, show_plan=show_plan)
             self._ask_in_chat(confirm_in_chat, message)
             chat_review = review
         job_id = time.strftime('%m%d%H%M') + secrets.token_hex(2)
@@ -3560,13 +3565,14 @@ TOOLS = [
                      'openWorldHint': False}},
     {'name': 'plan', 'title': 'Plan',
      'description': 'Check mode with diff: what a playbook would change on each host, what would be snapshotted, '
-                    'and whether this playbook version is already approved. Changes nothing and never asks. Use it '
-                    'when the user wants a diff before approving. A long plan returns a job id: follow it with job(status).'
+                    'and whether this playbook version is already approved. The Linux plan includes the matching '
+                    'apply options. Changes nothing and never asks. A long plan returns a job id: follow it with job(status).'
                     + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern to plan for. Default: the play\'s hosts'),
          'approval_limit': S('optional Linux host scope for one-host-at-a-time approvals; match the apply options'),
+         'why': S('optional reason to display with the Linux run details, matching apply'),
          'checks': A('checks for the reusable approval, matching apply'),
          'paths': A('extra rollback paths for the reusable approval, matching apply'),
          'services': A('extra rollback services for the reusable approval, matching apply'),
@@ -3589,7 +3595,7 @@ TOOLS = [
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),
          'approval_limit': S('optional fixed Linux host set approved for sequential applies; limit must select one of them'),
-         'why': S('short summary of the change for the approval dialog. Optional'),
+         'why': S('optional reason for the change. Pass it to plan to show it alongside a compact chat card'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
          'tags': TAGS, 'skip_tags': SKIP_TAGS,
          'window': S('time to confirm before the host reverts, e.g. 90s or 30m. Default 10m'),

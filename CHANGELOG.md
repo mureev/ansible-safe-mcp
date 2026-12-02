@@ -5,7 +5,7 @@
 - Remove the separate HTTPS approval service, WebAuthn enrollment, approval links, and their configuration.
 - Route eligible new single-host Linux approval requests through the configured Codex chat without manual selection.
 - Keep existing in-chat approval IDs and scoped temporary owner grants compatible.
-- Format approval cards as readable text with a short version ID and only the applicable run details.
+- Keep chat approval cards compact and show the full Linux run details in Plan.
 
 ## 0.4.6 — 2026-12-02
 

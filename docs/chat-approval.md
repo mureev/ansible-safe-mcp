@@ -16,12 +16,13 @@ or hooks that can answer forms automatically is unsuitable for this mode.
 
 Set `ASM_CHAT_APPROVALS=1` in the verified client's MCP configuration and reconnect it. Eligible single-host
 Linux checks and playbooks that would need a new approval ask in chat. Existing approvals and exact temporary
-owner grants continue to apply. For `apply`, the client presents the host, staged version and run details.
-An explicit approval starts the existing dry run and rollback guard. A chat approval authorizes one run.
+owner grants continue to apply. The `apply` card shows the target, playbook and rollback window. Use `plan`
+with the same options to review the full playbook path, version, reason, parameters, tags, checks and rollback
+settings. An explicit approval starts the existing dry run and rollback guard. A chat approval authorizes one run.
 
 An existing `chat-policy.json` can still require a fresh card for an exact operation even if it has another
 approval. This file is optional and must be private and owner-controlled if present. The card identifies the check,
-host, execution account and version. The check scope, script and policy are verified again before dispatch.
+host and execution account. The check scope, script and policy are verified again before dispatch.
 Follow the returned job ID for the check result.
 
 Keep access-affecting operations on the existing local approval path. Router changes, one-offs and multi-host

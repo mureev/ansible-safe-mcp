@@ -48,11 +48,12 @@ settings or closing the apps. Do this between jobs and reconnect before using th
 
 3. Run `apply` from Claude or Codex with the same options. Open the returned link and review the job. Declining or
    letting it expire closes the request before remote execution. Remove a review ID and its pending requests with
-   the service's `disallow REVIEW_ID` command.
+   the service's `disallow REVIEW_ID` command. The server checks the allowlist again after the dry run.
 
 The review ID covers the staged files, inventory, targets, tags, guard options, parameters and window. Review a new
 ID after any of these inputs changes. Keep access-affecting changes on the local approval path. Router changes,
-`hands`, host enrollment, project checks, multi-host scopes and applies tagged `t2` use the existing client flow.
+`hands`, host enrollment, project checks, multi-host scopes and applies selecting static `t2` tasks use the local
+approval policy for this mode, as do applies with a `t2` handler or unavailable tag inspection.
 
 ## Temporary local grants
 

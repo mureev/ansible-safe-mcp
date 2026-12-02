@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import stat
 import time
 
@@ -43,12 +44,14 @@ def _read_private(path):
         return None
 
 
-def selects(path, fingerprint):
-    """Select the chat channel without authorizing the operation."""
+def chat_digests(path):
+    """Read an opted-in policy. An empty list deliberately selects no operations."""
     data = _read_private(path)
-    if data is None or not isinstance(digests := data.get('digests'), list):
-        return False
-    return fingerprint in digests
+    digests = data.get('digests') if data is not None else None
+    if not isinstance(digests, list) or any(
+            not isinstance(entry, str) or not re.fullmatch(r'[0-9a-f]{64}', entry) for entry in digests):
+        raise ValueError('chat approval policy is missing, unreadable or invalid')
+    return frozenset(digests)
 
 
 def permits(path, fingerprint):

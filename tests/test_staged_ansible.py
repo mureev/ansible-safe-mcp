@@ -12,7 +12,7 @@ import ansible_safe_mcp as asm
 
 
 class StagedAnsibleTest(unittest.TestCase):
-    def test_chat_tag_preflight_uses_effective_tags_of_imported_tasks(self):
+    def test_approval_tag_preflight_uses_effective_static_tags(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             with patch.dict(os.environ, ASM_PROJECT=str(root / "project"), ASM_STATE=str(root / "state")):
@@ -27,10 +27,24 @@ class StagedAnsibleTest(unittest.TestCase):
             asm.save_inventory(cfg, {"all": {"hosts": {"fixture": {}}}})
             staged = asm.stage_project(cfg, "playbooks/main.yml", asm.scratch(cfg, "inputs"))
             captured = str(Path(staged.project) / "playbooks" / "main.yml")
-            self.assertFalse(asm.permits_chat_tags(staged, captured, "fixture", {}, []))
-            self.assertFalse(asm.permits_chat_tags(staged, captured, "fixture", {}, ["--tags", "routine"]))
-            self.assertTrue(asm.permits_chat_tags(
+            permits = asm.permits_alternate_approval_tags
+            self.assertFalse(permits(staged, captured, "fixture", {}, []))
+            self.assertFalse(permits(staged, captured, "fixture", {}, ["--tags", "routine"]))
+            self.assertTrue(permits(
                 staged, captured, "fixture", {}, ["--tags", "routine", "--skip-tags", "t2"]))
+            play = "- hosts: fixture\n  gather_facts: false\n  tasks:\n"
+            for section in ("rescue", "always"):
+                with self.subTest(section=section):
+                    Path(captured).with_name("child.yml").write_text(
+                        play + "    - block:\n        - ansible.builtin.debug: {msg: routine}\n"
+                        f"      {section}:\n        - ansible.builtin.debug: {{msg: access}}\n"
+                        "          tags: [t2, routine]\n")
+                    self.assertFalse(permits(staged, captured, "fixture", {}, ["--tags", "routine"]))
+            Path(captured).with_name("child.yml").write_text(
+                play + "    - ansible.builtin.debug: {msg: routine}\n      tags: [routine]\n"
+                "  handlers:\n    - name: access handler\n      ansible.builtin.debug: {msg: access}\n"
+                "      tags: [t2]\n")
+            self.assertFalse(permits(staged, captured, "fixture", {}, ["--tags", "routine"]))
 
     def test_inventory_role_and_relative_assets_survive_checkout_edits(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -63,7 +77,8 @@ class StagedAnsibleTest(unittest.TestCase):
                 f'    dest: "{output}"\n')
             inventory = Path(cfg.inventory)
             inventory.write_text(
-                "all: {hosts: {fixture: {ansible_connection: local, asm_change_user: fixture}}}\n")
+                "all:\n  hosts:\n    fixture:\n      ansible_connection: local\n      asm_change_user: fixture\n"
+                f"      ansible_remote_tmp: '{root / 'remote-tmp'}'\n")
 
             staged = asm.stage_project(cfg, path, asm.scratch(cfg, "inputs"))
             staged_play = str(Path(staged.project) / path)

@@ -441,31 +441,26 @@ def list_targets(cfg, playbook, limit):
     return sorted(hosts)
 
 
-def permits_chat_tags(cfg, playbook, target, params, tags):
-    """Ask the local executor for the effective static tags, without contacting the target."""
+def permits_alternate_approval_tags(cfg, playbook, target, params, tags):
+    """Inspect static tasks using the same Python as the configured Ansible executable."""
     directory = scratch(cfg, 'tags')
     try:
+        with open(cfg.playbook_bin, 'rb') as entry:
+            header = entry.readline(512).decode().strip()
+        python = shlex.split(header[2:]) if header.startswith('#!') else []
+        if not python or not re.fullmatch(r'python(?:\d+(?:\.\d+)?)?', os.path.basename(python[-1])):
+            return False
         vf = os.path.join(directory, 'vars.yml')
         write_vars(vf, 'change', params)
-        cmd = [cfg.playbook_bin, playbook, '--list-tags', '-e', '@' + vf, '--limit', target, *tags]
-        env = ansible_env(cfg)
-        env['ANSIBLE_STDOUT_CALLBACK'] = 'default'
-        result = subprocess.run(cmd, cwd=cfg.project, env=env, capture_output=True, text=True, timeout=15,
+        inspector = os.path.join(os.path.dirname(__file__), 'task_tags.py')
+        cmd = [*python, '-I', '-B', inspector, playbook, '--list-tags', '-e', '@' + vf, '--limit', target, *tags]
+        result = subprocess.run(cmd, cwd=cfg.project, env=ansible_env(cfg), capture_output=True, timeout=15,
                                 stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+        return result.returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
     finally:
         shutil.rmtree(directory, ignore_errors=True)
-    if result.returncode:
-        return False
-    task_lists = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('TASK TAGS:')]
-    if not task_lists:
-        return False
-    for line in task_lists:
-        match = re.fullmatch(r'TASK TAGS: \[([^\[\]]*)\]', line)
-        if not match or any(tag.strip().casefold() == 't2' for tag in match[1].split(',')):
-            return False
-    return True
 
 
 # ------------------------------------------------------------------------------------------------ approvals
@@ -1152,6 +1147,8 @@ def load_check(cfg, kind, name):
 
 
 def check_version(kind, name, script, lib):
+    if '\0' in script or '\0' in lib:
+        raise ToolError('check scripts and libraries cannot contain NUL bytes')
     h = hashlib.sha256()
     for part in ('check', kind, name, lib, script):
         h.update(part.encode() + b'\0')
@@ -1649,10 +1646,12 @@ class Server:
                 raise ToolError('give one of check, read or command')
             name, tmo = str(a['check']), int(a.get('timeout') or 180)
             chat_check = self._approve_check_in_chat(pattern, name, inv, confirm_in_chat)
+            still = ('The chat-approved check was submitted' if chat_check else
+                     'The check is still running (or waiting for the user to approve this script '
+                     'version in the dialog on the Mac)')
             return self._background('check', 'check %s on %s' % (name, pattern),
-                                    lambda: self._look_check(pattern, name, tmo, chat_check), a,
-                                    'The check is still running (or waiting for the user to approve this script '
-                                    'version in the dialog on the Mac)')
+                                    lambda: self._look_check(pattern, name, tmo, chat_check), a, still,
+                                    wait_for_result=not chat_check)
         if bool(read) == bool(command):
             raise ToolError('give either read (%s), command, or check (a script in checks/<kind>/)' % ', '.join(
                 sorted(set(READS['linux']) | {'logs', 'guard'})))
@@ -1761,22 +1760,29 @@ class Server:
                              for h in sorted(per))
 
     def _approve_check_in_chat(self, pattern, name, inventory, confirm):
-        path = getattr(self.cfg, 'chat_policy', '')
-        if not path or not CHECK_NAME_RE.fullmatch(name):
+        if not getattr(self.cfg, 'chat_policy', '') or not CHECK_NAME_RE.fullmatch(name):
             return None
-        host = hosts_of(inventory).get(pattern)
-        if not host or host.get('asm_kind', 'linux') != 'linux' or self._resolve(pattern) != [pattern]:
+        hs = hosts_of(inventory)
+        targets = self._check_targets(pattern, hs)
+        if len(targets) != 1 or hs[targets[0]].get('asm_kind', 'linux') != 'linux':
             return None
         script, lib = load_check(self.cfg, 'linux', name)
         if script is None:
             return None
         rel = 'checks/linux/%s.sh' % name
         version = check_version('linux', name, script, lib)
-        fingerprint = check_grant.digest(self.cfg.project, rel, version, pattern, host)
-        if not check_grant.selects(path, fingerprint):
+        target = targets[0]
+        fingerprint = check_grant.digest(self.cfg.project, rel, version, target, hs[target])
+        if fingerprint not in self._chat_digests():
             return None
-        self._ask_in_chat(confirm, 'Run check %s on %s once as root?\nVersion: %s' % (rel, pattern, version))
+        self._ask_in_chat(confirm, 'Run check %s on %s once as root?\nVersion: %s' % (rel, target, version))
         return fingerprint
+
+    def _check_targets(self, pattern, hs):
+        targets = self._resolve(pattern)
+        if any(h not in hs for h in targets):
+            raise ToolError('the check host inventory changed; submit the request again')
+        return [h for h in targets if hs[h].get('asm_kind') != 'jump']
 
     def _look_check(self, pattern, name, timeout, chat_check=None):
         """Run checks/<kind>/<name> on each matched host: root on Linux, macOS and Synology (sudo), the router's
@@ -1784,8 +1790,8 @@ class Server:
         if not CHECK_NAME_RE.match(name):
             raise ToolError('check: a name such as docker or firewall (letters, digits, -)')
         hs = hosts_of(load_inventory(self.cfg))
-        targets = [h for h in self._resolve(pattern) if hs.get(h, {}).get('asm_kind') != 'jump']
-        if chat_check and (targets != [pattern] or hs.get(pattern, {}).get('asm_kind', 'linux') != 'linux'):
+        targets = self._check_targets(pattern, hs)
+        if chat_check and (len(targets) != 1 or hs[targets[0]].get('asm_kind', 'linux') != 'linux'):
             raise ToolError('the host scope changed after chat approval; nothing ran')
         if not targets:
             return 'No hosts matched %r (jump hosts are not checked).' % pattern
@@ -1813,15 +1819,17 @@ class Server:
             v = check_version(kind, name, script, lib)
             rel = 'checks/%s/%s%s' % (kind, name, CHECK_EXT[kind])
             grant = getattr(self.cfg, 'check_grant', '')
-            reviewed = kind == 'linux' and len(targets) == 1 and grant and check_grant.permits(
-                grant, check_grant.digest(self.cfg.project, rel, v, hosts[0], hs[hosts[0]]))
+            digests = self._chat_digests() if kind == 'linux' else frozenset()
+            fingerprints = [check_grant.digest(self.cfg.project, rel, v, h, hs[h]) for h in hosts] if (
+                kind == 'linux' and (digests or chat_check or (grant and len(targets) == 1))) else []
             if chat_check:
-                current = check_grant.digest(self.cfg.project, rel, v, hosts[0], hs[hosts[0]])
-                if current != chat_check or not check_grant.selects(self.cfg.chat_policy, current):
+                if fingerprints != [chat_check] or chat_check not in digests:
                     raise ToolError('the check, host scope or policy changed after chat approval; nothing ran')
                 self.audit.write('check-approval', summary='%s %s on %s approved once in chat' %
                                  (rel, v[:12], hosts[0]))
-            elif reviewed:
+            elif digests.intersection(fingerprints):
+                raise ToolError('the check requires chat approval for one host; submit the single-host check again')
+            elif len(targets) == 1 and fingerprints and grant and check_grant.permits(grant, fingerprints[0]):
                 self.audit.write('check-approval', summary='%s %s on %s under the temporary owner grant' %
                                  (rel, v[:12], hosts[0]))
             elif not self.approvals.approved(v, rel, ['*']):
@@ -2004,6 +2012,8 @@ class Server:
         if not isinstance(content, str) or len(content) > 1_000_000:
             raise ToolError('content: the file text')
         if is_check:
+            if '\0' in content:
+                raise ToolError('check scripts and libraries cannot contain NUL bytes')
             if len(content.encode()) > CHECK_MAX:
                 raise ToolError('a check script is at most %d KB' % (CHECK_MAX // 1024))
             if parts[1] == 'routeros' and not parts[2].startswith('_lib'):
@@ -2155,10 +2165,18 @@ class Server:
         return bool(path and review and check_grant.permits(
             path, check_grant.apply_digest(self.cfg.source_project, review)))
 
-    def _chat_apply_selected(self, review):
+    def _chat_digests(self):
         path = getattr(self.cfg, 'chat_policy', '')
-        return bool(path and review and check_grant.selects(
-            path, check_grant.apply_digest(self.cfg.source_project, review)))
+        if not path:
+            return frozenset()
+        try:
+            return check_grant.chat_digests(path)
+        except ValueError as e:
+            raise ToolError('%s; fix chat-policy.json before retrying' % e) from e
+
+    def _chat_apply_selected(self, review):
+        digests = self._chat_digests() if review else frozenset()
+        return bool(digests and check_grant.apply_digest(self.cfg.source_project, review) in digests)
 
     @staticmethod
     def _ask_in_chat(confirm, message):
@@ -2183,9 +2201,9 @@ class Server:
         finally:
             shutil.rmtree(directory, ignore_errors=True)
 
-    def _background(self, kind, label, fn, a, still):
+    def _background(self, kind, label, fn, a, still, *, wait_for_result=True):
         """Run fn in a thread; answer within wait_s, else a job id (a desktop call waits ~80 s at most)."""
-        wait = max(5, min(int(a.get('wait_s', 60) or 60), 70))
+        wait = max(5, min(int(a.get('wait_s', 60) or 60), 70)) if wait_for_result else 0
         job_id = time.strftime('%m%d%H%M') + secrets.token_hex(2)
         os.makedirs(os.path.join(self.cfg.jobs, job_id), mode=0o700)
         job = {'id': job_id, 'type': kind, 'playbook': label, 'targets': [],
@@ -2206,11 +2224,12 @@ class Server:
             self._save_job(j)
         th = threading.Thread(target=work, daemon=True)
         th.start()
-        th.join(wait)
-        if 'err' in box:
-            raise ToolError(box['err'])
-        if 'text' in box:
-            return box['text']
+        if wait_for_result:
+            th.join(wait)
+            if 'err' in box:
+                raise ToolError(box['err'])
+            if 'text' in box:
+                return box['text']
         return ('%s. Job %s: follow it with job(id="%s", wait_s=60); it changes nothing either way.' % (
             still, job_id, job_id))
 
@@ -2239,21 +2258,23 @@ class Server:
                  if a.get('approval_limit') is not None else '')
         fingerprints = []
         local = 'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user'
-        if (a.get('window') is not None or getattr(self.cfg, 'phone_approvals', False)
-                or getattr(self.cfg, 'chat_policy', '')):
+        phone_enabled = getattr(self.cfg, 'phone_approvals', False)
+        chat_enabled = getattr(self.cfg, 'chat_policy', '')
+        if a.get('window') is not None or phone_enabled or chat_enabled or getattr(self.cfg, 'check_grant', ''):
             window = parse_window(a.get('window') or '10m')
             candidate = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
-            if candidate:
-                if getattr(self.cfg, 'chat_policy', ''):
+            chat_selected = self._chat_apply_selected(candidate)
+            delegated = not chat_selected and self._has_apply_grant(candidate)
+            if candidate and (chat_enabled or delegated or phone_enabled) and permits_alternate_approval_tags(
+                    self.cfg, path, targets[0], params, tag_args):
+                if chat_enabled:
                     fingerprints.append('Chat approval ID: %s' %
                                         check_grant.apply_digest(self.cfg.source_project, candidate))
-                if self._chat_apply_selected(candidate):
-                    local = ('one-time in-chat approval required' if
-                             permits_chat_tags(self.cfg, path, targets[0], params, tag_args) else
-                             'selected task tags require local approval')
-                elif self._has_apply_grant(candidate):
+                if chat_selected:
+                    local = 'one-time in-chat approval required'
+                elif delegated:
                     local = 'approved by a temporary owner grant'
-                elif getattr(self.cfg, 'phone_approvals', False):
+                elif phone_enabled:
                     store = phone_approval.Store(os.path.join(self.cfg.state, 'phone'))
                     fingerprints.append('Phone review ID: %s' % candidate)
                     if store.allowed(candidate):
@@ -2320,7 +2341,7 @@ class Server:
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
         chat_review = None
         chat_selected = self._chat_apply_selected(review)
-        local_only = chat_selected and not permits_chat_tags(self.cfg, path, targets[0], params, tag_args)
+        local_only = chat_selected and not permits_alternate_approval_tags(self.cfg, path, targets[0], params, tag_args)
         if chat_selected and not local_only:
             details = json.dumps({'parameters': params, 'tags': tag_args, 'checks': checks,
                                   'rollback_paths': extra_paths, 'restart_services': extra_services})
@@ -2388,9 +2409,16 @@ class Server:
                     details.append('%s: %s' % (label, ', '.join(values)[:320]))
             preview = '\n'.join(details + [preview])
             review = self._exact_review(rel, targets, approval_targets, kind, tags, h, params, window)
-            delegated = not local_only and not chat_review and self._has_apply_grant(review)
-            phone = (not local_only and review and getattr(self.cfg, 'phone_approvals', False)
-                     and not delegated and not chat_review)
+            delegated = phone = False
+            if review and not local_only and not chat_review:
+                if self._chat_apply_selected(review):
+                    raise ToolError('the chat approval policy changed; submit a new apply')
+                delegated = self._has_apply_grant(review)
+                phone = not delegated and getattr(self.cfg, 'phone_approvals', False)
+                if (delegated or phone) and not permits_alternate_approval_tags(
+                        self.cfg, path, targets[0], params, tags):
+                    delegated = phone = False
+                    local_only = True
             decision = self._approve_on_phone(review, job_id, rel, targets[0], h, window, ready) if phone else None
             if chat_review:
                 if chat_review != review or not self._chat_apply_selected(review):
@@ -2438,8 +2466,10 @@ class Server:
                 verify_version()
             if delegated and not self._has_apply_grant(review):
                 raise ToolError('the temporary owner grant expired or was revoked before the change started')
-            if chat_review and not self._chat_apply_selected(review):
-                raise ToolError('the chat approval policy was revoked before the change started')
+            if decision == 'approve' and not phone_approval.Store(os.path.join(self.cfg.state, 'phone')).allowed(review):
+                raise ToolError('the phone approval policy was revoked before the change started')
+            if review and not local_only and bool(chat_review) != self._chat_apply_selected(review):
+                raise ToolError('the chat approval policy changed before the change started')
             self._set(job_id, status='running', asked=asked)
             self.audit.write('apply', summary='%s on %s (job %s)' % (rel, ','.join(targets), job_id), version=h[:12],
                              asked=asked, params=params)
@@ -3557,7 +3587,7 @@ TOOLS = [
          'paths': A('extra rollback paths for the reusable approval, matching apply'),
          'services': A('extra rollback services for the reusable approval, matching apply'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
-         'window': S('rollback window for the phone review ID, matching apply. Default 10m'),
+         'window': S('rollback window for exact approval IDs, matching apply. Default 10m'),
          'tags': TAGS, 'skip_tags': SKIP_TAGS,
          'wait_s': I('seconds to wait for the answer before returning a job id (5-70). Default 60')},
         'required': ['playbook']},

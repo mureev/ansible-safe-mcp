@@ -16,11 +16,16 @@ class CheckGrantTest(unittest.TestCase):
             selected = 'a' * 64
             path.write_text(json.dumps({'digests': [selected]}))
             path.chmod(0o600)
-            self.assertTrue(check_grant.selects(path, selected))
-            self.assertFalse(check_grant.selects(path, 'b' * 64))
+            self.assertEqual(check_grant.chat_digests(path), {selected})
             self.assertFalse(check_grant.permits(path, selected))
+            path.write_text('{"digests": []}')
+            self.assertFalse(check_grant.chat_digests(path))
+            path.write_text('{"digests": ["incomplete"]}')
+            with self.assertRaises(ValueError):
+                check_grant.chat_digests(path)
             path.chmod(0o644)
-            self.assertFalse(check_grant.selects(path, selected))
+            with self.assertRaises(ValueError):
+                check_grant.chat_digests(path)
 
     def test_only_exact_live_grant_in_private_file_is_allowed(self):
         with tempfile.TemporaryDirectory() as directory:

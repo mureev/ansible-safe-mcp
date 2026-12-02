@@ -1,13 +1,45 @@
 # Changelog
 
-## Unreleased
+## Unreleased (since 0.3.2)
 
-- Remove the separate HTTPS approval service, WebAuthn enrollment, approval links, and their configuration.
-- Route eligible new single-host Linux approval requests through the configured Codex chat without manual selection.
-- Keep existing in-chat approval IDs and scoped temporary owner grants compatible.
-- Keep chat approval cards compact and show the full Linux run details in Plan.
+### Codex approvals
 
-## 0.4.6 — 2026-12-02
+- An opted-in Codex client shows one-time cards for eligible new single-host Linux checks and applies. Existing
+  approvals and exact temporary owner grants continue to work. A check returns a job ID after approval.
+- Compact cards show the operation and host. Apply cards include the rollback window. The matching Linux Plan
+  shows the version, reason, parameters, tags, checks, rollback settings and diff.
+- A safe `approval_probe` tests client support without contacting hosts. Unsupported clients, blank decisions,
+  dismissals and timeouts cannot authorize a run. Claude Desktop and access-affecting changes retain local approval.
+- The separate HTTPS approval and passkey service from the withdrawn builds has been removed. Existing approval
+  fingerprints stay compatible. A temporary owner grant can cover specific operations for up to 24 hours,
+  is checked again after the apply dry run, and creates no permanent approval.
+
+### Execution and rollback
+
+- Capture project files, inventory, static imports and declared relative `approve_also` inputs once. Linux dry run
+  and apply use the same staged copy. The approval binds target connection records, checks, rollback paths and
+  services. The new fingerprint requires one approval per existing playbook and scope.
+- Reject unsafe staged paths and file types, dynamic imports, and Linux tag filters that exclude the rollback guard.
+  Inspect static task and handler tags before offering chat approval. Keep T2 and uncertain tag inspection local.
+- Run Linux jobs in individual systemd slices with cgroup v2. Stop their writers before restore, serialize rollback
+  state, preserve snapshots after failed restores, and retry an interrupted restore after boot or a matching retry.
+- Confirm Linux changes over fresh, nonmultiplexed SSH. Extension and manual revert use the job's captured
+  connection records. Reject macOS snapshot paths through symlinked parents before arming.
+- Serialize shared controller inventory, audit and approval writes. Reject NUL bytes in check scripts and libraries,
+  and recheck approved input and policy before execution.
+
+### Installation and tests
+
+- Stage and smoke-test macOS updates before atomically swapping the app. Retain the previous copy and reuse a
+  healthy Python environment. App-only updates preserve the clients' settings and load on MCP reconnect.
+- Preserve existing project and redaction settings when writing the Codex registration. Registration needs
+  Python 3.11 or later. Added offline tests on macOS and Linux and updated the docs and macOS example.
+
+## Intermediate 0.4.x history
+
+The following entries describe earlier builds. The GitHub releases for `v0.4.0` and `v0.4.6` were withdrawn.
+
+### 0.4.6 — 2026-12-02
 
 - Keep static `t2` tasks, including tasks in recovery blocks and tagged handlers, on the local approval path.
 - Enforce chat check policy for resolved host patterns and stop eligible operations when the enabled policy is unreadable.
@@ -15,33 +47,33 @@
 - Keep the existing Python environment intact on app-only upgrades.
 - Reject macOS snapshot paths through symlinked parents before arming the guard.
 
-## 0.4.5 — 2026-12-02
+### 0.4.5 — 2026-12-02
 
 - Check the captured apply's effective task tags locally before showing a chat card.
 - Keep jobs with selected `t2` tasks or an unavailable tag listing on the local approval path.
 
-## 0.4.4 — 2026-12-02
+### 0.4.4 — 2026-12-02
 
 - Add an opt-in MCP card for exact, owner-reviewed single-host Linux applies and checks.
 - Consume the card decision once and check eligibility again before remote work. Keep the existing guarded workflow.
 
-## 0.4.3 — 2026-12-02
+### 0.4.3 — 2026-12-02
 
 - Added `approval_probe` to test a client-rendered MCP approval card without contacting hosts.
 - The probe handles unsupported clients, rejects empty approval responses, and closes on cancellation or timeout.
 
-## 0.4.2 — 2026-12-02
+### 0.4.2 — 2026-12-02
 
 - Temporary local grants can cover multiple exact Linux checks and reviewed guarded single-host applies.
 - A temporary apply grant is checked again after the dry run and never creates a reusable approval.
 
-## 0.4.1 — 2026-12-02
+### 0.4.1 — 2026-12-02
 
 - Optional passkey approval links for explicitly reviewed single-host Linux runs from either desktop client.
 - The controller owner can grant an exact Linux check temporarily without creating a reusable approval.
 - `install.sh --app-only` updates the installed copy without closing the clients or rewriting their settings.
 
-## 0.4.0 — 2026-11-30
+### 0.4.0 — 2026-11-30
 
 - Linux apply refuses tag filters that would suppress the rollback guard. Confirmation requires a successful
   connection reset when fresh verification is enabled.

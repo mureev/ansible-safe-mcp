@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 — 2026-12-02
+
+- Temporary local grants can cover multiple exact Linux checks and reviewed guarded single-host applies.
+- A temporary apply grant is checked again after the dry run and never creates a reusable approval.
+
 ## 0.4.1 — 2026-12-02
 
 - Optional passkey approval links for explicitly reviewed single-host Linux runs from either desktop client.

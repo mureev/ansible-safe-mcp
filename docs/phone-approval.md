@@ -54,12 +54,13 @@ The review ID covers the staged files, inventory, targets, tags, guard options, 
 ID after any of these inputs changes. Keep access-affecting changes on the local approval path. Router changes,
 `hands`, host enrollment, project checks, multi-host scopes and applies tagged `t2` use the existing client flow.
 
-## Temporary local grants for audited checks
+## Temporary local grants
 
 The controller owner can place one `check-grant.json` in the private installation directory. The file must have
 mode `0600`, with the parent directory owned by the controller user and restricted to that user. It holds a
-`digest` from `server/check_grant.py`, plus integer UTC Unix timestamps `issued` and `expires` at most 24 hours
-apart. It authorizes exactly one Linux check version, on one host with the specified inventory record and project
-path. Removing the file revokes the grant. Successful use is recorded in the existing audit log and does not create
-a reusable native approval. The grant system only participates in `look check=`, and it is for reviewed checks
-that only read.
+`digests` array of fingerprints from `server/check_grant.py`, plus integer Unix timestamps `issued` and `expires`
+at most 24 hours apart. A check fingerprint covers the exact Linux check version, host inventory record, and
+project. An apply fingerprint covers the project and the exact reviewed single-host Linux operation, including
+its version and parameters. Limit grants to reviewed work with known effects. Removing the file revokes the grant.
+Successful use is recorded in the audit log and does not create a reusable native approval. Applies still use
+the normal dry run and rollback guard.

@@ -7,6 +7,7 @@ import shlex
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,6 +96,29 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._plan.assert_not_called()
         self.launch.assert_not_called()
         self.assertEqual(self.server._set.call_args.kwargs["status"], "declined")
+
+    def test_temporary_grant_uses_guard_without_caching_approval(self):
+        project = Path(self.server.cfg.project)
+        self.server.cfg.source_project = str(project)
+        self.server.cfg.check_grant = str(project / "grant.json")
+        review = asm.phone_approval.review_id("approved", {}, 60)
+        digest = asm.check_grant.apply_digest(project, review)
+        now = int(time.time())
+        grant = Path(self.server.cfg.check_grant)
+        grant.write_text(json.dumps({"issued": now, "expires": now + 30, "digests": [digest]}))
+        grant.chmod(0o600)
+        self.run_flow()
+        self.assertEqual(self.order, ["plan", "run"])
+        self.server._approve.assert_not_called()
+        self.server.approvals.add.assert_not_called()
+
+    def test_temporary_grant_revoked_during_dry_run_stops_apply(self):
+        with patch.object(self.server, "_has_apply_grant", side_effect=[True, False]):
+            self.run_flow()
+        self.assertEqual(self.order, ["plan"])
+        self.launch.assert_not_called()
+        self.server._approve.assert_not_called()
+        self.assertIn("revoked", self.server._set.call_args.kwargs["error"])
 
     def test_previously_approved_version_does_not_open_a_dialog(self):
         self.server.approvals.approved.return_value = True

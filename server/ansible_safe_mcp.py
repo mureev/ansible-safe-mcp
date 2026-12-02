@@ -41,7 +41,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.4.1'
+VERSION = '0.4.2'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$')
@@ -696,6 +696,7 @@ def stage_project(cfg, rel, directory):
     capture(project, project_root=True)
 
     staged = copy(cfg)
+    staged.source_project = project
     staged.project = destination(project)
     staged.inventory = os.path.join(staged.project, 'inventory', 'hosts.yml')
     # Read the copy of the setting so that a concurrent edit cannot add an unrecorded source.
@@ -1759,7 +1760,7 @@ class Server:
             v = check_version(kind, name, script, lib)
             rel = 'checks/%s/%s%s' % (kind, name, CHECK_EXT[kind])
             grant = getattr(self.cfg, 'check_grant', '')
-            reviewed = kind == 'linux' and len(hosts) == 1 and grant and check_grant.permits(
+            reviewed = kind == 'linux' and len(targets) == 1 and grant and check_grant.permits(
                 grant, check_grant.digest(self.cfg.project, rel, v, hosts[0], hs[hosts[0]]))
             if reviewed:
                 self.audit.write('check-approval', summary='%s %s on %s under the temporary owner grant' %
@@ -2083,12 +2084,17 @@ class Server:
                    'services': a.get('services') or [], 'inventory': {h: inventory[h] for h in scope}}
         return scope, {'approval_options': options}
 
-    def _phone_review(self, rel, targets, scope, kind, tags, version, params, window):
-        if (getattr(self.cfg, 'phone_approvals', False) and kind == 'linux' and rel.startswith('playbooks/')
+    def _exact_review(self, rel, targets, scope, kind, tags, version, params, window):
+        if (kind == 'linux' and rel.startswith('playbooks/')
                 and len(targets) == 1 and targets == scope
                 and not (tags and tags[0] == '--tags' and 't2' in tags[1].split(','))):
             return phone_approval.review_id(version, params, window)
         return None
+
+    def _has_apply_grant(self, review):
+        path = getattr(self.cfg, 'check_grant', '')
+        return bool(path and review and check_grant.permits(
+            path, check_grant.apply_digest(self.cfg.source_project, review)))
 
     # ---- tool: plan
     def t_plan(self, a):
@@ -2163,14 +2169,17 @@ class Server:
                  if a.get('approval_limit') is not None else '')
         phone = ''
         local = 'approved before, apply runs without asking' if approved else 'not approved yet, apply will ask the user'
-        if getattr(self.cfg, 'phone_approvals', False):
+        if a.get('window') is not None or getattr(self.cfg, 'phone_approvals', False):
             window = parse_window(a.get('window', '10m'))
-            candidate = self._phone_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
+            candidate = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
             if candidate:
-                store = phone_approval.Store(os.path.join(self.cfg.state, 'phone'))
-                phone = '\nPhone review ID: %s' % candidate
-                if store.allowed(candidate):
-                    local = 'phone approval required for each run'
+                if self._has_apply_grant(candidate):
+                    local = 'approved by a temporary owner grant'
+                elif getattr(self.cfg, 'phone_approvals', False):
+                    store = phone_approval.Store(os.path.join(self.cfg.state, 'phone'))
+                    phone = '\nPhone review ID: %s' % candidate
+                    if store.allowed(candidate):
+                        local = 'phone approval required for each run'
         return '%s on %s%s\nversion %s: %s%s%s\n\n%s' % (
             rel, ', '.join(targets), (' (%s)' % ' '.join(tag_args)) if tag_args else '', h[:12],
             local, scope, phone, plan_text(plan))
@@ -2284,9 +2293,16 @@ class Server:
                 if values:
                     details.append('%s: %s' % (label, ', '.join(values)[:320]))
             preview = '\n'.join(details + [preview])
-            phone = self._phone_review(rel, targets, approval_targets, kind, tags, h, params, window)
-            decision = self._approve_on_phone(phone, job_id, rel, targets[0], h, window, ready) if phone else None
-            if decision is None:
+            review = self._exact_review(rel, targets, approval_targets, kind, tags, h, params, window)
+            delegated = self._has_apply_grant(review)
+            phone = review and getattr(self.cfg, 'phone_approvals', False) and not delegated
+            decision = self._approve_on_phone(review, job_id, rel, targets[0], h, window, ready) if phone else None
+            if delegated:
+                ok, asked, how = True, False, 'temporary owner grant'
+                self._set(job_id, approval=how)
+                self.audit.write('apply-approval', summary='%s on %s under the temporary owner grant (job %s)' %
+                                 (rel, targets[0], job_id), version=h[:12])
+            elif decision is None:
                 if not self.approvals.approved(h, rel, approval_targets):
                     self._set(job_id, status='awaiting-approval', plan=preview[:6000])
                     ready.set()
@@ -2319,6 +2335,8 @@ class Server:
                 plan = self._plan(path, ':'.join(targets), params, tags, require_success=True)
                 self._set(job_id, plan=plan_text(plan)[:6000])
                 verify_version()
+            if delegated and not self._has_apply_grant(review):
+                raise ToolError('the temporary owner grant expired or was revoked before the change started')
             self._set(job_id, status='running', asked=asked)
             self.audit.write('apply', summary='%s on %s (job %s)' % (rel, ','.join(targets), job_id), version=h[:12],
                              asked=asked, params=params)
@@ -2965,8 +2983,11 @@ class Server:
         if st == 'interrupted':
             return 'Job %s: %s on %s: INTERRUPTED: %s' % (job_id, job['playbook'], ', '.join(job['targets']),
                                                          job.get('detail', ''))
-        head = ('Approved by the user (version %s). ' % v) if job.get('asked') else (
-            'Version %s was approved before: ran without asking. ' % v)
+        if job.get('approval') == 'temporary owner grant':
+            head = 'Approved by a temporary owner grant (version %s). ' % v
+        else:
+            head = ('Approved by the user (version %s). ' % v) if job.get('asked') else (
+                'Version %s was approved before: ran without asking. ' % v)
         lines = [head + 'Job %s: %s on %s, window %s.' % (job_id, job['playbook'], ', '.join(job['targets']),
                                                            fmt_window(job['window']))]
         if job['status'] != 'done':

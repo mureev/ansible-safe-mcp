@@ -1,4 +1,4 @@
-"""Short-lived owner grants for an exact, previously reviewed Linux check."""
+"""Short-lived owner grants for exact, previously reviewed Linux operations."""
 import hashlib
 import hmac
 import json
@@ -17,6 +17,12 @@ def digest(project, rel, version, host, inventory_record):
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def apply_digest(project, review_id):
+    return hashlib.sha256(json.dumps(
+        ['local-apply-grant-v1', os.path.realpath(project), review_id],
+        separators=(',', ':')).encode()).hexdigest()
+
+
 def permits(path, fingerprint):
     """The grant file lives in the controller's installation directory, outside the project."""
     try:
@@ -32,9 +38,13 @@ def permits(path, fingerprint):
         if len(raw) > MAX_FILE_BYTES:
             return False
         grant = json.loads(raw)
+        digests = grant.get('digests', [grant.get('digest')]) if isinstance(grant, dict) else None
+        if not isinstance(digests, list) or not digests or any(type(entry) is not str for entry in digests):
+            return False
         now = time.time()
         issued, expires = grant['issued'], grant['expires']
         return (type(issued) is int and type(expires) is int and issued <= now < expires
-                and expires - issued <= MAX_LIFETIME and hmac.compare_digest(grant['digest'], fingerprint))
+                and expires - issued <= MAX_LIFETIME
+                and any(hmac.compare_digest(entry, fingerprint) for entry in digests))
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return False

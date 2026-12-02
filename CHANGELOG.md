@@ -4,25 +4,27 @@
 
 ### Codex approvals
 
-- An opted-in Codex client shows one-time cards for eligible new single-host Linux checks and applies. Existing
-  approvals and exact temporary owner grants continue to work. A check returns a job ID after approval.
+- An opted-in Codex client shows one-time cards for eligible new single-host Linux checks and applies. A check
+  returns a job ID after approval. The installer leaves Claude on local approval when enabling Codex cards.
 - Compact cards show the operation and host. Apply cards include the rollback window. The matching Linux Plan
   shows the version, reason, parameters, tags, checks, rollback settings and diff.
 - A safe `approval_probe` tests client support without contacting hosts. Unsupported clients, blank decisions,
   dismissals and timeouts cannot authorize a run. Claude Desktop and access-affecting changes retain local approval.
-- The separate HTTPS approval and passkey service from the withdrawn builds has been removed. Existing approval
-  fingerprints stay compatible. A temporary owner grant can cover specific operations for up to 24 hours,
-  is checked again after the apply dry run, and creates no permanent approval.
+- The separate HTTPS approval and passkey service from the withdrawn builds has been removed. Exact chat and
+  temporary grant IDs from the earlier 0.4.x builds stay compatible. A temporary owner grant can cover specific
+  operations for up to 24 hours across clients using the same controller and project. The grant is checked
+  again after the apply dry run and creates no permanent approval.
 
 ### Execution and rollback
 
 - Capture project files, inventory, static imports and declared relative `approve_also` inputs once. Linux dry run
   and apply use the same staged copy. The approval binds target connection records, checks, rollback paths and
-  services. The new fingerprint requires one approval per existing playbook and scope.
+  services. Upgrading from 0.3.2 requires one new approval per existing playbook and scope.
 - Reject unsafe staged paths and file types, dynamic imports, and Linux tag filters that exclude the rollback guard.
   Inspect static task and handler tags before offering chat approval. Keep T2 and uncertain tag inspection local.
-- Run Linux jobs in individual systemd slices with cgroup v2. Stop their writers before restore, serialize rollback
-  state, preserve snapshots after failed restores, and retry an interrupted restore after boot or a matching retry.
+- Run Linux jobs in individual systemd slices with cgroup v2 and `setpriv`. Stop their writers before restore,
+  serialize rollback state, preserve snapshots after failed restores, and retry an interrupted restore after boot
+  or a matching retry.
 - Confirm Linux changes over fresh, nonmultiplexed SSH. Extension and manual revert use the job's captured
   connection records. Reject macOS snapshot paths through symlinked parents before arming.
 - Serialize shared controller inventory, audit and approval writes. Reject NUL bytes in check scripts and libraries,

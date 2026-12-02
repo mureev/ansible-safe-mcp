@@ -86,8 +86,6 @@ if action == "set":
     masks = os.environ.get("ASM_MASK_DOMAINS") or old_env.get("ASM_MASK_DOMAINS", "")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
-    if os.environ.get("ASM_CHAT_APPROVALS", old_env.get("ASM_CHAT_APPROVALS")) == "1":
-        env["ASM_CHAT_APPROVALS"] = "1"
     entry = {"command": f"{venv}/bin/python", "args": ["-I", "-B", f"{app}/server/ansible_safe_mcp.py"], "env": env}
     what = "unchanged" if servers.get(name) == entry else ("replaced" if name in servers else "added")
     servers[name] = entry
@@ -258,8 +256,19 @@ chmod -R a-w "$new_app"
 reply="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install"}}}' \
   | ASM_PROJECT="$stage/project" ASM_STATE="$stage/state" ASM_COLLECTIONS="$new_app/collections" \
     ASM_ANSIBLE_BIN="$VENV/bin" "$VENV/bin/python" -I -B "$new_app/server/ansible_safe_mcp.py" 2>&1 | head -1)"
-case "$reply" in *'"ansible-safe-mcp"'*) ok "the server answers the MCP handshake" ;;
-  *) die "the server did not answer: $reply" ;; esac
+if ! "$VENV/bin/python" -I -c '
+import json, sys
+
+response = json.loads(sys.argv[1])
+result = response["result"]
+info = result["serverInfo"]
+assert response["jsonrpc"] == "2.0" and response["id"] == 1
+assert result["protocolVersion"] == "2025-06-18"
+assert info["name"] == "ansible-safe-mcp" and isinstance(info["version"], str) and info["version"]
+' "$reply" 2>/dev/null; then
+  die "the server did not return a valid MCP handshake: $reply"
+fi
+ok "the server answers the MCP handshake"
 
 previous="$DEST/app.previous.${stage##*.}"
 "$VENV/bin/python" -I - "$new_app" "$APP" "$previous" <<'PY'

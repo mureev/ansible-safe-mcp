@@ -185,7 +185,7 @@ class ChatApprovalTest(unittest.TestCase):
         self.send(id=3, method='tools/call', params={'name': 'apply', 'arguments': args})
         card = self.receive()
         self.assertEqual(card['method'], 'elicitation/create')
-        self.assertEqual(card['params']['message'], 'Run once on fixture?\ndemo.yml\nRollback · 35m · See Plan')
+        self.assertEqual(card['params']['message'], 'Run once on fixture?\ndemo.yml\nRollback · 35m')
         self.send(id=card['id'], result={'action': 'decline'})
         self.assertIn('nothing ran', self.receive()['result']['content'][0]['text'])
         self.assertEqual(len(list((self.state / 'jobs').iterdir())), 1)  # Only the read-only plan.

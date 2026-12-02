@@ -2368,8 +2368,7 @@ class Server:
                                     paths=extra_paths, services=extra_services)
             if len(details) > 4000:
                 raise ToolError('too many run details to show in a chat approval; nothing ran')
-            show_plan = bool(a.get('why') or params or tag_args or checks != ['ssh'] or extra_paths or extra_services)
-            message = apply_message(rel, targets[0], window_text, show_plan=show_plan)
+            message = apply_message(rel, targets[0], window_text)
             self._ask_in_chat(confirm_in_chat, message)
             chat_review = review
         job_id = time.strftime('%m%d%H%M') + secrets.token_hex(2)
@@ -3588,7 +3587,8 @@ TOOLS = [
                     'puts itself back. The first run of a playbook version (content, everything it pulls in, tags, '
                     'hosts) asks the user in a dialog on the Mac before the remote dry run on Linux; unchanged versions '
                     'rerun without asking. An optional controller-owned policy can require a one-use approval card '
-                    'in the current client for an exact reviewed run. '
+                    'in the current client for an exact reviewed run. When the user asks for details, show the result '
+                    'of plan with the same options in this chat before requesting approval. '
                     'Use approval_limit to approve a fixed Linux host set once, with each apply limited to one host. '
                     'A chat reply is not approval. Waits up to wait_s, then returns a job id.' + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {

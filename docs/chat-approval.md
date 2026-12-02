@@ -14,11 +14,13 @@ or hooks that can answer forms automatically is unsuitable for this mode.
 
 ## Enable in Codex
 
-Set `ASM_CHAT_APPROVALS=1` in the verified client's MCP configuration and reconnect it. Eligible single-host
-Linux checks and playbooks that would need a new approval ask in chat. Existing approvals and exact temporary
-owner grants continue to apply. The `apply` card shows the target, playbook and rollback window. Use `plan`
-with the same options to review the full playbook path, version, reason, parameters, tags, checks and rollback
-settings. An explicit approval starts the existing dry run and rollback guard. A chat approval authorizes one run.
+Set `ASM_CHAT_APPROVALS=1` in the Codex MCP configuration and reconnect it. The installer applies this option
+only to Codex. Eligible single-host Linux checks and playbooks that would need a new approval ask in chat.
+Existing approvals and exact temporary owner grants continue to apply. The `apply` card shows the target,
+playbook and rollback window. To review details,
+ask Codex to show the plan in that chat with the same options. The `plan` tool includes the full playbook path,
+version, reason, parameters, tags, checks and rollback settings. Explicit approval starts the existing dry run and
+rollback guard. A chat approval authorizes one run.
 
 An existing `chat-policy.json` can still require a fresh card for an exact operation even if it has another
 approval. This file is optional and must be private and owner-controlled if present. The card identifies the check,
@@ -37,6 +39,7 @@ The controller owner can place `check-grant.json` in the same private install di
 restrict the parent directory to the same owner. The file holds a `digests` array from `server/check_grant.py`,
 plus Unix timestamps `issued` and `expires` at most 24 hours apart. List only reviewed operations. A grant covers
 each exact check or eligible single-host `apply`, with the same version and options. Removing the file revokes
-the grant. The controller checks again after the apply dry run, keeps the normal rollback guard, and records
+the grant. The grant applies to clients using the same controller and project. The controller checks again after
+the apply dry run, keeps the normal rollback guard, and records
 use in the audit log. A grant creates no reusable approval. An operation selected for in-chat approval still
 requires a card response.

@@ -49,18 +49,14 @@ sed -n '/^edit_cfg() /,/^# OpenAI Codex/{ /^# OpenAI Codex/d; p; }' "$here/insta
   CFG="$fixture/claude.json" NAME=ansible-safe APP="$fixture/target/app" VENV="$fixture/runtime" PROJECT=/fixture
   printf '%s\n' '{"mcpServers":{"ansible-safe":{"env":{"ASM_PHONE_APPROVALS":"1","ASM_CHAT_APPROVALS":"1"}},"fixture":{"command":"unchanged"}}}' > "$CFG"
   source "$fixture/claude.sh"
-  edit_cfg set >/dev/null
-  cp "$CFG" "$fixture/claude-preserved.json"
-  ASM_CHAT_APPROVALS=0 edit_cfg set >/dev/null
-  python3 - "$CFG" "$fixture/claude-preserved.json" <<'PY'
+  ASM_CHAT_APPROVALS=1 edit_cfg set >/dev/null
+  python3 - "$CFG" <<'PY'
 import json, sys
 
-current, preserved = (json.load(open(path))["mcpServers"] for path in sys.argv[1:])
-assert current["fixture"] == preserved["fixture"] == {"command": "unchanged"}
-assert preserved["ansible-safe"]["env"]["ASM_CHAT_APPROVALS"] == "1"
+current = json.load(open(sys.argv[1]))["mcpServers"]
+assert current["fixture"] == {"command": "unchanged"}
 assert "ASM_CHAT_APPROVALS" not in current["ansible-safe"]["env"]
-for config in (current, preserved):
-    assert "ASM_PHONE_APPROVALS" not in config["ansible-safe"]["env"]
+assert "ASM_PHONE_APPROVALS" not in current["ansible-safe"]["env"]
 PY
 )
 
@@ -76,14 +72,19 @@ install_fixture() (
   source "$fixture/promote.sh"
 )
 
-echo 'print("failed smoke")' > "$fixture/source/server/ansible_safe_mcp.py"
+cat > "$fixture/source/server/ansible_safe_mcp.py" <<'PY'
+print('{"serverInfo":{"name":"ansible-safe-mcp"}}')
+PY
 if install_fixture "$fixture/target"; then
   echo "expected smoke check to refuse the copy" >&2
   exit 1
 fi
 test "$(cat "$fixture/target/app/version")" = old
 cat > "$fixture/source/server/ansible_safe_mcp.py" <<'PY'
-print('{"serverInfo":{"name":"ansible-safe-mcp"}}')
+import json
+
+print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {
+    'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'ansible-safe-mcp', 'version': '1.0-fixture'}}}))
 PY
 install_fixture "$fixture/target"
 test -f "$fixture/target/app/server/ansible_safe_mcp.py"

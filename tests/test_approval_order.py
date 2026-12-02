@@ -155,7 +155,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._approve.assert_not_called()
 
         def confirm(message):
-            self.assertEqual(message, "Run once on web?\ntest.yml\nRollback · 1m · See Plan")
+            self.assertEqual(message, "Run once on web?\ntest.yml\nRollback · 1m")
             self.order.append("chat")
             return "approved"
 

@@ -224,8 +224,8 @@ else in it changes), with `tool_timeout_sec = 120`; reconnect the MCP server to 
 the agent writes is a commit), or in `ASM_PROJECT`; state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
 
 Run `bash install.sh --app-only` between jobs to update an existing installation. It validates the staged copy,
-keeps the previous copy for rollback, and preserves the Python environment and client settings. Reconnect MCP in
-each client to load the updated copy.
+keeps the previous copy for rollback, and preserves the Python environment and client settings. Before starting
+another job, reconnect MCP in each client that uses it and check the version reported by `status`.
 
 **Local Network:** macOS asks before a new program may reach devices on your LAN. Allow "Python" when it asks
 (or in System Settings → Privacy & Security → Local Network); until then LAN hosts fail with "No route to host".

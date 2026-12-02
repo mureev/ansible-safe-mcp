@@ -12,15 +12,9 @@ def _inline(value):
     return ''.join(char if char.isprintable() else repr(char)[1:-1] for char in text) or '""'
 
 
-def apply_message(playbook, host, window, *, show_plan):
+def apply_message(playbook, host, window):
     name = _inline(playbook.removeprefix('playbooks/'))
-    if len(name) > 48:
-        name = f'{name[:21]}…{name[-26:]}'
-        show_plan = True
-    rollback = f'Rollback · {window}'
-    if show_plan:
-        rollback += ' · See Plan'
-    return redact.redact(f'Run once on {host}?\n{name}\n{rollback}')
+    return redact.redact(f'Run once on {host}?\n{name}\nRollback · {window}')
 
 
 def apply_details(window, *, reason, params, tags, checks, paths, services):

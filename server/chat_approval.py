@@ -1,8 +1,42 @@
 """Send a form to the MCP client while its tool call is in progress."""
 from dataclasses import dataclass, field
 import secrets
+from textwrap import shorten
 import threading
 import time
+
+import redact
+
+
+def _inline(value):
+    text = str(value)
+    return ''.join(char if char.isprintable() else repr(char)[1:-1] for char in text) or '""'
+
+
+def apply_message(playbook, host, version, window, *, reason, params, tags, checks, paths, services):
+    lines = [f'Run once on {host}?', _inline(playbook.removeprefix('playbooks/'))]
+    if reason:
+        summary = shorten(redact.redact(reason), width=160, placeholder='…')
+        if summary:
+            lines.extend(('', f'Why · {_inline(summary)}'))
+    lines.extend(('', f'Rollback window · {window}', f'Version · {version[:12]}'))
+    if checks == ['ssh']:
+        lines.append('Verify · SSH')
+    else:
+        lines.extend(('', 'Verification', *(f'• {_inline(check)}' for check in checks)))
+    tag_labels = {'--tags': 'Run tags', '--skip-tags': 'Skip tags'}
+    for flag, value in zip(tags[::2], tags[1::2]):
+        lines.append(f'{tag_labels[flag]} · {_inline(value)}')
+    if params:
+        lines.extend(('', 'Parameters', *(f'• {_inline(key)} = {_inline(value)}' for key, value in params.items())))
+    for label, values in (('Additional rollback paths', paths), ('Restart on rollback', services)):
+        if values:
+            lines.extend(('', label, *(f'• {_inline(value)}' for value in values)))
+    return redact.redact('\n'.join(lines))
+
+
+def check_message(name, host, version):
+    return f'Run check once on {host}?\n{name}\n\nRuns as root\nVersion · {version[:12]}'
 
 
 @dataclass

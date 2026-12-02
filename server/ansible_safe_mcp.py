@@ -34,7 +34,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from chat_approval import ChatApproval  # noqa: E402
+from chat_approval import ChatApproval, apply_message, check_message  # noqa: E402
 import check_grant  # noqa: E402
 import lint  # noqa: E402
 import redact  # noqa: E402
@@ -1774,7 +1774,7 @@ class Server:
         fingerprint = check_grant.digest(self.cfg.project, rel, version, target, hs[target])
         if not self._chat_check_selected(fingerprint, version, rel, self._chat_digests()):
             return None
-        self._ask_in_chat(confirm, 'Run check %s on %s once as root?\nVersion: %s' % (rel, target, version))
+        self._ask_in_chat(confirm, check_message(name, target, version))
         return fingerprint
 
     def _chat_check_selected(self, fingerprint, version, rel, digests):
@@ -2360,13 +2360,12 @@ class Server:
         chat_selected = self._chat_apply_selected(review, h, rel, approval_targets)
         local_only = chat_selected and not permits_alternate_approval_tags(self.cfg, path, targets[0], params, tag_args)
         if chat_selected and not local_only:
-            details = json.dumps({'reason': str(a.get('why') or '').strip()[:280],
-                                  'parameters': params, 'tags': tag_args, 'checks': checks,
-                                  'rollback_paths': extra_paths, 'restart_services': extra_services})
-            if len(details) > 4000:
+            message = apply_message(rel, targets[0], h, fmt_window(window), reason=str(a.get('why') or ''),
+                                    params=params, tags=tag_args, checks=checks, paths=extra_paths,
+                                    services=extra_services)
+            if len(message) > 4000:
                 raise ToolError('too many run details to show in a chat approval; nothing ran')
-            self._ask_in_chat(confirm_in_chat, 'Run %s on %s once?\nVersion: %s\nRollback window: %s\n%s' %
-                              (rel, targets[0], h, fmt_window(window), redact.redact(details)))
+            self._ask_in_chat(confirm_in_chat, message)
             chat_review = review
         job_id = time.strftime('%m%d%H%M') + secrets.token_hex(2)
         job_directory = os.path.join(self.cfg.jobs, job_id)

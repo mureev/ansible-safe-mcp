@@ -121,8 +121,9 @@ class ChatApprovalTest(unittest.TestCase):
         self.send(id=2, method='tools/call', params=apply)
         first = self.receive()
         self.assertEqual(first['method'], 'elicitation/create')
-        self.assertIn('Run playbooks/demo.yml on fixture once?', first['params']['message'])
-        self.assertRegex(first['params']['message'], r'Version: [a-f0-9]{64}')
+        self.assertRegex(first['params']['message'],
+                         r'\ARun once on fixture\?\ndemo\.yml\n\n'
+                         r'Rollback window · 10m\nVersion · [a-f0-9]{12}\nVerify · SSH\Z')
         self.send(id=first['id'], result={'action': 'decline'})
         response = self.receive()
         self.assertEqual(response['id'], 2)
@@ -164,6 +165,26 @@ class ChatApprovalTest(unittest.TestCase):
         response = self.receive()
         self.assertTrue(response['result']['isError'])
         self.assertEqual([path.name for path in (self.state / 'jobs').iterdir()], [job])
+
+    def test_apply_card_shows_readable_reason_and_explicit_scope(self):
+        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        self.send(id=2, method='tools/call', params={'name': 'apply', 'arguments': {
+            'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'window': '35m',
+            'why': 'Проверить копию приложения.\n\nВременное окружение.',
+            'checks': ['ssh', 'url:https://example.invalid/health'],
+            'paths': ['/var/lib/example/restore.json'], 'services': ['example.service']}})
+        card = self.receive()
+        self.assertEqual(card['method'], 'elicitation/create')
+        self.assertRegex(card['params']['message'],
+                         r'\ARun once on fixture\?\ndemo\.yml\n\n'
+                         r'Why · Проверить копию приложения\. Временное окружение\.\n\n'
+                         r'Rollback window · 35m\nVersion · [a-f0-9]{12}\n\n'
+                         r'Verification\n• ssh\n• url:https://example\.invalid/health\n\n'
+                         r'Additional rollback paths\n• /var/lib/example/restore\.json\n\n'
+                         r'Restart on rollback\n• example\.service\Z')
+        self.send(id=card['id'], result={'action': 'decline'})
+        self.assertIn('nothing ran', self.receive()['result']['content'][0]['text'])
+        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
 
 
 def run_apply_fixture():

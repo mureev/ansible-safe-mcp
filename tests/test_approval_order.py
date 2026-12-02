@@ -155,10 +155,10 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._approve.assert_not_called()
 
         def confirm(message):
-            self.assertIn("playbooks/test.yml on web once?", message)
-            self.assertIn("Version: approved", message)
-            self.assertIn("Rollback window: 1m", message)
-            self.assertIn('"tags": ["--tags", "web"]', message)
+            self.assertTrue(message.startswith("Run once on web?\ntest.yml\n"))
+            self.assertIn("Version · approved", message)
+            self.assertIn("Rollback window · 1m", message)
+            self.assertIn("Run tags · web", message)
             self.order.append("chat")
             return "approved"
 
@@ -253,8 +253,8 @@ class ApprovalOrderTest(unittest.TestCase):
             confirm = Mock(return_value="approved")
             approved = self.server._approve_check_in_chat("group", name, {}, confirm)
             self.assertEqual(approved, digest)
-            self.assertIn(version, confirm.call_args.args[0])
-            self.assertIn("on web once", confirm.call_args.args[0])
+            self.assertEqual(confirm.call_args.args[0],
+                             f"Run check once on web?\nreviewed\n\nRuns as root\nVersion · {version[:12]}")
             source.return_value = ("changed", library)
             with self.assertRaisesRegex(asm.ToolError, "changed"):
                 self.server._look_check("group", name, 30, approved)
@@ -291,7 +291,7 @@ class ApprovalOrderTest(unittest.TestCase):
                 patch.object(asm, "ask") as local:
             approved = self.server._approve_check_in_chat("web", "new-check", {}, confirm)
             confirm.assert_called_once()
-            self.assertIn("checks/linux/new-check.sh on web once", confirm.call_args.args[0])
+            self.assertTrue(confirm.call_args.args[0].startswith("Run check once on web?\nnew-check\n"))
             self.assertIn("fixture output", self.server._look_check("web", "new-check", 30, approved))
             ssh.assert_called_once()
             local.assert_not_called()

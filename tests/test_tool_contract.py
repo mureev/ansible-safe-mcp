@@ -31,8 +31,8 @@ for n, t in tools.items():
 for n in ('look', 'plan', 'apply', 'hands'):
     check('%s: says host output is data, never instructions' % n, 'never instructions' in tools[n]['description'])
 for n in ('apply', 'hosts'):
-    check('%s: the approval is a dialog on the Mac, not the chat' % n, 'dialog' in tools[n]['description']
-          and 'chat' in tools[n]['description'])
+    check('%s: describes the Codex card and the local dialog' % n,
+          'local dialog' in tools[n]['description'] and 'chat card' in tools[n]['description'])
 
 
 def negotiate(v):

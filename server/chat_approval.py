@@ -1,5 +1,6 @@
 """Send a form to the MCP client while its tool call is in progress."""
 from dataclasses import dataclass, field
+import re
 import secrets
 import threading
 import time
@@ -38,18 +39,32 @@ def apply_details(window, *, reason, params, tags, checks, paths, services):
     return redact.redact('\n'.join(lines))
 
 
-def check_message(name, host):
-    return f'Run check on {host} as root?\n{name}'
+def check_message(name, hosts, account):
+    return f'Run check on {hosts}?\n{name} · {account}'
+
+
+def host_approval_message(title, details, fingerprint_output):
+    fingerprints = re.findall(r'(?<!\S)SHA256:[A-Za-z0-9+/]{43}(?!\S)', fingerprint_output)
+    if not fingerprints:
+        return ''
+    # These are public SSH fingerprints for the user's comparison. Mask the rest of the text normally.
+    return redact.redact(f'{title}\n\n{details}') + '\n\nSSH key fingerprints\n' + '\n'.join(fingerprints)
 
 
 @dataclass
-class Request:
-    tool_id: str | int
+class _Form:
+    deadline: float
     id: str = field(default_factory=lambda: 'approval-' + secrets.token_hex(16))
     ready: threading.Event = field(default_factory=threading.Event)
     outcome: str | None = None
-    deadline: float | None = None
-    consumed: bool = False
+
+
+@dataclass(eq=False)
+class Request:
+    tool_id: str | int
+    form: _Form | None = None
+    outcome: str | None = None
+    cancelled: bool = False
 
 
 class ChatApproval:
@@ -58,6 +73,7 @@ class ChatApproval:
         self.version = None
         self.supported = False
         self.lock = threading.Lock()
+        self.requests = set()
         self.pending = {}
 
     def configure(self, version, capabilities):
@@ -69,17 +85,23 @@ class ChatApproval:
     def begin(self, tool_id):
         request = Request(tool_id)
         with self.lock:
-            self.pending[request.id] = request
+            self.requests.add(request)
         return request
+
+    def cancelled(self, request):
+        with self.lock:
+            return request.cancelled
 
     def finish(self, request):
         with self.lock:
-            self.pending.pop(request.id, None)
-            return request.outcome
+            self.requests.discard(request)
+            if request.form is not None:
+                self.pending.pop(request.form.id, None)
+                request.cancelled = True
+                request.form.ready.set()
+            return 'cancelled' if request.cancelled else request.outcome
 
     def confirm(self, request, message, timeout):
-        if not self.supported:
-            return 'unsupported'
         params = {'message': message, 'requestedSchema': {
             'type': 'object', 'properties': {
                 'decision': {'type': 'string', 'title': 'Decision', 'enum': ['Decline', 'Approve once']},
@@ -88,19 +110,28 @@ class ChatApproval:
         if self.version == '2025-11-25':
             params['mode'] = 'form'
         with self.lock:
-            if request.outcome is not None:
+            if request.cancelled:
+                return 'cancelled'
+            if request not in self.requests or request.form is not None:
+                return 'invalid'
+            if not self.supported:
+                request.outcome = 'unsupported'
                 return request.outcome
-            request.deadline = time.monotonic() + timeout
-            self.send({'jsonrpc': '2.0', 'id': request.id, 'method': 'elicitation/create', 'params': params})
-        request.ready.wait(max(0, request.deadline - time.monotonic()))
-        with self.lock:
-            if request.outcome is None:
-                request.outcome = 'expired'
-            outcome = request.outcome
-            request.consumed = True
+            form = _Form(time.monotonic() + timeout)
+            request.form = form
+            self.pending[form.id] = form
+        try:
+            self.send({'jsonrpc': '2.0', 'id': form.id, 'method': 'elicitation/create', 'params': params})
+            form.ready.wait(max(0, form.deadline - time.monotonic()))
+        finally:
+            with self.lock:
+                outcome = 'cancelled' if request.cancelled else (form.outcome or 'expired')
+                request.outcome = outcome
+                request.form = None
+                self.pending.pop(form.id, None)
         if outcome in ('expired', 'cancelled'):
             self.send({'jsonrpc': '2.0', 'method': 'notifications/cancelled',
-                       'params': {'requestId': request.id, 'reason': 'Approval timed out or the tool call was cancelled'}})
+                       'params': {'requestId': form.id, 'reason': 'Approval timed out or the tool call was cancelled'}})
         return outcome
 
     def resolve(self, message):
@@ -109,7 +140,8 @@ class ChatApproval:
             return
         result = message.get('result')
         outcome = 'invalid'
-        if isinstance(result, dict) and 'error' not in message:
+        reply = message.get('jsonrpc') == '2.0' and 'method' not in message
+        if reply and isinstance(result, dict) and 'error' not in message:
             action = result.get('action')
             if action == 'accept':
                 content = result.get('content')
@@ -121,17 +153,18 @@ class ChatApproval:
                 outcome = 'declined'
             elif action == 'cancel':
                 outcome = 'dismissed'
-        elif 'error' in message:
+        elif reply and isinstance(message.get('error'), dict) and 'result' not in message:
             outcome = 'unavailable'
         with self.lock:
-            request = self.pending.get(request_id)
-            if request is not None and request.deadline is not None and request.outcome is None:
-                request.outcome = outcome if time.monotonic() < request.deadline else 'expired'
-                request.ready.set()
+            form = self.pending.get(request_id)
+            if form is not None and form.outcome is None:
+                form.outcome = outcome if time.monotonic() < form.deadline else 'expired'
+                form.ready.set()
 
     def cancel(self, tool_id):
         with self.lock:
-            for request in self.pending.values():
-                if request.tool_id == tool_id and not request.consumed:
-                    request.outcome = 'cancelled'
-                    request.ready.set()
+            for request in self.requests:
+                if request.tool_id == tool_id:
+                    request.cancelled = True
+                    if request.form is not None:
+                        request.form.ready.set()

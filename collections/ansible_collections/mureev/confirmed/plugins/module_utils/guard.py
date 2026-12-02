@@ -176,6 +176,8 @@ install_boot_unit() {
 [Unit]
 Description=ansible-confirmed: revert a change a reboot left unconfirmed
 ConditionPathExists=|$D/armed
+ConditionPathExists=|$D/confirming
+ConditionPathExists=|$D/committed
 ConditionPathExists=|$D/reverting
 After=local-fs.target
 
@@ -217,6 +219,9 @@ arm() {
   id=$1; secs=$2; req=$3
   case "$secs" in ''|*[!0-9]*) echo "error=arm needs a number of seconds"; return 2;; esac
   case "$id" in ''|*[!A-Za-z0-9_.-]*) echo "error=bad id"; return 2;; esac
+  if [ -e "$D/committed" ] && ! finish_confirmation; then
+    rm -rf "$req"; return 7
+  fi
   if [ -e "$D/armed" ] || [ -e "$D/reverting" ] || [ -e "$D/confirming" ]; then
     echo "error=another change is armed or completing here ($(cat "$D/armed" "$D/reverting" "$D/confirming" 2>/dev/null)); resolve it first"
     rm -rf "$req"; return 3
@@ -274,10 +279,43 @@ arm() {
   echo "backend=$(backend)"; echo "timer_alive=$(timer_alive)"
 }
 
+# A systemd job is committed once the locked transition renames its marker. Flush the marker and
+# receipt before removing anything that would otherwise be needed to recover an interrupted confirm.
+finish_confirmation() {
+  if ! read -r committed_id _ < "$D/committed" || [ -z "$committed_id" ]; then
+    echo "error=the committed change marker could not be read"; return 7
+  fi
+  receipt=$(mktemp "$D/.last.XXXXXX") || { echo "error=could not create the confirmation receipt"; return 7; }
+  if ! { printf 'confirmed %s %s \n' "$(stamp)" "$committed_id" > "$receipt" &&
+         chmod 644 "$receipt" && mv -f "$receipt" "$D/last"; }; then
+    rm -f "$receipt"; echo "error=could not write the confirmation receipt"; return 7
+  fi
+  if ! { sync -f "$D" 2>/dev/null || sync; }; then
+    echo "error=could not flush the confirmation state"; return 7
+  fi
+  unschedule
+  if ! { rm -rf "${D:?}/snap" && rm -f "${D:?}/committed"; }; then
+    echo "error=could not finish cleaning up the committed change"; return 7
+  fi
+  log "confirmed $committed_id"
+  return 0
+}
+
 confirm() {
   want=$1
+  if [ -e "$D/committed" ]; then
+    read -r id _ < "$D/committed" || return 7
+    if [ -n "$want" ] && [ "$want" != "$id" ]; then
+      echo "error=the committed change is $id, not $want"; return 3
+    fi
+    finish_confirmation || return $?
+    echo "state=confirmed"; echo "id=$id"; last_out; return 0
+  fi
   if ! mv "$D/armed" "$D/confirming" 2>/dev/null; then
     if [ -e "$D/reverting" ]; then echo "error=too late: the host is reverting this change"; return 5; fi
+    if [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
+      echo "error=confirmation was interrupted; the pending change can still be reverted"; return 5
+    fi
     if [ -n "$want" ] && grep -q "^reverted .* $want " "$D/last" 2>/dev/null; then
       echo "error=change $want was already reverted: $(cat "$D/last")"; return 6
     fi
@@ -298,16 +336,29 @@ confirm() {
     mv "$D/confirming" "$D/armed"
     echo "error=guarded writers could not be stopped for confirmation"; return 7
   fi
-  unschedule
-  rm -rf "${D:?}/snap" "${D:?}/confirming"
-  log "confirmed $id"; note "confirmed $(stamp) $id "
+  if [ "$(backend)" = systemd ]; then
+    if ! mv "$D/confirming" "$D/committed"; then
+      echo "error=could not commit change $id; the snapshot is still recoverable"; return 7
+    fi
+    finish_confirmation || return $?
+  else
+    unschedule
+    rm -rf "${D:?}/snap" "${D:?}/confirming"
+    log "confirmed $id"; note "confirmed $(stamp) $id "
+  fi
   echo "state=confirmed"; echo "id=$id"; last_out
 }
 
 revert() {
   why=${1:-manual}; want=$2
+  if [ -e "$D/committed" ]; then
+    finish_confirmation || return $?
+    echo "state=idle"; last_out; return 0
+  fi
   if [ -e "$D/armed" ]; then
     current="$D/armed"
+  elif [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
+    current="$D/confirming"
   elif [ "$(backend)" = systemd ] && [ -e "$D/reverting" ]; then
     current="$D/reverting"
   else
@@ -317,7 +368,7 @@ revert() {
   if [ -n "$want" ] && [ "$id" != "$want" ]; then
     echo "error=the pending change is $id, not $want"; return 3
   fi
-  if [ "$current" = "$D/armed" ] && ! mv "$current" "$D/reverting"; then
+  if [ "$current" != "$D/reverting" ] && ! mv "$current" "$D/reverting"; then
     echo "error=could not begin restore of $id"; return 7
   fi
   [ "$why" = timeout ] || unschedule
@@ -327,6 +378,10 @@ revert() {
   fi
   if [ ! -f "$D/snap/present" ] || [ ! -f "$D/snap/absent" ] || [ ! -f "$D/snap/req/services" ]; then
     note "revert-failed $(stamp) $id ($why): snapshot metadata missing "
+    echo "state=revert-failed"; echo "id=$id"; last_out; return 7
+  fi
+  if [ -s "$D/snap/present" ] && [ ! -f "$D/snap/files.tar" ]; then
+    note "revert-failed $(stamp) $id ($why): snapshot archive missing "
     echo "state=revert-failed"; echo "id=$id"; last_out; return 7
   fi
   fail=0
@@ -401,7 +456,10 @@ extend() {
 }
 
 boot() {
-  if [ -e "$D/reverting" ]; then revert reboot-resume; return $?; fi
+  if [ -e "$D/committed" ]; then finish_confirmation; return $?; fi
+  if [ -e "$D/reverting" ] || { [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; }; then
+    revert reboot-resume; return $?
+  fi
   [ -e "$D/armed" ] || return 0
   set -- $(cat "$D/armed"); left=$(( $2 - $(now) ))
   if [ "$left" -le 0 ]; then revert reboot
@@ -415,6 +473,10 @@ status() {
     echo "remaining=$(( $2 - $(now) ))"; echo "backend=$(backend)"; echo "timer_alive=$(timer_alive)"
   elif [ -e "$D/reverting" ]; then
     echo "state=reverting"; echo "id=$(cut -d' ' -f1 "$D/reverting")"
+  elif [ -e "$D/committed" ]; then
+    echo "state=confirmed"; echo "id=$(cut -d' ' -f1 "$D/committed")"
+  elif [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
+    echo "state=confirming"; echo "id=$(cut -d' ' -f1 "$D/confirming")"
   else echo "state=idle"; fi
   last_out
 }
@@ -530,9 +592,14 @@ def read_state(state_dir):
         if st['backend'] == 'detached':
             st['timer_alive'] = bool(pid and pid.isdigit() and os.path.isdir('/proc/' + pid))
     else:
-        reverting = read('reverting')
-        if reverting:
-            st.update(state='reverting', id=reverting.split()[0])
+        markers = (('reverting', 'reverting'),)
+        if read('backend') == 'systemd':
+            markers += (('committed', 'confirmed'), ('confirming', 'confirming'))
+        for marker, state in markers:
+            record = read(marker)
+            if record:
+                st.update(state=state, id=record.split()[0])
+                break
     last = read('last')
     if last:
         st['last'] = last

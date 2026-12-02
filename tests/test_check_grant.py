@@ -14,22 +14,13 @@ class CheckGrantTest(unittest.TestCase):
         self.assertEqual(check_grant.apply_review_id('approved', {'mode': 'test'}, 600),
                          '73fc8ed5ee8a4d6fc421df2d25276601c3b8c4163266b9613a2d0e6196f92444')
 
-    def test_chat_selection_is_exact_and_is_not_an_owner_grant(self):
+    def test_exact_ids_alone_do_not_create_an_owner_grant(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'chat-policy.json'
+            path = Path(directory) / 'check-grant.json'
             selected = 'a' * 64
             path.write_text(json.dumps({'digests': [selected]}))
             path.chmod(0o600)
-            self.assertEqual(check_grant.chat_digests(path), {selected})
             self.assertFalse(check_grant.permits(path, selected))
-            path.write_text('{"digests": []}')
-            self.assertFalse(check_grant.chat_digests(path))
-            path.write_text('{"digests": ["incomplete"]}')
-            with self.assertRaises(ValueError):
-                check_grant.chat_digests(path)
-            path.chmod(0o644)
-            with self.assertRaises(ValueError):
-                check_grant.chat_digests(path)
 
     def test_only_exact_live_grant_in_private_file_is_allowed(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -11,7 +11,7 @@
 
 <img src="docs/hero.svg" width="760" alt="On the host's clock: arm at 21:04, apply, SSH lost at 21:05, deadline at 21:14. With block/rescue the undo waits on the controller and the host is still changed at the deadline. With ansible-safe-mcp the undo was armed on the host for a 10-minute window, and the host is restored at the deadline.">
 
-Claude writes the playbook and can show you a diff. On Linux, the approval dialog comes before the remote dry run and the change runs under a timer that lives on the host.<br>
+Claude or Codex writes the playbook and can show you a diff. On Linux, confirmation comes before the remote dry run and the change runs under a timer that lives on the host.<br>
 To install it, give your agent this link:
 
 ```
@@ -56,7 +56,8 @@ is a plain Ansible collection on Galaxy.
 
 To check whether your MCP client displays an approval card, ask it to run `approval_probe`. The test contacts no
 hosts. It reports whether the client returned an explicit decision, declined, or timed out.
-See [In-chat approvals](docs/chat-approval.md) for the opt-in policy for reviewed Linux operations.
+Set `ASM_CHAT_APPROVALS=1` in Codex to show the server's confirmations in chat. Existing approval rules and
+rollback protections still apply. [In-chat approvals](docs/chat-approval.md)
 
 Everything an agent needs, to install it and then to use it, is in **[AGENTS.md](AGENTS.md)**. Read it before installing.
 

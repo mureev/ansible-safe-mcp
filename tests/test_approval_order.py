@@ -132,23 +132,14 @@ class ApprovalOrderTest(unittest.TestCase):
         grant.assert_called_once_with(asm.check_grant.apply_review_id("approved", {}, 600))
 
     def test_chat_approval_precedes_guard_and_is_never_cached(self):
-        self.context(patch.object(asm, "permits_alternate_approval_tags", return_value=True))
-        project = Path(self.server.cfg.project)
-        self.server.cfg.source_project = str(project)
-        self.server.cfg.chat_policy = str(project / "chat-policy.json")
-        review = asm.check_grant.apply_review_id("approved", {}, 60)
-        digest = asm.check_grant.apply_digest(project, review)
-        now = int(time.time())
-        grant = Path(self.server.cfg.chat_policy)
-        grant.write_text(json.dumps({"issued": now, "expires": now + 30, "digests": [digest]}))
-        grant.chmod(0o600)
         self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"],
                                                   ["--tags", "web"]))
         self.server._save_job = Mock()
         args = {"playbook": "playbooks/test.yml", "limit": "web", "window": "60s"}
         for outcome in ("declined", "dismissed", "expired", "invalid", "unsupported"):
+            self.server.cfg.ask_in_chat = Mock(return_value=outcome)
             with self.assertRaisesRegex(asm.ToolError, outcome):
-                self.server._start_apply(args, None, Mock(return_value=outcome))
+                self.server._start_apply(args, None)
         self.server._save_job.assert_not_called()
         self.launch.assert_not_called()
         self.server._plan.assert_not_called()
@@ -159,49 +150,42 @@ class ApprovalOrderTest(unittest.TestCase):
             self.order.append("chat")
             return "approved"
 
-        _, ready = self.server._start_apply(args, None, confirm)
+        self.server.cfg.ask_in_chat = confirm
+        _, ready = self.server._start_apply(args, None)
         self.assertTrue(ready.wait(2))
         self.assertEqual(self.order, ["chat", "plan", "run"])
         self.server._approve.assert_not_called()
         self.server.approvals.add.assert_not_called()
         self.assertEqual(self.server._save_job.call_args.args[0]["approval"], "chat")
 
-    def test_chat_approval_requires_same_scope_and_live_policy(self):
-        review = asm.check_grant.apply_review_id("approved", {}, 60)
-        for accepted, policy, expected in ((review, [True, False], ["plan"]),
-                                           ("another review", [True], [])):
-            self.order.clear()
-            with patch.object(self.server, "_chat_apply_selected", side_effect=policy):
-                self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
-                                        ["ssh"], [], [], "approved", self.inventory, "", self.ready,
-                                        chat_review=accepted)
-            self.assertEqual(self.order, expected)
-            self.launch.assert_not_called()
-            self.server._approve.assert_not_called()
+    def test_chat_approval_requires_same_staged_version(self):
+        with patch.object(asm, "version_hash", return_value="changed"):
+            self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                    ["ssh"], [], [], "approved", self.inventory, "", self.ready,
+                                    chat_approved=True)
+        self.assertIn("working copy for this job changed", self.server._set.call_args.kwargs["error"])
+        self.server._plan.assert_not_called()
+        self.launch.assert_not_called()
 
-    def test_t2_and_non_linux_are_never_chat_review_candidates(self):
+    def test_t2_and_non_linux_are_never_temporary_grant_candidates(self):
         rel, host, version = "playbooks/test.yml", "web", "version"
         checks = [("routeros", [], [host], rel), ("linux", ["--tags", "up,t2"], [host], rel),
                   ("linux", [], [host, "other"], rel), ("linux", [], [host], "oneoffs/what.yml")]
         for kind, tags, scope, path in checks:
             self.assertIsNone(self.server._exact_review(path, [host], scope, kind, tags, version, {}, 60))
 
-    def test_selected_t2_falls_back_to_local_without_chat_or_owner_grant(self):
+    def test_t2_uses_the_configured_chat_channel_without_an_owner_grant(self):
         self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"],
-                                                  ["--tags", "web"]))
+                                                  ["--tags", "t2"]))
         self.server._save_job = Mock()
-        confirm = Mock(return_value="approved")
-        with patch.object(asm, "permits_alternate_approval_tags", return_value=False), \
-                patch.object(self.server, "_chat_apply_selected", return_value=True), \
-                patch.object(self.server, "_has_apply_grant", return_value=True) as grant, \
-                patch.object(self.server, "_approve", return_value=(False, True, "local test")) as local, \
-                patch.object(asm.threading, "Thread") as thread:
-            self.server._start_apply({"playbook": "playbooks/test.yml", "limit": "web"}, None, confirm)
-            worker = thread.call_args.kwargs
-            worker["target"](*worker["args"], **worker["kwargs"])
-        confirm.assert_not_called()
+        self.server.cfg.ask_in_chat = Mock(return_value="declined")
+        with patch.object(self.server, "_has_apply_grant", return_value=True) as grant:
+            with self.assertRaisesRegex(asm.ToolError, "chat approval declined"):
+                self.server._start_apply({"playbook": "playbooks/test.yml", "limit": "web"}, None)
+        self.server.cfg.ask_in_chat.assert_called_once()
         grant.assert_not_called()
-        local.assert_called_once()
+        self.server._save_job.assert_not_called()
+        self.server._approve.assert_not_called()
         self.launch.assert_not_called()
 
     def test_t2_without_chat_policy_stays_on_local_route(self):
@@ -216,84 +200,80 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._plan.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_invalid_chat_policy_blocks_a_cached_apply(self):
-        path = Path(self.server.cfg.project) / "chat-policy.json"
-        path.write_text('{"digests": ["invalid"]}')
-        path.chmod(0o600)
-        self.server.cfg.chat_approvals = True
-        self.server.cfg.chat_policy = str(path)
+    def test_valid_cached_apply_needs_no_chat_prompt(self):
+        self.server.cfg.ask_in_chat = Mock()
         self.server.approvals.approved.return_value = True
         self.run_flow()
-        self.assertIn("fix chat-policy.json", self.server._set.call_args.kwargs["error"])
-        self.server._plan.assert_not_called()
-        self.launch.assert_not_called()
+        self.assertEqual(self.order, ["plan", "run"])
+        self.server.cfg.ask_in_chat.assert_not_called()
+        self.server._approve.assert_not_called()
+
+    def test_owner_fresh_approval_rule_still_overrides_a_cached_approval(self):
+        project = Path(self.server.cfg.project)
+        self.server.cfg.source_project = str(project)
+        policy = project / "chat-policy.json"
+        self.server.cfg.chat_policy = str(policy)
+        review = asm.check_grant.apply_review_id("approved", {}, 600)
+        policy.write_text(json.dumps({"digests": [asm.check_grant.apply_digest(project, review)]}))
+        policy.chmod(0o600)
+        self.server.cfg.ask_in_chat = Mock(return_value="declined")
+        self.server.approvals.approved.return_value = True
+        self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"], []))
+        self.server._save_job = Mock()
+        with self.assertRaisesRegex(asm.ToolError, "chat approval declined"):
+            self.server._start_apply({"playbook": "playbooks/test.yml", "limit": "web"}, None)
+        self.server.cfg.ask_in_chat.assert_called_once()
+        self.server._save_job.assert_not_called()
+
+    def test_host_enrollment_card_retains_the_public_fingerprint(self):
+        fingerprint = "SHA256:Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St1Uv3Wx5Yz7Ab9Cd2E"
+        message = asm.host_approval_message("Add fixture?", "token=synthetic-secret",
+                                            f"256 {fingerprint} fixture (ED25519)")
+        self.assertIn(fingerprint, message)
+        self.assertNotIn("synthetic-secret", message)
+        self.assertEqual(asm.host_approval_message("Add fixture?", "", "bad fingerprint"), "")
 
     def test_chat_check_uses_reviewed_bytes_on_one_host_and_never_caches(self):
-        project = Path(self.server.cfg.project)
         name, code, library = "reviewed", "printf fixture", "# library"
         self.inventory["web"].update(asm_change_user="admin")
         self.server._resolve = Mock(return_value=["web"])
-        self.server.cfg.chat_policy = str(project / "chat-policy.json")
-        version = asm.check_version("linux", name, code, library)
-        digest = asm.check_grant.digest(project, "checks/linux/reviewed.sh", version, "web", self.inventory["web"])
-        now = int(time.time())
-        grant = Path(self.server.cfg.chat_policy)
-        grant.write_text(json.dumps({"issued": now, "expires": now + 30, "digests": [digest]}))
-        grant.chmod(0o600)
+        self.server.cfg.ask_in_chat = Mock(side_effect=["declined", "approved", "approved"])
         with patch.object(asm, "load_check", return_value=(code, library)) as source, \
                 patch.object(asm.routeros, "ssh_exec", return_value=(0, "fixture output")) as ssh, \
-                patch.object(asm, "ask") as local:
-            with self.assertRaisesRegex(asm.ToolError, "declined"):
-                self.server._approve_check_in_chat("group", name, {}, Mock(return_value="declined"))
+                patch.object(asm.subprocess, "run") as local:
+            self.assertIn("declined", self.server._look_check("group", name, 30))
             ssh.assert_not_called()
             local.assert_not_called()
-            confirm = Mock(return_value="approved")
-            approved = self.server._approve_check_in_chat("group", name, {}, confirm)
-            self.assertEqual(approved, digest)
-            self.assertEqual(confirm.call_args.args[0], "Run check on web as root?\nreviewed")
+            prepared = self.server._prepare_checks("group", name)
+            self.assertEqual(self.server.cfg.ask_in_chat.call_args.args[0], "Run check on web?\nreviewed · root (sudo)")
             source.return_value = ("changed", library)
             with self.assertRaisesRegex(asm.ToolError, "changed"):
-                self.server._look_check("group", name, 30, approved)
+                self.server._run_checks("group", name, 30, prepared)
             ssh.assert_not_called()
             local.assert_not_called()
             source.return_value = (code, library)
-            self.assertIn("fixture output", self.server._look_check("group", name, 30, approved))
+            self.assertIn("fixture output", self.server._run_checks("group", name, 30, prepared))
             self.assertEqual(ssh.call_args.kwargs["stdin"], library + "\n" + code)
             self.server.approvals.add.assert_not_called()
             with patch.object(self.server, "_background", return_value="job-id") as start:
-                self.assertEqual(self.server.t_look({"hosts": "group", "check": name}, confirm), "job-id")
+                self.assertEqual(self.server.t_look({"hosts": "group", "check": name}), "job-id")
                 self.assertFalse(start.call_args.kwargs["wait_for_result"])
-            ssh.reset_mock()
-            self.inventory["other"] = {"asm_kind": "linux", "asm_change_user": "admin"}
-            self.server._resolve.return_value = ["web", "other"]
-            self.server.approvals.approved.return_value = True
-            with self.assertRaisesRegex(asm.ToolError, "requires chat approval for one host"):
-                self.server._look_check("group", name, 30)
-            ssh.assert_not_called()
 
     def test_check_version_rejects_nul_delimiters(self):
         for script, library in (("script\0", "library"), ("script", "library\0")):
             with self.assertRaisesRegex(asm.ToolError, "NUL"):
                 asm.check_version("linux", "check", script, library)
 
-    def test_an_unlisted_check_routes_to_chat_only_when_it_needs_approval(self):
-        self.server.cfg.chat_approvals = True
-        self.server.cfg.chat_policy = str(Path(self.server.cfg.project) / "chat-policy.json")
+    def test_a_preapproved_check_needs_no_chat_prompt(self):
         self.inventory["web"]["asm_change_user"] = "admin"
         self.server._resolve = Mock(return_value=["web"])
-        confirm = Mock(return_value="approved")
+        self.server.cfg.ask_in_chat = Mock()
+        self.server.approvals.approved.return_value = True
         with patch.object(asm, "load_check", return_value=("printf check", "# library")), \
-                patch.object(asm.routeros, "ssh_exec", return_value=(0, "fixture output")) as ssh, \
-                patch.object(asm, "ask") as local:
-            approved = self.server._approve_check_in_chat("web", "new-check", {}, confirm)
-            confirm.assert_called_once()
-            self.assertEqual(confirm.call_args.args[0], "Run check on web as root?\nnew-check")
-            self.assertIn("fixture output", self.server._look_check("web", "new-check", 30, approved))
+                patch.object(asm.routeros, "ssh_exec", return_value=(0, "fixture output")) as ssh:
+            self.assertIn("fixture output", self.server._look_check("web", "new-check", 30))
             ssh.assert_called_once()
-            local.assert_not_called()
-            self.server.approvals.approved.return_value = True
-            self.assertIsNone(self.server._approve_check_in_chat("web", "new-check", {}, confirm))
-            confirm.assert_called_once()
+            self.server.cfg.ask_in_chat.assert_not_called()
 
     def test_previously_approved_version_does_not_open_a_dialog(self):
         self.server.approvals.approved.return_value = True
@@ -471,9 +451,14 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._save_job = Mock()
         self.server._load_job.return_value = {"targets": ["web"]}
         worker = Mock(returncode=2)
-        for receipt_id, expected in (("other", "not-confirmed"), ("test-job", "reverted-by-host")):
-            last = f"reverted 2026-01-01T00:00:00Z {receipt_id} (timeout)"
-            result = {"tasks": [{"hosts": {"web": {"state": "idle", "last": last}}}]}
+        observations = (
+            ({"state": "idle", "last": "reverted 2026-01-01T00:00:00Z other (timeout)"}, "not-confirmed"),
+            ({"state": "idle", "last": "reverted 2026-01-01T00:00:00Z test-job (timeout)"}, "reverted-by-host"),
+            ({"state": "idle", "last": "confirmed 2026-01-01T00:00:00Z test-job"}, "confirmed"),
+            ({"state": "confirmed", "id": "test-job"}, "confirmed"),
+        )
+        for observation, expected in observations:
+            result = {"tasks": [{"hosts": {"web": observation}}]}
             temporary = tempfile.mkdtemp(dir=root)
             with patch.object(asm, "scratch", return_value=temporary), patch.object(
                 asm, "run_playbook", return_value=(result, "", 0),

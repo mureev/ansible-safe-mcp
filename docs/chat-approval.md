@@ -1,9 +1,8 @@
 # In-chat approvals
 
-Ansible Safe can ask an MCP client for a one-time approval using an MCP form. The tool call waits for the response
-in the originating session. An explicit approval allows only that operation. Declining, dismissing, or timing out
-closes the request before remote work. Chat messages do not answer the form. A client that can't return a form
-response cannot run a job selected for in-chat approval.
+Ansible Safe can ask for one-time approval using an MCP form in the originating Codex session. An explicit
+approval allows only that operation. Declining, dismissing, timing out, or using a client without form support
+stops the request. Submit the decision in the MCP form.
 
 ## Test the client
 
@@ -14,24 +13,19 @@ or hooks that can answer forms automatically is unsuitable for this mode.
 
 ## Enable in Codex
 
-Set `ASM_CHAT_APPROVALS=1` in the Codex MCP configuration and reconnect it. The installer applies this option
-only to Codex. Eligible single-host Linux checks and playbooks that would need a new approval ask in chat.
-Existing approvals and exact temporary owner grants continue to apply. The `apply` card shows the target,
-playbook and rollback window. To review details,
-ask Codex to show the plan in that chat with the same options. The `plan` tool includes the full playbook path,
-version, reason, parameters, tags, checks and rollback settings. Explicit approval starts the existing dry run and
-rollback guard. A chat approval authorizes one run.
+Set `ASM_CHAT_APPROVALS=1` in the Codex MCP configuration and reconnect it. This selects the chat channel for
+all confirmations Ansible Safe would otherwise request, including project checks, `apply` and `hands` (including
+T2), and host enrollment or setup. Host enrollment presents the same SSH fingerprint for verification. Codex
+uses the local dialog with this setting off. The installer leaves Claude on local approval.
 
-An existing `chat-policy.json` can still require a fresh card for an exact operation even if it has another
-approval. This file is optional and must be private and owner-controlled if present. The card identifies the check,
-host and execution account. The check scope, script and policy are verified again before dispatch.
-Follow the returned job ID for the check result.
+Existing signed approvals and exact temporary owner grants continue to apply. An existing `chat-policy.json`
+can still require fresh approval for an exact operation, even when it could reuse another approval. The file
+is optional, and the Codex setting selects the channel for all confirmations. Captured inputs, preflight checks,
+risk rules and rollback continue to apply.
 
-Keep access-affecting operations on the existing local approval path. Router changes, one-offs and multi-host
-scopes are excluded. Before using an alternate approval method, the server inspects effective static task tags
-in the captured playbook, including recovery blocks and handlers. A selected `t2` task, a `t2` handler, or an
-unavailable inspection retains the local approval policy. Tag access-affecting tasks and their dynamic includes
-with `t2` so they keep their local approval route.
+The `apply` card shows the target, playbook and rollback window. To review details, ask Codex to show the plan
+in that chat with the same options. The Linux plan includes the full playbook path, version, reason, parameters,
+tags, checks and rollback settings. Check cards identify the script, targets and execution account.
 
 ## Temporary owner grants
 
@@ -40,6 +34,5 @@ restrict the parent directory to the same owner. The file holds a `digests` arra
 plus Unix timestamps `issued` and `expires` at most 24 hours apart. List only reviewed operations. A grant covers
 each exact check or eligible single-host `apply`, with the same version and options. Removing the file revokes
 the grant. The grant applies to clients using the same controller and project. The controller checks again after
-the apply dry run, keeps the normal rollback guard, and records
-use in the audit log. A grant creates no reusable approval. An operation selected for in-chat approval still
-requires a card response.
+the apply dry run, keeps the normal rollback guard, and records use in the audit log. A grant creates no reusable
+approval. T2 remains outside grant eligibility even when its ordinary confirmation is shown in Codex.

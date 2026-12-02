@@ -27,9 +27,13 @@ schedule() {
   if [ "${FAIL_SCHEDULE:-}" = yes ]; then return 1; fi
   printf '%s %s\n' "$1" "$2" >> "$D/schedules"
 }
-unschedule() { return 0; }
+unschedule() { if [ "${INTERRUPT_AFTER_COMMIT:-}" = yes ]; then exit 99; fi; return 0; }
 timer_alive() { echo yes; }
-stop_writers() { [ "${WRITER_STOP_FAILED:-}" != yes ]; }
+stop_writers() {
+  if [ "${INTERRUPT_BEFORE_COMMIT:-}" = yes ]; then exit 99; fi
+  [ "${WRITER_STOP_FAILED:-}" != yes ]
+}
+sync() { return 0; }
 now() {
   if [ "${PAUSE_BEFORE_ARM:-}" = yes ]; then
     : > "$D/snapshot-ready"
@@ -219,6 +223,87 @@ class GuardTransitions(unittest.TestCase):
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
         self.assertIn("was already reverted after the deadline", result.stdout)
         self.assertFalse(target.exists())
+
+    def interrupt_confirmation(self, phase):
+        target = self.state / "confirm-target"
+        target.write_text("original\n")
+        armed = self.run_guard("arm", "current", 120, self.request(target.name))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        target.write_text("updated\n")
+        stopped = self.run_guard("confirm", "current", **{f"INTERRUPT_{phase}_COMMIT": "yes"})
+        self.assertEqual(stopped.returncode, 99, stopped.stdout + stopped.stderr)
+        return target
+
+    def test_timer_restores_interrupted_confirmation_before_commit(self):
+        target = self.interrupt_confirmation("BEFORE")
+        status = self.run_guard("status")
+        self.assertIn("state=confirming\nid=current", status.stdout)
+        state = guard.read_state(str(self.state))
+        self.assertEqual((state["state"], state["id"]), ("confirming", "current"))
+        stale = self.run_guard("revert", "timeout", "previous")
+        self.assertEqual(stale.returncode, 3, stale.stdout + stale.stderr)
+        self.assertEqual(target.read_text(), "updated\n")
+        timer = self.run_guard("revert", "timeout", "current")
+        self.assertEqual(timer.returncode, 0, timer.stdout + timer.stderr)
+        self.assertIn("state=reverted", timer.stdout)
+        self.assertEqual(target.read_text(), "original\n")
+
+    def test_boot_recovers_legacy_confirming_marker_with_snapshot(self):
+        target = self.interrupt_confirmation("BEFORE")
+        result = self.run_guard("boot")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("current (reboot-resume)", result.stdout)
+        self.assertEqual(target.read_text(), "original\n")
+
+    def test_incomplete_legacy_snapshot_stays_visible_for_recovery(self):
+        target = self.interrupt_confirmation("BEFORE")
+        (self.state / "snap/present").unlink()
+        result = self.run_guard("boot")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("snapshot metadata missing", result.stdout)
+        self.assertEqual(target.read_text(), "updated\n")
+        self.assertTrue((self.state / "reverting").exists())
+
+    def test_missing_legacy_archive_does_not_remove_new_files(self):
+        target = self.interrupt_confirmation("BEFORE")
+        created = self.state / "created"
+        (self.state / "snap/absent").write_text(str(created) + "\n")
+        created.write_text("new\n")
+        (self.state / "snap/files.tar").unlink()
+        result = self.run_guard("revert", "manual", "current")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("snapshot archive missing", result.stdout)
+        self.assertEqual(target.read_text(), "updated\n")
+        self.assertEqual(created.read_text(), "new\n")
+
+    def test_late_timer_only_cleans_up_an_interrupted_committed_confirmation(self):
+        target = self.interrupt_confirmation("AFTER")
+        state = guard.read_state(str(self.state))
+        self.assertEqual((state["state"], state["id"]), ("confirmed", "current"))
+        self.assertTrue((self.state / "snap/files.tar").exists())
+        timer = self.run_guard("revert", "timeout", "current")
+        self.assertEqual(timer.returncode, 0, timer.stdout + timer.stderr)
+        self.assertIn("state=idle", timer.stdout)
+        self.assertEqual(target.read_text(), "updated\n")
+        self.assertIn(" current ", timer.stdout)
+        self.assertFalse((self.state / "committed").exists())
+        self.assertFalse((self.state / "snap").exists())
+
+    def test_new_arm_can_clean_up_a_previously_committed_confirmation(self):
+        target = self.interrupt_confirmation("AFTER")
+        armed = self.run_guard("arm", "next", 120, self.request("next-target"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        self.assertIn("state=armed\nid=next", armed.stdout)
+        self.assertFalse((self.state / "committed").exists())
+        self.assertEqual(target.read_text(), "updated\n")
+
+    def test_boot_cleans_up_an_interrupted_committed_confirmation(self):
+        target = self.interrupt_confirmation("AFTER")
+        result = self.run_guard("boot")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(target.read_text(), "updated\n")
+        self.assertIn(" current ", (self.state / "last").read_text())
+        self.assertFalse((self.state / "committed").exists())
 
 
 if __name__ == "__main__":

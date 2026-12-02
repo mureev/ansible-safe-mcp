@@ -19,7 +19,7 @@ def digest(project, rel, version, host, inventory_record):
 
 
 def apply_review_id(version, params, window):
-    # Keep the original format so existing owner grants and chat policy entries still match.
+    # Keep the original format so existing owner grants still match.
     scope = ['phone-apply-v1', version, params, window]
     body = json.dumps(scope, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(body.encode()).hexdigest()
@@ -52,12 +52,12 @@ def _read_private(path):
 
 
 def chat_digests(path):
-    """Read an opted-in policy. An empty list deliberately selects no operations."""
+    """Existing owner-selected runs that always require a fresh chat decision."""
     data = _read_private(path)
     digests = data.get('digests') if data is not None else None
     if not isinstance(digests, list) or any(
             not isinstance(entry, str) or not re.fullmatch(r'[0-9a-f]{64}', entry) for entry in digests):
-        raise ValueError('chat approval policy is missing, unreadable or invalid')
+        raise ValueError('chat approval policy is unreadable or invalid')
     return frozenset(digests)
 
 

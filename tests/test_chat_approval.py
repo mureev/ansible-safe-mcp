@@ -190,6 +190,55 @@ class ChatApprovalTest(unittest.TestCase):
         self.assertIn('nothing ran', self.receive()['result']['content'][0]['text'])
         self.assertEqual(len(list((self.state / 'jobs').iterdir())), 1)  # Only the read-only plan.
 
+    def test_t2_hands_and_host_setup_all_use_the_chat_channel(self):
+        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        calls = (
+            ('apply', {'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'tags': ['t2']},
+             'Run once on fixture?'),
+            ('hands', {'hosts': 'fixture', 'why': 'fixture operation', 'steps': ['true'],
+                       'paths': ['/var/lib/example/demo']}, 'Run once on fixture?'),
+            ('hosts', {'action': 'setup', 'name': 'fixture'}, 'Let the look account read Docker'),
+        )
+        for request_id, (name, args, title) in enumerate(calls, start=2):
+            with self.subTest(tool=name):
+                self.send(id=request_id, method='tools/call', params={'name': name, 'arguments': args})
+                card = self.receive()
+                self.assertEqual(card['method'], 'elicitation/create')
+                self.assertTrue(card['params']['message'].startswith(title))
+                self.send(id=card['id'], result={'action': 'decline'})
+                response = self.receive()
+                self.assertEqual(response['id'], request_id)
+                self.assertIn('declined', response['result']['content'][0]['text'])
+                self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+
+    def test_an_unsupported_chat_client_cannot_revert_to_a_local_prompt(self):
+        self.start({'elicitation': {'url': {}}}, apply_fixture=True)
+        self.send(id=2, method='tools/call', params={'name': 'apply', 'arguments': {
+            'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'tags': ['t2']}})
+        response = self.receive()
+        self.assertEqual(response['id'], 2)
+        self.assertTrue(response['result']['isError'])
+        self.assertIn('chat approval unsupported', response['result']['content'][0]['text'])
+        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+
+    def test_grouped_checks_use_distinct_cards_and_cancel_before_dispatch(self):
+        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        self.send(id=2, method='tools/call', params={'name': 'look', 'arguments': {
+            'hosts': 'all', 'check': 'reviewed'}})
+        first = self.receive()
+        self.assertIn('Run check on fixture?', first['params']['message'])
+        approved = {'action': 'accept', 'content': {'decision': 'Approve once'}}
+        self.send(id=first['id'], result=approved)
+        second = self.receive()
+        self.assertIn('Run check on fixture-mac?', second['params']['message'])
+        self.assertNotEqual(first['id'], second['id'])
+        self.send(id=first['id'], result=approved)
+        self.send(method='notifications/cancelled', params={'requestId': 2})
+        closed = self.receive()
+        self.assertEqual(closed['method'], 'notifications/cancelled')
+        self.assertEqual(closed['params']['requestId'], second['id'])
+        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+
 
 def run_apply_fixture():
     sys.path.insert(0, str(SERVER.parent))
@@ -202,10 +251,15 @@ def run_apply_fixture():
             (Path(self.cfg.project) / rel).write_text('- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
             host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
                     'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
-            asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host}}})
+            mac = {**host, 'ansible_host': 'fixture-mac.invalid', 'asm_kind': 'macos'}
+            asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host, 'fixture-mac': mac}}})
+            for kind in ('linux', 'macos'):
+                checks = Path(self.cfg.project) / 'checks' / kind
+                checks.mkdir(parents=True, exist_ok=True)
+                (checks / 'reviewed.sh').write_text('printf fixture\n')
             self.cfg.chat_approvals = True
-            self.cfg.chat_policy = str(Path(self.cfg.state) / 'chat-policy.json')
             self.cfg.check_grant = str(Path(self.cfg.state) / 'check-grant.json')
+            self.cfg.chat_policy = str(Path(self.cfg.state) / 'chat-policy.json')
 
         def _plan(self, *args, require_success=False, **kwargs):
             if require_success:
@@ -214,6 +268,12 @@ def run_apply_fixture():
 
         def _approve(self, *args, **kwargs):
             raise AssertionError('local dialog called for a selected chat approval')
+
+        def _install_look_allowlist(self, *args, **kwargs):
+            raise AssertionError('host setup ran without explicit approval')
+
+        def _run_checks(self, *args, **kwargs):
+            raise AssertionError('fixture checks must stop before SSH')
 
     with patch.object(asm, 'Server', FixtureController), patch.object(asm, 'list_targets', return_value=['fixture']):
         asm.main()

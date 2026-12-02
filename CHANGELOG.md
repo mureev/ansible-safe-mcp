@@ -4,16 +4,18 @@
 
 ### Codex approvals
 
-- An opted-in Codex client shows one-time cards for eligible new single-host Linux checks and applies. A check
-  returns a job ID after approval. The installer leaves Claude on local approval when enabling Codex cards.
+- An opted-in Codex client shows one-time cards for each required confirmation, including checks, `apply`,
+  `hands`, T2 and host enrollment or setup. Enrollment shows the SSH fingerprint. The installer leaves Claude
+  on local approval. With the Codex setting off, Codex also uses local approval.
 - Compact cards show the operation and host. Apply cards include the rollback window. The matching Linux Plan
   shows the version, reason, parameters, tags, checks, rollback settings and diff.
 - A safe `approval_probe` tests client support without contacting hosts. Unsupported clients, blank decisions,
-  dismissals and timeouts cannot authorize a run. Claude Desktop and access-affecting changes retain local approval.
-- The separate HTTPS approval and passkey service from the withdrawn builds has been removed. Exact chat and
-  temporary grant IDs from the earlier 0.4.x builds stay compatible. A temporary owner grant can cover specific
-  operations for up to 24 hours across clients using the same controller and project. The grant is checked
-  again after the apply dry run and creates no permanent approval.
+  dismissals and timeouts stop the request without falling back to another channel.
+- The separate HTTPS approval and passkey service from the withdrawn builds has been removed. Existing
+  owner-selected fresh approvals still apply. Existing signed approvals and exact temporary
+  grant IDs from earlier 0.4.x builds stay compatible. A temporary owner grant can cover specific operations
+  for up to 24 hours across clients using the same controller and project. The grant is checked again after
+  the apply dry run and creates no permanent approval.
 
 ### Execution and rollback
 
@@ -21,10 +23,12 @@
   and apply use the same staged copy. The approval binds target connection records, checks, rollback paths and
   services. Upgrading from 0.3.2 requires one new approval per existing playbook and scope.
 - Reject unsafe staged paths and file types, dynamic imports, and Linux tag filters that exclude the rollback guard.
-  Inspect static task and handler tags before offering chat approval. Keep T2 and uncertain tag inspection local.
+  Keep T2 and uncertain task or handler tag inspection outside temporary apply grant eligibility.
 - Run Linux jobs in individual systemd slices with cgroup v2 and `setpriv`. Stop their writers before restore,
   serialize rollback state, preserve snapshots after failed restores, and retry an interrupted restore after boot
   or a matching retry.
+- Recover interrupted Linux confirmations. The guard can still restore before the commit marker is written and
+  can finish cleanup after that point. A fresh SSH query can recover the matching job receipt after a disconnect.
 - Confirm Linux changes over fresh, nonmultiplexed SSH. Extension and manual revert use the job's captured
   connection records. Reject macOS snapshot paths through symlinked parents before arming.
 - Serialize shared controller inventory, audit and approval writes. Reject NUL bytes in check scripts and libraries,
@@ -35,7 +39,8 @@
 - Stage and smoke-test macOS updates before atomically swapping the app. Retain the previous copy and reuse a
   healthy Python environment. App-only updates preserve the clients' settings and load on MCP reconnect.
 - Preserve existing project and redaction settings when writing the Codex registration. Registration needs
-  Python 3.11 or later. Added offline tests on macOS and Linux and updated the docs and macOS example.
+  Python 3.11 or later. Offline CI covers Ansible 2.17 and 2.21 on macOS and Linux. Updated the docs and macOS
+  example.
 
 ## Intermediate 0.4.x history
 

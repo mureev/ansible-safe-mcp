@@ -54,6 +54,9 @@ is a plain Ansible collection on Galaxy.
 
 ## For agents
 
+To check whether your MCP client displays an approval card, ask it to run `approval_probe`. The test contacts no
+hosts or approval website. It reports whether the client returned an explicit decision, declined, or timed out.
+
 For approval links that work from both Claude and Codex, see [Phone approval](docs/phone-approval.md).
 
 Everything an agent needs, to install it and then to use it, is in **[AGENTS.md](AGENTS.md)**. Read it before installing.

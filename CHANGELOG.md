@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3 — 2026-12-02
+
+- Added `approval_probe` to test a client-rendered MCP approval card without contacting hosts.
+- The probe handles unsupported clients, rejects empty approval responses, and closes on cancellation or timeout.
+
 ## 0.4.2 — 2026-12-02
 
 - Temporary local grants can cover multiple exact Linux checks and reviewed guarded single-host applies.

@@ -1,0 +1,95 @@
+"""Send a form to the MCP client while its tool call is in progress."""
+from dataclasses import dataclass, field
+import secrets
+import threading
+
+
+@dataclass
+class Request:
+    tool_id: str | int
+    id: str = field(default_factory=lambda: 'approval-' + secrets.token_hex(16))
+    ready: threading.Event = field(default_factory=threading.Event)
+    outcome: str | None = None
+
+
+class ChatApproval:
+    def __init__(self, send):
+        self.send = send
+        self.version = None
+        self.supported = False
+        self.lock = threading.Lock()
+        self.pending = {}
+
+    def configure(self, version, capabilities):
+        self.version = version
+        mode = capabilities.get('elicitation') if isinstance(capabilities, dict) else None
+        self.supported = (version in ('2025-11-25', '2025-06-18') and isinstance(mode, dict)
+                          and (not mode or isinstance(mode.get('form'), dict)))
+
+    def begin(self, tool_id):
+        request = Request(tool_id)
+        with self.lock:
+            self.pending[request.id] = request
+        return request
+
+    def finish(self, request):
+        with self.lock:
+            self.pending.pop(request.id, None)
+            return request.outcome
+
+    def confirm(self, request, message, timeout):
+        if not self.supported:
+            return 'unsupported'
+        params = {'message': message, 'requestedSchema': {
+            'type': 'object', 'properties': {
+                'decision': {'type': 'string', 'title': 'Decision', 'enum': ['Decline', 'Approve once']},
+            }, 'required': ['decision'],
+        }}
+        if self.version == '2025-11-25':
+            params['mode'] = 'form'
+        with self.lock:
+            if request.outcome is not None:
+                return request.outcome
+            self.send({'jsonrpc': '2.0', 'id': request.id, 'method': 'elicitation/create', 'params': params})
+        completed = request.ready.wait(timeout)
+        with self.lock:
+            if not completed:
+                request.outcome = 'expired'
+            outcome = request.outcome
+        if not completed or outcome == 'cancelled':
+            self.send({'jsonrpc': '2.0', 'method': 'notifications/cancelled',
+                       'params': {'requestId': request.id, 'reason': 'Approval timed out or the tool call was cancelled'}})
+        return outcome
+
+    def resolve(self, message):
+        request_id = message.get('id')
+        if not isinstance(request_id, str):
+            return
+        result = message.get('result')
+        outcome = 'invalid'
+        if isinstance(result, dict) and 'error' not in message:
+            action = result.get('action')
+            if action == 'accept':
+                content = result.get('content')
+                if content == {'decision': 'Approve once'}:
+                    outcome = 'approved'
+                elif content == {'decision': 'Decline'}:
+                    outcome = 'declined'
+            elif action == 'decline':
+                outcome = 'declined'
+            elif action == 'cancel':
+                outcome = 'dismissed'
+        elif 'error' in message:
+            outcome = 'unavailable'
+        with self.lock:
+            request = self.pending.get(request_id)
+            if request is not None and request.outcome is None:
+                request.outcome = outcome
+                request.ready.set()
+
+    def cancel(self, tool_id):
+        with self.lock:
+            for request in self.pending.values():
+                if request.tool_id == tool_id and request.outcome is None:
+                    request.outcome = 'cancelled'
+                    request.ready.set()

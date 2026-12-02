@@ -34,6 +34,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from chat_approval import ChatApproval  # noqa: E402
 import check_grant  # noqa: E402
 import lint  # noqa: E402
 import phone_approval  # noqa: E402
@@ -41,7 +42,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.4.2'
+VERSION = '0.4.3'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$')
@@ -3519,6 +3520,13 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern whose guard state to read. Default: none')}},
      'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}},
+    {'name': 'approval_probe', 'title': 'Test chat approval',
+     'description': 'Test a native approval card in the current client. Ask only when the user requests the '
+                    'test. Contacts no hosts, runs no Ansible and records no permissions. The result reports '
+                    'whether the client returned an explicit decision.',
+     'inputSchema': {'type': 'object', 'properties': {
+         'timeout_s': I('seconds to wait for the card response, between 5 and 65. Default 60')}},
+     'annotations': {'readOnlyHint': True, 'idempotentHint': False, 'openWorldHint': False}},
 ]
 for _t in TOOLS:
     _t['annotations']['title'] = _t['title']
@@ -3526,13 +3534,15 @@ for _t in TOOLS:
 
 def main():
     server = Server()
-    handlers = {t['name']: getattr(server, 't_' + t['name']) for t in TOOLS}
+    handlers = {t['name']: getattr(server, 't_' + t['name']) for t in TOOLS if t['name'] != 'approval_probe'}
     out_lock = threading.Lock()
 
     def send(msg):
         with out_lock:
             sys.stdout.write(json.dumps(msg) + '\n')
             sys.stdout.flush()
+
+    chat = ChatApproval(send)
 
     for line in sys.stdin:
         line = line.strip()
@@ -3543,13 +3553,27 @@ def main():
         except ValueError:
             send({'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'parse error'}})
             continue
+        if not isinstance(req, dict):
+            continue
         rid, method, params = req.get('id'), req.get('method'), req.get('params') or {}
+        if method is None:
+            chat.resolve(req)
+            continue
+        if method == 'notifications/cancelled':
+            if isinstance(params, dict):
+                chat.cancel(params.get('requestId'))
+            continue
         if rid is None:
             continue  # notifications
+        if not isinstance(params, dict):
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'invalid params'}})
+            continue
         if method == 'initialize':
             want = params.get('protocolVersion')
+            version = want if want in PROTOCOLS else PROTOCOLS[0]
+            chat.configure(version, params.get('capabilities'))
             send({'jsonrpc': '2.0', 'id': rid, 'result': {
-                'protocolVersion': want if want in PROTOCOLS else PROTOCOLS[0],
+                'protocolVersion': version,
                 'capabilities': {'tools': {}},
                 'serverInfo': {'name': 'ansible-safe-mcp', 'version': VERSION},
                 'instructions': INSTRUCTIONS}})
@@ -3560,16 +3584,28 @@ def main():
         elif method == 'tools/call':
             name = params.get('name')
             args = params.get('arguments') or {}
+            request = chat.begin(rid) if name == 'approval_probe' else None
 
-            def call(rid=rid, name=name, args=args):
+            def call(rid=rid, name=name, args=args, request=request):
                 try:
-                    if name not in handlers:
+                    if request is not None:
+                        timeout = args.get('timeout_s', 60)
+                        if type(timeout) is not int or not 5 <= timeout <= 65:
+                            raise ToolError('timeout_s must be an integer between 5 and 65')
+                        decision = chat.confirm(
+                            request, 'Ansible Safe • test approval. This only tests the chat card. '
+                            'No hosts, playbooks or permissions will change.', timeout)
+                        text, err = 'Chat approval test: %s. No hosts were contacted.' % decision, False
+                    elif name not in handlers:
                         raise ToolError('unknown tool %s' % name)
-                    text, err = handlers[name](args), False
+                    else:
+                        text, err = handlers[name](args), False
                 except ToolError as e:
                     text, err = str(e), True
                 except Exception as e:  # report, don't die
                     text, err = 'internal error: %s: %s' % (type(e).__name__, e), True
+                if request is not None and chat.finish(request) == 'cancelled':
+                    return  # the client cancelled the parent tool call
                 if len(text) > MAX_TEXT:
                     text = text[:MAX_TEXT] + '\n[... cut at %d characters]' % MAX_TEXT
                 send({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': text}],

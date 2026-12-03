@@ -17,6 +17,7 @@ import difflib
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -43,10 +44,10 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.4.8'
+VERSION = '0.4.9'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
-ADDR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$')
+ADDR_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}')
 USER_RE = re.compile(r'^[a-z_][a-z0-9_.-]{0,31}(\+[a-z0-9]{1,16})?$')
 PATTERN_RE = re.compile(r'^[A-Za-z0-9_.*:,!&\[\]-]{1,400}$')
 SAFE_STR = r'^[A-Za-z0-9 ._@:/+,=-]{0,200}$'
@@ -64,6 +65,18 @@ def pid_alive(pid):
         return False
     except (PermissionError, ValueError, OverflowError):
         return True
+    return True
+
+
+def valid_address(address):
+    if ':' not in address:
+        return ADDR_RE.fullmatch(address) is not None
+    if '%' in address:
+        return False
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
     return True
 
 
@@ -297,7 +310,7 @@ def check_inventory(cfg):
                         v.get('ansible_ssh_common_args') != '-o ProxyCommand=%s' % shlex.quote(want):
                     bad.append('%s: the jump settings are not what the hosts tool writes for jump %r' % (
                         name, v.get('asm_jump')))
-            elif k == 'ansible_host' and (not ADDR_RE.match(str(x))):
+            elif k == 'ansible_host' and not valid_address(str(x)):
                 bad.append('%s.ansible_host %r' % (name, x))
     for g, v in (inv['all'].get('children') or {}).items():
         for k in (v or {}):
@@ -1388,7 +1401,7 @@ class Server:
         create_look = bool(a.get('create_look'))
         if create_look and kind != 'linux':
             raise ToolError('create_look is for Linux hosts')
-        if not ADDR_RE.match(address) or address.startswith('-'):
+        if not valid_address(address):
             raise ToolError('address: a hostname or IP')
         if kind not in KINDS:
             raise ToolError('kind must be one of %s' % ', '.join(KINDS))

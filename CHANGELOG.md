@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.9 — 2026-12-03
+
+- Accept IPv6 literals during host enrollment and correct OpenSSH forwarding through a jump host.
+  IPv4 and DNS targets keep their existing proxy commands. Inventory validation still requires the
+  generated proxy settings to match exactly. ([#1](https://github.com/mureev/ansible-safe-mcp/issues/1))
+
 ## 0.4.8 — 2026-12-03
 
 - Explain when the chat client cannot collect an approval or returns a decline without a form decision. These

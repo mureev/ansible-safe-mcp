@@ -42,6 +42,8 @@ jobs:
           python -B tests/test_redact.py
       - name: Test captured inputs with Ansible
         run: python -B tests/test_staged_ansible.py
+      - name: Test SSH jump forwarding
+        run: python -B tests/test_ssh_proxy.py
       - name: Test rollback guard transitions
         run: python -B -m unittest discover -s collections/ansible_collections/mureev/confirmed/tests/unit
       - name: Test installer configuration handling

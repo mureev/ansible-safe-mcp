@@ -3,6 +3,8 @@
 Ansible Safe can ask for one-time approval using an MCP form in the originating Codex session. An explicit
 approval allows only that operation. Declining, dismissing, timing out, or using a client without form support
 stops the request. Submit the decision in the MCP form.
+If the client reports a decline without a form choice, Ansible Safe reports that no approval was received. A
+client can return this response without showing a card.
 
 ## Test the client
 
@@ -27,3 +29,9 @@ The `apply` card shows the target, playbook and rollback window. To review detai
 in that chat with the same options. Pass the returned Plan ID as `plan_id` to `apply` to require an exact match
 before it asks. The Linux plan includes the full playbook path, version, reason, parameters, tags, checks and
 rollback settings. Check cards identify the script, targets and execution account.
+
+`plan` and `job` return a readable result and, on MCP `2025-06-18` or newer supported revisions, a structured
+summary. `jobId` identifies the saved job, `version` is the full fingerprint when available, and a completed plan
+includes `planId`. `status: done` means processing finished. Check `outcomes` for each host and `reason` when
+the server reports a stop or failure. List requests to `job` return summaries under `jobs`. For `extend` and
+`revert`, `actionOutcomes` reports each host's response to that call.

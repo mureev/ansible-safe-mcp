@@ -365,13 +365,27 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.cfg.inventory = str(root / "live-inventory.yml")
         frozen = root / "test-job" / "inventory.yml"
         frozen.write_text("all: {hosts: {web: {ansible_host: original.example}}}\n")
-        self.server._load_job.return_value = {"kind": "linux", "status": "running", "targets": ["web"]}
+        self.server._load_job.return_value = {"id": "test-job", "playbook": "playbooks/test.yml", "kind": "linux",
+                                              "status": "running", "targets": ["web"]}
         result = {"tasks": [{"hosts": {"web": {"state": "armed"}}}]}
         with patch.object(asm, "scratch", return_value=tempfile.mkdtemp(dir=root)), patch.object(
             asm, "run_playbook", return_value=(result, "", 0),
         ) as run:
-            self.assertEqual(self.server.t_job({"id": "test-job", "action": "extend"}), "web: armed")
+            report = self.server.t_job({"id": "test-job", "action": "extend"})
+            self.assertEqual(report, "web: armed")
+            self.assertEqual(report.structured["action"], "extend")
+            self.assertEqual(report.structured["actionOutcomes"], {"web": "armed"})
             self.assertEqual(run.call_args.args[0].inventory, str(frozen))
+
+    def test_saved_decline_status_explains_why_confirmation_was_unavailable(self):
+        self.server._load_job.return_value = {
+            "id": "aabbccdd", "playbook": "playbooks/test.yml", "version": "approved", "targets": ["web"],
+            "status": "declined", "error": "chat approval unsupported",
+        }
+        result = self.server.t_job({"id": "aabbccdd"})
+        self.assertEqual(result.structured["reason"], "chat approval unsupported by this client connection")
+        self.assertIn(result.structured["reason"], result)
+        self.assertNotIn("the user declined", result)
 
     def test_guarded_ssh_preserves_the_remote_command_and_control_operations(self):
         remote = "/bin/sh -c 'printf %s \"one word\"'"

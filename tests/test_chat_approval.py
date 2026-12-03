@@ -71,7 +71,7 @@ class ChatApprovalTest(unittest.TestCase):
         self.assertNotEqual(first['id'], second['id'])
         self.send(id=second['id'], result={'action': 'accept', 'content': {'decision': 'Approve once'}})
         self.assert_outcome(self.receive(), 3, 'approved')
-        self.send(id=first['id'], result={'action': 'decline'})
+        self.send(id=first['id'], result={'action': 'accept', 'content': {'decision': 'Decline'}})
         self.assert_outcome(self.receive(), 2, 'declined')
 
     def test_bare_automatic_accept_is_invalid(self):
@@ -83,6 +83,12 @@ class ChatApprovalTest(unittest.TestCase):
     def test_missing_form_support_is_reported_without_request(self):
         self.start({'elicitation': {'url': {}}})
         self.assert_outcome(self.probe(2), 2, 'unsupported')
+
+    def test_client_decline_does_not_claim_the_user_declined(self):
+        self.start({'elicitation': {'form': {}}})
+        card = self.probe(2)
+        self.send(id=card['id'], result={'action': 'decline'})
+        self.assert_outcome(self.receive(), 2, 'not-approved')
 
     def test_legacy_form_omits_mode(self):
         self.start({'elicitation': {}}, '2025-06-18')
@@ -183,6 +189,21 @@ class ChatApprovalTest(unittest.TestCase):
         self.assertIn('Restart on rollback\n• example.service', details)
 
         plan_id = re.search(r'^Plan ID: ([a-f0-9]{64})$', details, re.MULTILINE).group(1)
+        summary = plan['structuredContent']
+        self.assertEqual(summary['kind'], 'plan')
+        self.assertEqual(summary['status'], 'done')
+        self.assertEqual(summary['playbook'], 'playbooks/demo.yml')
+        self.assertEqual(summary['targets'], ['fixture'])
+        self.assertRegex(summary['version'], r'^[a-f0-9]{64}$')
+        self.assertEqual(summary['planId'], plan_id)
+        self.assertEqual(summary['windowSeconds'], 2100)
+        self.assertEqual(summary['outcomes'], {'fixture': 'no-result'})
+        self.send(id=8, method='tools/call', params={'name': 'job', 'arguments': {'id': summary['jobId']}})
+        completed = self.receive()['result']
+        self.assertEqual(completed['structuredContent'], summary)
+        self.assertEqual(completed['content'], plan['content'])
+        self.send(id=9, method='tools/call', params={'name': 'job', 'arguments': {'action': 'list'}})
+        self.assertEqual(self.receive()['result']['structuredContent'], {'jobs': [summary]})
         reviewed = {**args, 'plan_id': plan_id}
         self.send(id=3, method='tools/call', params={'name': 'apply', 'arguments': {**reviewed, 'window': '40m'}})
         rejected = self.receive()
@@ -197,6 +218,46 @@ class ChatApprovalTest(unittest.TestCase):
         self.send(id=card['id'], result={'action': 'decline'})
         self.assertIn('nothing ran', self.receive()['result']['content'][0]['text'])
         self.assertEqual(len(list((self.state / 'jobs').iterdir())), 1)  # Only the read-only plan.
+
+    def test_plan_and_apply_reject_the_same_invalid_inputs_before_approval_or_remote_plan(self):
+        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        args = {'playbook': 'playbooks/demo.yml', 'limit': 'fixture'}
+        for field, invalid in [('checks', 'ssh'), ('paths', '/'), ('services', 'x'), ('window', '0s')]:
+            for name in ('plan', 'apply'):
+                with self.subTest(field=field, tool=name):
+                    self.send(id=2, method='tools/call', params={
+                        'name': name, 'arguments': {**args, field: invalid}})
+                    message = self.receive()
+                    self.assertEqual(message['id'], 2)
+                    self.assertTrue(message['result']['isError'])
+                    self.assertIn(field + ':', message['result']['content'][0]['text'])
+        self.assertEqual(len(list((self.state / 'jobs').iterdir())), 4)  # Only failed Plan records.
+
+    def test_older_protocol_keeps_result_and_tool_definitions_text_only(self):
+        self.start({}, '2025-03-26', apply_fixture=True)
+        self.send(id=2, method='tools/list')
+        self.assertFalse(any('outputSchema' in tool for tool in self.receive()['result']['tools']))
+        self.send(id=3, method='tools/call', params={'name': 'job', 'arguments': {'action': 'list'}})
+        result = self.receive()['result']
+        self.assertEqual(result['content'][0]['text'], 'No jobs yet.')
+        self.assertNotIn('structuredContent', result)
+
+    def test_long_plan_keeps_its_job_id_and_completed_summary(self):
+        with patch.dict(os.environ, {'ASM_TEST_PLAN_DELAY': '6'}):
+            self.start({}, apply_fixture=True)
+        self.send(id=2, method='tools/call', params={'name': 'plan', 'arguments': {
+            'playbook': 'playbooks/slow.yml', 'limit': 'fixture', 'wait_s': 5}})
+        pending = self.receive()['result']['structuredContent']
+        self.assertEqual(pending['status'], 'running')
+        self.assertEqual(pending['playbook'], 'playbooks/slow.yml')
+        self.assertNotIn('planId', pending)
+        self.send(id=3, method='tools/call', params={'name': 'job', 'arguments': {
+            'id': pending['jobId'], 'wait_s': 5}})
+        completed = self.receive()['result']['structuredContent']
+        self.assertEqual(completed['jobId'], pending['jobId'])
+        self.assertEqual(completed['status'], 'done')
+        self.assertEqual(completed['targets'], ['fixture'])
+        self.assertRegex(completed['planId'], r'^[a-f0-9]{64}$')
 
     def test_t2_hands_and_host_setup_all_use_the_chat_channel(self):
         self.start({'elicitation': {'form': {}}}, apply_fixture=True)
@@ -216,7 +277,9 @@ class ChatApprovalTest(unittest.TestCase):
                 self.send(id=card['id'], result={'action': 'decline'})
                 response = self.receive()
                 self.assertEqual(response['id'], request_id)
-                self.assertIn('declined', response['result']['content'][0]['text'])
+                text = response['result']['content'][0]['text']
+                self.assertIn('the client returned decline', text)
+                self.assertNotIn('the user declined', text)
                 self.assertEqual(list((self.state / 'jobs').iterdir()), [])
 
     def test_an_unsupported_chat_client_cannot_revert_to_a_local_prompt(self):
@@ -255,8 +318,9 @@ def run_apply_fixture():
     class FixtureController(asm.Server):
         def __init__(self):
             super().__init__()
-            rel = 'playbooks/demo.yml'
-            (Path(self.cfg.project) / rel).write_text('- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
+            for name in ('demo.yml', 'slow.yml'):
+                (Path(self.cfg.project) / 'playbooks' / name).write_text(
+                    '- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
             host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
                     'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
             mac = {**host, 'ansible_host': 'fixture-mac.invalid', 'asm_kind': 'macos'}

@@ -157,7 +157,7 @@ check('undeclared params refused', e and 'not declared' in t, t)
 tool('playbook', action='write', path='playbooks/motd.yml', content=motd.replace('write the banner', 'write it'))
 open(os.path.join(W, 'DENY'), 'w').close()
 t, e = tool('apply', playbook='playbooks/motd.yml', params={'message': 'denied'})
-check('edited playbook asks again; a decline changes nothing', asked() == 3 and 'declined' in t and
+check('edited playbook asks again; a decline changes nothing', asked() == 3 and 'approval not received' in t and
       open('/etc/asm-motd').read() == 'world\n', t)
 os.remove(os.path.join(W, 'DENY'))
 
@@ -305,7 +305,7 @@ open(os.path.join(W, 'DENY'), 'w').close()
 tool('playbook', action='write', path='checks/linux/whoami.sh', content='echo "uid=$(id -u) declined"\n')
 t, e = tool('look', hosts='box', check='whoami')
 os.remove(os.path.join(W, 'DENY'))
-check('checks: a declined version does not run', 'declined check' in t and 'uid=0 declined' not in t, t)
+check('checks: a declined version does not run', 'approval not received' in t and 'uid=0 declined' not in t, t)
 t, e = tool('look', hosts='box', check='nosuch')
 check('checks: a missing check lists the ones there are', 'whoami' in t and 'no check' in t, t)
 t, e = tool('look', hosts='box', check='whoami', read='overview')

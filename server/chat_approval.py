@@ -8,6 +8,20 @@ import time
 import redact
 
 
+def approval_stop(how):
+    """Describe what the approval transport reported, without guessing who answered."""
+    return {
+        'chat approval declined': 'chat approval declined in the form',
+        'chat approval not-approved': 'chat approval not received (the client returned decline)',
+        'chat approval unsupported': 'chat approval unsupported by this client connection',
+        'chat approval unavailable': 'chat approval unavailable (the client returned an error)',
+        'chat approval dismissed': 'chat approval dismissed',
+        'chat approval expired': 'chat approval expired before a decision arrived',
+        'chat approval cancelled': 'chat approval cancelled with the request',
+        'chat approval invalid': 'chat approval invalid (no valid decision returned)',
+    }.get(how, 'approval not received (%s)' % how if how else 'approval not received')
+
+
 def _inline(value):
     text = str(value)
     return ''.join(char if char.isprintable() else repr(char)[1:-1] for char in text) or '""'
@@ -150,7 +164,9 @@ class ChatApproval:
                 elif content == {'decision': 'Decline'}:
                     outcome = 'declined'
             elif action == 'decline':
-                outcome = 'declined'
+                # The client may send this without displaying a form. Only the explicit choice is attributed
+                # to the form; both responses stop the operation.
+                outcome = 'not-approved'
             elif action == 'cancel':
                 outcome = 'dismissed'
         elif reply and isinstance(message.get('error'), dict) and 'result' not in message:

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Explain when the chat client cannot collect an approval or returns a decline without a form decision. These
+  responses stop the operation just like a dismissal or timeout. An explicit approval still covers one run.
+- Share local validation of rollback options and host-specific playbook rules between `plan` and `apply`.
+  Reject invalid inputs before approval or a remote dry run and keep valid Plan IDs bound to the exact run.
+- Include structured results with `plan` and `job` on supported MCP revisions. Both report job state and include
+  targets, version and per-host outcomes when available. A completed plan carries the same Plan ID when read
+  through `job`. Older connections continue to receive text results.
+
 ## 0.4.7 — 2026-12-03 (since 0.3.2)
 
 ### Codex approvals

@@ -35,13 +35,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from chat_approval import ChatApproval, apply_details, apply_message, check_message, host_approval_message  # noqa: E402
-import check_grant  # noqa: E402
+import approval_scope  # noqa: E402
 import lint  # noqa: E402
 import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.4.7-dev.2'
+VERSION = '0.4.7'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$')
@@ -88,9 +88,8 @@ class Config:
             'ASM_STATE', os.path.join(home, '.local', 'state', 'ansible-safe-mcp'))))
         self.collections = os.environ.get('ASM_COLLECTIONS', os.path.join(ROOT, 'collections'))
         self.approver = os.environ.get('ASM_APPROVER', '')
-        self.check_grant = os.path.join(home, '.config', 'claude-mcp', 'ansible-safe-mcp', 'check-grant.json')
         self.chat_approvals = os.environ.get('ASM_CHAT_APPROVALS') == '1'
-        self.chat_policy = os.path.join(os.path.dirname(self.check_grant), 'chat-policy.json')
+        self.chat_policy = os.path.join(home, '.config', 'claude-mcp', 'ansible-safe-mcp', 'chat-policy.json')
         bindir = os.environ.get('ASM_ANSIBLE_BIN', '')
         self.playbook_bin = os.path.join(bindir, 'ansible-playbook') if bindir else (
             shutil.which('ansible-playbook') or os.path.join(os.path.dirname(sys.executable), 'ansible-playbook'))
@@ -437,28 +436,6 @@ def list_targets(cfg, playbook, limit):
         else:
             grab = False
     return sorted(hosts)
-
-
-def permits_alternate_approval_tags(cfg, playbook, target, params, tags):
-    """Inspect static tasks using the same Python as the configured Ansible executable."""
-    directory = scratch(cfg, 'tags')
-    try:
-        with open(cfg.playbook_bin, 'rb') as entry:
-            header = entry.readline(512).decode().strip()
-        python = shlex.split(header[2:]) if header.startswith('#!') else []
-        if not python or not re.fullmatch(r'python(?:\d+(?:\.\d+)?)?', os.path.basename(python[-1])):
-            return False
-        vf = os.path.join(directory, 'vars.yml')
-        write_vars(vf, 'change', params)
-        inspector = os.path.join(os.path.dirname(__file__), 'task_tags.py')
-        cmd = [*python, '-I', '-B', inspector, playbook, '--list-tags', '-e', '@' + vf, '--limit', target, *tags]
-        result = subprocess.run(cmd, cwd=cfg.project, env=ansible_env(cfg), capture_output=True, timeout=15,
-                                stdin=subprocess.DEVNULL)
-        return result.returncode == 0
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return False
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
 
 
 # ------------------------------------------------------------------------------------------------ approvals
@@ -1803,7 +1780,6 @@ class Server:
             raise ToolError('check: a name such as docker or firewall (letters, digits, -)')
         hs = hosts_of(load_inventory(self.cfg))
         targets = self._check_targets(pattern, hs)
-        single_target = len(targets) == 1
         by_kind = {}
         for h in targets:
             by_kind.setdefault(hs[h].get('asm_kind', 'linux'), []).append(h)
@@ -1826,17 +1802,10 @@ class Server:
             blocks = parse_routeros_check(script) if kind == 'routeros' else None
             v = check_version(kind, name, script, lib)
             rel = 'checks/%s/%s%s' % (kind, name, CHECK_EXT[kind])
-            grant = getattr(self.cfg, 'check_grant', '')
-            fingerprint = (check_grant.digest(self.cfg.project, rel, v, hosts[0], hs[hosts[0]])
-                           if kind == 'linux' and single_target and grant else None)
             force_chat = bool(fresh and kind == 'linux' and any(
-                check_grant.digest(self.cfg.project, rel, v, h, hs[h]) in fresh for h in hosts))
-            granted = bool(not force_chat and fingerprint and check_grant.permits(grant, fingerprint))
+                approval_scope.digest(self.cfg.project, rel, v, h, hs[h]) in fresh for h in hosts))
             approved_in_chat = False
-            if granted:
-                self.audit.write('check-approval', summary='%s %s on %s under the temporary owner grant' %
-                                 (rel, v[:12], hosts[0]))
-            elif force_chat or not self.approvals.approved(v, rel, ['*']):
+            if force_chat or not self.approvals.approved(v, rel, ['*']):
                 who = {'routeros': 'the read-only router account', 'windows': 'the PC\'s administrator account',
                        'openwrt': 'root'}.get(kind, 'root (sudo)')
                 text = ('Run the check %s on %s hosts, as %s?\n\nversion %s\nOnce approved, this version runs on any '
@@ -1855,7 +1824,7 @@ class Server:
                 if how != 'chat':
                     self.approvals.add(v, rel, ['*'])
             for h in hosts:
-                runnable[h] = (kind, script, lib, blocks, fingerprint if granted else None, approved_in_chat)
+                runnable[h] = (kind, script, lib, blocks, approved_in_chat)
         return hs, targets, per, runnable, asked_in_chat
 
     def _run_checks(self, pattern, name, timeout, prepared):
@@ -1866,7 +1835,7 @@ class Server:
             current = hosts_of(load_inventory(self.cfg))
             if any(current.get(host) != hs[host] for host in runnable):
                 raise ToolError('the check host scope changed after approval; nothing ran')
-            sources = {kind: (script, lib) for kind, script, lib, _, _, _ in runnable.values()}
+            sources = {kind: (script, lib) for kind, script, lib, _, _ in runnable.values()}
             if any(load_check(self.cfg, kind, name) != source for kind, source in sources.items()):
                 raise ToolError('the check script changed after approval; nothing ran')
         timeout = max(10, min(timeout, 600))
@@ -1874,16 +1843,13 @@ class Server:
         fresh = self._fresh_chat_digests()
 
         def run_one(h):
-            kind, script, lib, blocks, grant_fingerprint, approved_in_chat = runnable[h]
+            kind, script, lib, blocks, approved_in_chat = runnable[h]
             if fresh and kind == 'linux' and not approved_in_chat:
                 version = check_version(kind, name, script, lib)
                 rel = 'checks/linux/%s.sh' % name
-                if check_grant.digest(self.cfg.project, rel, version, h, hs[h]) in fresh:
+                if approval_scope.digest(self.cfg.project, rel, version, h, hs[h]) in fresh:
                     per[h] = 'not run: the owner now requires a fresh chat approval'
                     return
-            if grant_fingerprint and not check_grant.permits(self.cfg.check_grant, grant_fingerprint):
-                per[h] = 'not run: the temporary owner grant expired or was revoked'
-                return
             hv = hs[h]
             kh = self.cfg.known_hosts
             t0 = time.time()
@@ -2190,17 +2156,8 @@ class Server:
         if (kind == 'linux' and rel.startswith('playbooks/')
                 and len(targets) == 1 and targets == scope
                 and not (tags and tags[0] == '--tags' and 't2' in tags[1].casefold().split(','))):
-            return check_grant.apply_review_id(version, params, window)
+            return approval_scope.apply_review_id(version, params, window)
         return None
-
-    def _has_apply_grant(self, review):
-        path = getattr(self.cfg, 'check_grant', '')
-        return bool(path and review and check_grant.permits(
-            path, check_grant.apply_digest(self.cfg.source_project, review)))
-
-    def _apply_granted(self, review, path, targets, params, tags):
-        return (bool(review) and self._has_apply_grant(review)
-                and permits_alternate_approval_tags(self.cfg, path, targets[0], params, tags))
 
     def _fresh_chat_digests(self):
         path = getattr(self.cfg, 'chat_policy', '')
@@ -2213,13 +2170,13 @@ class Server:
         except OSError as e:
             raise ToolError('cannot read the saved policy for fresh chat approvals') from e
         try:
-            return check_grant.chat_digests(path)
+            return approval_scope.chat_digests(path)
         except ValueError as e:
             raise ToolError(str(e)) from e
 
     def _apply_needs_fresh_chat(self, review):
         fresh = self._fresh_chat_digests() if review else frozenset()
-        return bool(fresh and check_grant.apply_digest(self.cfg.source_project, review) in fresh)
+        return bool(fresh and approval_scope.apply_digest(self.cfg.source_project, review) in fresh)
 
     def _approval_summary(self, approved):
         if approved:
@@ -2283,36 +2240,32 @@ class Server:
         path, rel, limit, params, targets, tag_args = self._prepare(a)
         kind = self._kind_of(targets)
         approval_targets, hash_options = self._approval_scope(a, path, targets)
+        window = parse_window(a.get('window') or '10m')
+        h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
+        plan_id = approval_scope.plan_id(h, targets, params, window)
         if kind in SERVER_GUARDED:
-            h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
             approved = self.approvals.approved(h, rel, approval_targets)
             self.audit.write('plan', summary='%s on %s' % (rel, ','.join(targets)), version=h[:12])
-            return '%s on %s\nversion %s: %s\n\n%s' % (
+            return '%s on %s\nversion %s: %s\nPlan ID: %s\n\n%s' % (
                 rel, ', '.join(targets), h[:12],
                 self._approval_summary(approved),
+                plan_id,
                 {'routeros': routeros_plan_text, 'openwrt': openwrt_plan_text, 'macos': macos_plan_text,
                  'synology': lambda p, t: macos_plan_text(p, t, 'a systemd timer'),
                  'windows': windows_plan_text}[kind](path, targets))
-        window = parse_window(a.get('window') or '10m')
         plan = self._plan(path, limit, params, tag_args)
-        h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
         approved = self.approvals.approved(h, rel, approval_targets)
         self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
                                                          if tag_args else ''), version=h[:12])
         scope = ('\napproval also covers one-host runs on: %s' % ', '.join(approval_targets)
                  if a.get('approval_limit') is not None else '')
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
-        if self._apply_needs_fresh_chat(review):
-            approval = self._approval_summary(False)
-        elif self._apply_granted(review, path, targets, params, tag_args):
-            approval = 'approved by a temporary owner grant'
-        else:
-            approval = self._approval_summary(approved)
+        approval = self._approval_summary(approved and not self._apply_needs_fresh_chat(review))
         options = hash_options['approval_options']
         details = apply_details(fmt_window(window), reason=str(a.get('why') or ''), params=params, tags=tag_args,
                                 checks=options['checks'], paths=options['paths'], services=options['services'])
-        return '%s on %s\nversion %s: %s%s\n\n%s\n\n%s' % (
-            rel, ', '.join(targets), h[:12], approval, scope, details, plan_text(plan))
+        return '%s on %s\nversion %s: %s%s\nPlan ID: %s\n\n%s\n\n%s' % (
+            rel, ', '.join(targets), h[:12], approval, scope, plan_id, details, plan_text(plan))
 
     # ---- tool: apply
     def t_apply(self, a):
@@ -2369,12 +2322,13 @@ class Server:
         inventory = hosts_of(load_inventory(self.cfg))
         target_inventory = {host: inventory[host] for host in targets}
         h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
+        if 'plan_id' in a and a['plan_id'] != approval_scope.plan_id(h, targets, params, window):
+            raise ToolError('the run does not match the reviewed Plan ID; get a fresh plan before applying')
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
         chat_approved = False
         if (getattr(self.cfg, 'ask_in_chat', None) is not None
                 and (self._apply_needs_fresh_chat(review) or
-                     (not self._apply_granted(review, path, targets, params, tag_args)
-                      and not self.approvals.approved(h, rel, approval_targets)))):
+                     not self.approvals.approved(h, rel, approval_targets))):
             window_text = fmt_window(window)
             details = apply_details(window_text, reason='', params=params, tags=tag_args, checks=checks,
                                     paths=extra_paths, services=extra_services)
@@ -2447,15 +2401,9 @@ class Server:
             review = self._exact_review(rel, targets, approval_targets, kind, tags, h, params, window)
             if not chat_approved and self._apply_needs_fresh_chat(review):
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
-            delegated = not chat_approved and self._apply_granted(review, path, targets, params, tags)
             if chat_approved:
                 ok, asked, how = True, True, 'chat'
                 self.audit.write('apply-approval', summary='%s on %s approved once in chat (job %s)' %
-                                 (rel, targets[0], job_id), version=h[:12])
-            elif delegated:
-                ok, asked, how = True, False, 'temporary owner grant'
-                self._set(job_id, approval=how)
-                self.audit.write('apply-approval', summary='%s on %s under the temporary owner grant (job %s)' %
                                  (rel, targets[0], job_id), version=h[:12])
             elif getattr(self.cfg, 'ask_in_chat', None) is not None:
                 if not self.approvals.approved(h, rel, approval_targets):
@@ -2490,8 +2438,6 @@ class Server:
                 plan = self._plan(path, ':'.join(targets), params, tags, require_success=True)
                 self._set(job_id, plan=plan_text(plan)[:6000])
                 verify_version()
-            if delegated and not self._has_apply_grant(review):
-                raise ToolError('the temporary owner grant expired or was revoked before the change started')
             if not chat_approved and self._apply_needs_fresh_chat(review):
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
             self._set(job_id, status='running', asked=asked)
@@ -3603,12 +3549,13 @@ TOOLS = [
                     'dialog otherwise. Approval comes before the remote Linux dry run. Existing approvals still '
                     'cover their original version and scope. New chat decisions authorize one run. '
                     'When the user asks for details, show the result '
-                    'of plan with the same options in this chat before requesting approval. '
+                    'of plan with the same options and pass its Plan ID to apply. '
                     'Reusable local approvals can cover a fixed Linux host set with approval_limit. '
                     'A chat reply is not approval. Waits up to wait_s, then returns a job id.' + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),
+         'plan_id': S('optional Plan ID from a reviewed plan. Stops before approval if the exact run differs'),
          'approval_limit': S('optional fixed Linux host set approved for sequential applies; limit must select one of them'),
          'why': S('optional reason for the change. Pass it to plan to show it alongside a compact chat card'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},

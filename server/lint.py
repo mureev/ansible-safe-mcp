@@ -73,6 +73,11 @@ class Finding(dict):
 
 def _scan(node, file, where, out, fenced=False):
     if isinstance(node, dict):
+        if (fenced and 'async' in node and 'poll' in node
+                and re.search(r'(?:^|\.(?:tasks|pre_tasks|post_tasks|handlers|block|rescue|always))\[\d+\]$', where)
+                and not re.fullmatch(r'\+?[0-9]*[1-9][0-9]*', str(node['poll']).strip())):
+            out.append(Finding(file=file, where=where, rule='a guarded async task needs a positive poll interval '
+                                                           'so it finishes before confirmation'))
         for k, v in node.items():
             kw = '%s.%s' % (where, k) if where else str(k)
             ks = str(k)

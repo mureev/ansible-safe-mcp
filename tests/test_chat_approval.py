@@ -182,7 +182,15 @@ class ChatApprovalTest(unittest.TestCase):
         self.assertIn('Additional rollback paths\n• /var/lib/example/restore.json', details)
         self.assertIn('Restart on rollback\n• example.service', details)
 
-        self.send(id=3, method='tools/call', params={'name': 'apply', 'arguments': args})
+        plan_id = re.search(r'^Plan ID: ([a-f0-9]{64})$', details, re.MULTILINE).group(1)
+        reviewed = {**args, 'plan_id': plan_id}
+        self.send(id=3, method='tools/call', params={'name': 'apply', 'arguments': {**reviewed, 'window': '40m'}})
+        rejected = self.receive()
+        self.assertEqual(rejected['id'], 3)
+        self.assertTrue(rejected['result']['isError'])
+        self.assertIn('does not match the reviewed Plan ID', rejected['result']['content'][0]['text'])
+
+        self.send(id=4, method='tools/call', params={'name': 'apply', 'arguments': reviewed})
         card = self.receive()
         self.assertEqual(card['method'], 'elicitation/create')
         self.assertEqual(card['params']['message'], 'Run once on fixture?\ndemo.yml\nRollback · 35m')
@@ -258,7 +266,6 @@ def run_apply_fixture():
                 checks.mkdir(parents=True, exist_ok=True)
                 (checks / 'reviewed.sh').write_text('printf fixture\n')
             self.cfg.chat_approvals = True
-            self.cfg.check_grant = str(Path(self.cfg.state) / 'check-grant.json')
             self.cfg.chat_policy = str(Path(self.cfg.state) / 'chat-policy.json')
 
         def _plan(self, *args, require_success=False, **kwargs):

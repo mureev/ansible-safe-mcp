@@ -1,21 +1,19 @@
 # Changelog
 
-## Unreleased (since 0.3.2)
+## 0.4.7 — 2026-12-03 (since 0.3.2)
 
 ### Codex approvals
 
 - An opted-in Codex client shows one-time cards for each required confirmation, including checks, `apply`,
   `hands`, T2 and host enrollment or setup. Enrollment shows the SSH fingerprint. The installer leaves Claude
   on local approval. With the Codex setting off, Codex also uses local approval.
-- Compact cards show the operation and host. Apply cards include the rollback window. The matching Linux Plan
-  shows the version, reason, parameters, tags, checks, rollback settings and diff.
+- Compact cards show the operation and host. Apply cards include the rollback window. The Linux plan shows
+  the version, reason, parameters, tags, checks, rollback settings and diff. `apply` accepts a reviewed Plan ID
+  and stops before approval if the staged inputs or options differ.
 - A safe `approval_probe` tests client support without contacting hosts. Unsupported clients, blank decisions,
   dismissals and timeouts stop the request without falling back to another channel.
-- The separate HTTPS approval and passkey service from the withdrawn builds has been removed. Existing
-  owner-selected fresh approvals still apply. Existing signed approvals and exact temporary
-  grant IDs from earlier 0.4.x builds stay compatible. A temporary owner grant can cover specific operations
-  for up to 24 hours across clients using the same controller and project. The grant is checked again after
-  the apply dry run and creates no permanent approval.
+- The separate HTTPS passkey service and the temporary grant experiment from the withdrawn builds have been
+  removed. Signed approvals and owner-selected fresh approval policies from earlier 0.4.x builds stay compatible.
 
 ### Execution and rollback
 
@@ -23,7 +21,7 @@
   and apply use the same staged copy. The approval binds target connection records, checks, rollback paths and
   services. Upgrading from 0.3.2 requires one new approval per existing playbook and scope.
 - Reject unsafe staged paths and file types, dynamic imports, and Linux tag filters that exclude the rollback guard.
-  Keep T2 and uncertain task or handler tag inspection outside temporary apply grant eligibility.
+  Guarded Linux tasks with explicit async polling require a positive interval so work finishes before confirmation.
 - Run Linux jobs in individual systemd slices with cgroup v2 and `setpriv`. Stop their writers before restore,
   serialize rollback state, preserve snapshots after failed restores, and retry an interrupted restore after boot
   or a matching retry.

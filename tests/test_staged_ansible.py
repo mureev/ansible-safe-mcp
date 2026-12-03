@@ -12,40 +12,6 @@ import ansible_safe_mcp as asm
 
 
 class StagedAnsibleTest(unittest.TestCase):
-    def test_approval_tag_preflight_uses_effective_static_tags(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            with patch.dict(os.environ, ASM_PROJECT=str(root / "project"), ASM_STATE=str(root / "state")):
-                cfg = asm.Config()
-                cfg.setup()
-            playbook = Path(cfg.project) / "playbooks" / "main.yml"
-            playbook.write_text("- import_playbook: child.yml\n")
-            playbook.with_name("child.yml").write_text(
-                "- hosts: fixture\n  gather_facts: false\n  tasks:\n"
-                "    - ansible.builtin.debug: {msg: routine}\n      tags: [routine]\n"
-                "    - ansible.builtin.debug: {msg: access}\n      tags: [t2, routine]\n")
-            asm.save_inventory(cfg, {"all": {"hosts": {"fixture": {}}}})
-            staged = asm.stage_project(cfg, "playbooks/main.yml", asm.scratch(cfg, "inputs"))
-            captured = str(Path(staged.project) / "playbooks" / "main.yml")
-            permits = asm.permits_alternate_approval_tags
-            self.assertFalse(permits(staged, captured, "fixture", {}, []))
-            self.assertFalse(permits(staged, captured, "fixture", {}, ["--tags", "routine"]))
-            self.assertTrue(permits(
-                staged, captured, "fixture", {}, ["--tags", "routine", "--skip-tags", "t2"]))
-            play = "- hosts: fixture\n  gather_facts: false\n  tasks:\n"
-            for section in ("rescue", "always"):
-                with self.subTest(section=section):
-                    Path(captured).with_name("child.yml").write_text(
-                        play + "    - block:\n        - ansible.builtin.debug: {msg: routine}\n"
-                        f"      {section}:\n        - ansible.builtin.debug: {{msg: access}}\n"
-                        "          tags: [t2, routine]\n")
-                    self.assertFalse(permits(staged, captured, "fixture", {}, ["--tags", "routine"]))
-            Path(captured).with_name("child.yml").write_text(
-                play + "    - ansible.builtin.debug: {msg: routine}\n      tags: [routine]\n"
-                "  handlers:\n    - name: access handler\n      ansible.builtin.debug: {msg: access}\n"
-                "      tags: [t2]\n")
-            self.assertFalse(permits(staged, captured, "fixture", {}, ["--tags", "routine"]))
-
     def test_inventory_role_and_relative_assets_survive_checkout_edits(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

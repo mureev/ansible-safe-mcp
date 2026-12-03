@@ -7,7 +7,6 @@ import shlex
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,7 +84,7 @@ class ApprovalOrderTest(unittest.TestCase):
 
     def test_approval_precedes_plan_and_guarded_apply(self):
         self.run_flow()
-        self.assertEqual(self.order, ["approve", "plan", "run"])
+        self.assertEqual(self.order, ["approve", "plan", "run"], self.server._set.call_args)
         self.server._finish.assert_called_once()
         self.assertFalse(any("pid" in call.kwargs for call in self.server._set.call_args_list))
 
@@ -96,40 +95,6 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._plan.assert_not_called()
         self.launch.assert_not_called()
         self.assertEqual(self.server._set.call_args.kwargs["status"], "declined")
-
-    def test_temporary_grant_uses_guard_without_caching_approval(self):
-        self.context(patch.object(asm, "permits_alternate_approval_tags", return_value=True))
-        project = Path(self.server.cfg.project)
-        self.server.cfg.source_project = str(project)
-        self.server.cfg.check_grant = str(project / "grant.json")
-        review = asm.check_grant.apply_review_id("approved", {}, 60)
-        digest = asm.check_grant.apply_digest(project, review)
-        now = int(time.time())
-        grant = Path(self.server.cfg.check_grant)
-        grant.write_text(json.dumps({"issued": now, "expires": now + 30, "digests": [digest]}))
-        grant.chmod(0o600)
-        self.run_flow()
-        self.assertEqual(self.order, ["plan", "run"])
-        self.server._approve.assert_not_called()
-        self.server.approvals.add.assert_not_called()
-
-    def test_temporary_grant_revoked_during_dry_run_stops_apply(self):
-        self.context(patch.object(asm, "permits_alternate_approval_tags", return_value=True))
-        with patch.object(self.server, "_has_apply_grant", side_effect=[True, False]):
-            self.run_flow()
-        self.assertEqual(self.order, ["plan"])
-        self.launch.assert_not_called()
-        self.server._approve.assert_not_called()
-        self.assertIn("revoked", self.server._set.call_args.kwargs["error"])
-
-    def test_plan_reports_temporary_grant_with_default_window(self):
-        self.server.cfg.check_grant = "test grant"
-        self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"], []))
-        with patch.object(self.server, "_plan", return_value={}), \
-                patch.object(self.server, "_has_apply_grant", return_value=True) as grant, \
-                patch.object(asm, "permits_alternate_approval_tags", return_value=True):
-            self.assertIn("approved by a temporary owner grant", self.server._plan_text({}))
-        grant.assert_called_once_with(asm.check_grant.apply_review_id("approved", {}, 600))
 
     def test_chat_approval_precedes_guard_and_is_never_cached(self):
         self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"],
@@ -167,37 +132,16 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._plan.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_t2_and_non_linux_are_never_temporary_grant_candidates(self):
-        rel, host, version = "playbooks/test.yml", "web", "version"
-        checks = [("routeros", [], [host], rel), ("linux", ["--tags", "up,t2"], [host], rel),
-                  ("linux", [], [host, "other"], rel), ("linux", [], [host], "oneoffs/what.yml")]
-        for kind, tags, scope, path in checks:
-            self.assertIsNone(self.server._exact_review(path, [host], scope, kind, tags, version, {}, 60))
-
-    def test_t2_uses_the_configured_chat_channel_without_an_owner_grant(self):
+    def test_t2_uses_the_configured_chat_channel(self):
         self.server._prepare = Mock(return_value=("/test.yml", "playbooks/test.yml", "web", {}, ["web"],
                                                   ["--tags", "t2"]))
         self.server._save_job = Mock()
         self.server.cfg.ask_in_chat = Mock(return_value="declined")
-        with patch.object(self.server, "_has_apply_grant", return_value=True) as grant:
-            with self.assertRaisesRegex(asm.ToolError, "chat approval declined"):
-                self.server._start_apply({"playbook": "playbooks/test.yml", "limit": "web"}, None)
+        with self.assertRaisesRegex(asm.ToolError, "chat approval declined"):
+            self.server._start_apply({"playbook": "playbooks/test.yml", "limit": "web"}, None)
         self.server.cfg.ask_in_chat.assert_called_once()
-        grant.assert_not_called()
         self.server._save_job.assert_not_called()
         self.server._approve.assert_not_called()
-        self.launch.assert_not_called()
-
-    def test_t2_without_chat_policy_stays_on_local_route(self):
-        for owner_grant in (True, False):
-            with self.subTest(owner_grant=owner_grant), \
-                    patch.object(asm, "permits_alternate_approval_tags", return_value=False) as inspect, \
-                    patch.object(self.server, "_has_apply_grant", return_value=owner_grant), \
-                    patch.object(self.server, "_approve", return_value=(False, True, "local")) as local:
-                self.run_flow()
-                self.assertEqual(inspect.call_count, int(owner_grant))
-                local.assert_called_once()
-        self.server._plan.assert_not_called()
         self.launch.assert_not_called()
 
     def test_valid_cached_apply_needs_no_chat_prompt(self):
@@ -213,8 +157,8 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.cfg.source_project = str(project)
         policy = project / "chat-policy.json"
         self.server.cfg.chat_policy = str(policy)
-        review = asm.check_grant.apply_review_id("approved", {}, 600)
-        policy.write_text(json.dumps({"digests": [asm.check_grant.apply_digest(project, review)]}))
+        review = asm.approval_scope.apply_review_id("approved", {}, 600)
+        policy.write_text(json.dumps({"digests": [asm.approval_scope.apply_digest(project, review)]}))
         policy.chmod(0o600)
         self.server.cfg.ask_in_chat = Mock(return_value="declined")
         self.server.approvals.approved.return_value = True
@@ -485,6 +429,14 @@ class ApprovalOrderTest(unittest.TestCase):
         with patch.object(asm, "list_targets", return_value=["web"]):
             with self.assertRaisesRegex(asm.ToolError, "outside the guarded job"):
                 self.server._prepare({"playbook": "playbooks/job.yml"})
+
+    def test_linux_guard_requires_async_tasks_to_wait_for_completion(self):
+        task = "- hosts: web\n  tasks:\n    - ansible.builtin.command: /usr/bin/true\n      async: 60\n      poll: %s\n"
+        for value in ("0", "'0'", "'{{ interval }}'"):
+            with self.subTest(poll=value):
+                findings = asm.lint.lint_yaml_text(task % value, "playbooks/job.yml", fenced=True)
+                self.assertTrue(any("positive poll interval" in item["rule"] for item in findings))
+        self.assertEqual(asm.lint.lint_yaml_text(task % "5", "playbooks/job.yml", fenced=True), [])
 
     def test_separate_audit_writers_share_the_current_chain_head(self):
         cfg = SimpleNamespace(state=self.server.cfg.project)

@@ -292,7 +292,7 @@ def check_inventory(cfg):
                 bad.append('%s.%s is not set by the hosts tool' % (name, k))
             elif k in ('ansible_ssh_common_args', 'asm_proxy_command', 'asm_jump'):
                 jump = hosts_of(inv).get(v.get('asm_jump'))
-                want = routeros.proxy_command(jump, cfg.known_hosts) if jump else None
+                want = routeros.proxy_command(jump, cfg.known_hosts, str(v.get('ansible_host', ''))) if jump else None
                 if not want or v.get('asm_proxy_command') != want or \
                         v.get('ansible_ssh_common_args') != '-o ProxyCommand=%s' % shlex.quote(want):
                     bad.append('%s: the jump settings are not what the hosts tool writes for jump %r' % (
@@ -1407,7 +1407,7 @@ class Server:
             jump_host = hs.get(jump)
             if not jump_host or jump_host.get('asm_kind') != 'jump':
                 raise ToolError('jump: the name of a host added with kind="jump" (add the jump host first)')
-        proxy = routeros.proxy_command(jump_host, self.cfg.known_hosts) if jump_host else ''
+        proxy = routeros.proxy_command(jump_host, self.cfg.known_hosts, address) if jump_host else ''
         if kind == 'jump' and jump:
             raise ToolError('a jump host is reached directly')
         for label, kf in (('key_file', key_file), ('look_key', look_key), ('change_key', change_key)):

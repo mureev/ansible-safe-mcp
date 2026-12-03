@@ -47,7 +47,7 @@ def ssh_base(host, user, known_hosts, key=None, tty=False):
     return cmd + ['%s@%s' % (user, host['ansible_host'])]
 
 
-def proxy_command(jump, known_hosts):
+def proxy_command(jump, known_hosts, target_address):
     """How to reach a host through a jump host from the inventory: its own address, port, look account, key and
     pinned host key, via ssh -W. Written by the server, never by hand (the inventory check recomputes it)."""
     import shlex
@@ -56,8 +56,9 @@ def proxy_command(jump, known_hosts):
            '-p', str(jump.get('ansible_port', 22))]
     if jump.get('asm_look_key'):
         cmd += ['-i', os.path.expanduser(jump['asm_look_key']), '-o', 'IdentitiesOnly=yes']
-    cmd += ['-W', '%h:%p', '%s@%s' % (jump['asm_look_user'], jump['ansible_host'])]
-    return ' '.join(shlex.quote(x) if x != '%h:%p' else x for x in cmd)
+    forwarding = '[%h]:%p' if ':' in target_address else '%h:%p'
+    cmd += ['-W', forwarding, '%s@%s' % (jump['asm_look_user'], jump['ansible_host'])]
+    return ' '.join(shlex.quote(x) for x in cmd)
 
 
 def run_command(host, user, known_hosts, command, key=None, timeout=60):

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.8 — 2026-12-03
 
 - Explain when the chat client cannot collect an approval or returns a decline without a form decision. These
   responses stop the operation just like a dismissal or timeout. An explicit approval still covers one run.

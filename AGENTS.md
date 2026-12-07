@@ -237,8 +237,9 @@ If you also use [mac-terminal-mcp](https://github.com/mureev/mac-terminal-mcp), 
 `~/.local/state/ansible-safe-mcp` to its `deny_paths`, so a sandboxed shell can't touch this server's state.
 
 **Other MCP clients:** run `server/ansible_safe_mcp.py` with a Python that has `ansible-core`, with `ASM_PROJECT`,
-`ASM_COLLECTIONS` (this repo's `collections/`) and, off macOS, `ASM_APPROVER` (a command that gets the request as
-JSON on stdin and approves by exiting 0).
+`ASM_COLLECTIONS` (this repo's `collections/`) and `ASM_APPROVER` (a command that gets the request as JSON on stdin and
+approves by exiting 0). A client with neither a native dialog nor MCP elicitation needs its own adapter: see
+[clients/](clients/README.md). DeepSeek Harness has one in [clients/dsh/](clients/dsh/README.md).
 
 ## Tests
 
@@ -246,6 +247,8 @@ JSON on stdin and approves by exiting 0).
   change stays; a failed check reverts at once; a second arm is refused; and a `DenyUsers` change that locks Ansible
   out is put back by the host at the deadline.
 - `tests/test_redact.py`: the output masking, including hostile input that must stay fast.
+- `tests/test_dsh_approver.py`: the DeepSeek Harness bridge command against a stand-in socket (approve, decline,
+  missing bridge, malformed input, the log's permissions). No hosts, no Ansible.
 - `tests/test_tool_contract.py`: every tool and argument described, titles, protocol negotiation.
 - `tests/test_install_codex.sh`: the Codex entry in `~/.codex/config.toml` is written and removed without touching
   anything else.

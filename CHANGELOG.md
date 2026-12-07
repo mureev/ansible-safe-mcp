@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add a DeepSeek Harness approval adapter in [`clients/dsh/`](clients/dsh/README.md): a DSH bundle plus the
+  `ASM_APPROVER` bridge command, so the conversation's own approval card answers the server's question. The channel
+  model for every client is described in [`clients/`](clients/README.md).
+
 ## 0.4.9 — 2026-12-03
 
 - Accept IPv6 literals during host enrollment and correct OpenSSH forwarding through a jump host.

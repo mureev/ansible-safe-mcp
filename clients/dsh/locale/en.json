@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Ansible Safe approvals",
+    "description": "Shows Ansible Safe's approval questions as the conversation's approval card instead of a native macOS dialog. The server asks only when it must (an unchanged playbook version asks nothing); its ASM_APPROVER command forwards the question here, and your Allow or Reject is the decision audited in the session. The card's focused action is Allow and Enter approves, so read it before pressing Enter. A rejection, a timeout, a stopped bridge, an ended turn or more than one open turn denies the change."
+  }
+}

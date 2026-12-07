@@ -17,7 +17,7 @@ BRIDGE="$APP/bridge/dsh_approver.py"
 
 [ -d "$PROJECT" ] || { echo "no such project folder: $PROJECT" >&2; exit 1; }
 [ -x "$VENV/bin/python" ] || { echo "no venv at $VENV; run the project's install.sh first" >&2; exit 1; }
-[ -f "$APP/server/ansible_safe_mcp.py" ] || { echo "no installed server copy at $APP" >&2; exit 1; }
+[ -f "$APP/app/server/ansible_safe_mcp.py" ] || { echo "no installed server copy at $APP/app; run the project install.sh first" >&2; exit 1; }
 
 ASM_APPROVER_DEST="$APP/bridge" bash "$HERE/sync.sh" >/dev/null
 

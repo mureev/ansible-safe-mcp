@@ -1,0 +1,26 @@
+{
+  "name": "@ansible-safe/dsh-approver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DeepSeek Harness adapter: answers Ansible Safe approvals with the conversation's approval card.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "dsh_approver.py",
+    "sync.sh",
+    "configure.sh",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

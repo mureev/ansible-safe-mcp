@@ -6,6 +6,8 @@
   DeepSeek Harness connection masks the same URL paths as the other clients.
 - Remove a real deployment detail from a test comment; the public repository keeps generic wording.
 - Fix the bridge's own description of its exit codes and list 0.5 in the roadmap.
+- The bridge exits 1 only for an explicit rejection: a timeout, a withdrawn question or an unavailable answerer is a
+  broken channel (exit 2), not a decline. Any bridge crash now reports the same way.
 
 ## 0.5.0 — 2026-12-08
 

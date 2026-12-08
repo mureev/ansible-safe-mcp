@@ -13,7 +13,9 @@ exit code. [DeepSeek Harness](../clients/dsh/README.md) is one implementation.
 - **any other exit, a signal, or a failure to start:** a broken channel, not a decision. The server shows the last
   stderr line and records no approval. A bridge that is down can never look like a refusal.
 - **timeout:** 600 seconds; the command is killed and counts as a broken channel.
-- **cancellation:** when the MCP request is cancelled, the server terminates the command and records no approval.
+- **cancellation:** while the command is still waiting inside an MCP request, cancelling that request terminates it
+  and records no approval. `apply` returns its job before it asks, so an apply's question is not tied to the request;
+  it ends by its own timeout.
 - **records:** a granted playbook version stores `approved_by` (which channel granted it) in `approvals.json`, and the
   apply audit entry carries the same `how`.
 

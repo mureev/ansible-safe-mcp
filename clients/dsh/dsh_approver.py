@@ -26,7 +26,7 @@ HOME = os.environ.get("DSH_HOME", os.path.expanduser("~/.dsh"))
 SOCK = os.environ.get("ASM_DSH_APPROVAL_SOCK", os.path.join(HOME, "ansible-safe-approval.sock"))
 LOG = os.path.join(HOME, "ansible-safe-approver.log")
 LOG_LIMIT = 256 * 1024
-WAIT = float(os.environ.get("ASM_DSH_APPROVAL_WAIT", "590"))
+DEFAULT_WAIT = 590.0
 
 
 def trace(message):
@@ -49,6 +49,10 @@ def stop(code, message):
 
 def main():
     try:
+        wait = float(os.environ.get("ASM_DSH_APPROVAL_WAIT", DEFAULT_WAIT))
+    except ValueError:
+        return stop(2, "ASM_DSH_APPROVAL_WAIT is not a number")
+    try:
         request = json.load(sys.stdin)
     except Exception as exc:  # noqa: BLE001 - anything here is a denial
         return stop(2, "unreadable request: %s" % exc)
@@ -62,7 +66,7 @@ def main():
     short = title.strip()[:80].replace("\n", " ")
     try:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.settimeout(WAIT)
+        conn.settimeout(wait)
         conn.connect(SOCK)
         conn.sendall((json.dumps({"title": title, "text": text}) + "\n").encode("utf-8"))
         buffer = b""
@@ -85,10 +89,16 @@ def main():
     if answer.get("decision") == "approve":
         trace("approve %r" % short)
         return 0
-    if answer.get("decision") == "deny":
-        return stop(1, "%r: %s" % (short, answer.get("why") or answer.get("outcome") or "denied"))
-    return stop(2, "no valid decision in the answer for %r" % short)
+    if answer.get("decision") == "deny" and answer.get("outcome") == "rejected":
+        return stop(1, "%r: declined" % short)
+    # A timeout, a withdrawn request or an unavailable answerer is not a decision.
+    return stop(2, "no decision for %r (%s)" % (short, answer.get("why") or answer.get("outcome") or "empty answer"))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        code = main()
+    except Exception:  # noqa: BLE001 - any crash here must read as a broken channel, not a refusal
+        trace("fail unhandled error")
+        code = 2
+    sys.exit(code)

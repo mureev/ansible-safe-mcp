@@ -27,8 +27,9 @@ class ApprovalOrderTest(unittest.TestCase):
         self.real_version_hash = asm.version_hash
         project = self.context(tempfile.TemporaryDirectory())
         self.server = asm.Server.__new__(asm.Server)
-        self.server.cfg = SimpleNamespace(project=project, jobs=project, playbook_bin="test-ansible",
+        self.server.cfg = SimpleNamespace(project=project, jobs=project, state=project, playbook_bin="test-ansible",
                                           known_hosts=str(Path(project) / "known hosts"))
+        self.server.host_locks = {}
         os.makedirs(Path(project) / "test-job")
         self.server.audit = Mock()
         self.server.approvals = Mock()

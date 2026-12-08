@@ -1369,6 +1369,45 @@ the lint guard refuses them because they run on the user's Mac. Never put secret
 CONFIRMED, the host will put itself back at the deadline: say so plainly, then look again after it."""
 
 
+class HostLocks:
+    """One change per host across clients: an exclusive lock held for the whole guarded run.
+
+    Clients share this state directory, so a file lock is the only thing that sees all of them. The
+    kernel drops it if the process dies, so a crash cannot leave a host locked forever.
+    """
+
+    def __init__(self, cfg):
+        self.dir = os.path.join(cfg.state, 'locks')
+        self.fds = []
+
+    def acquire(self, hosts):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        for host in sorted(hosts):
+            name = re.sub(r'[^A-Za-z0-9_.-]', '_', host)
+            path = os.path.join(self.dir, name + '.lock')
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                self.release()
+                raise ToolError('another change is already running on %s; wait for it to finish or be reverted, '
+                                'then submit a new run' % host)
+            self.fds.append(fd)
+
+    def release(self):
+        for fd in self.fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []
+
+
 class Server:
     def __init__(self):
         self.cfg = Config()
@@ -1377,6 +1416,7 @@ class Server:
         self.approvals = Approvals(self.cfg)
         migrate_inventory(self.cfg)
         self.jobs_lock = threading.Lock()
+        self.host_locks = {}
 
     # ---- tool: hosts
     def t_hosts(self, a):
@@ -2541,6 +2581,10 @@ class Server:
                 self.audit.write('apply', summary='%s stopped (%s)' % (rel, approval_stop(how)), version=h[:12])
                 return
 
+            locks = HostLocks(self.cfg)
+            locks.acquire(targets)
+            self.host_locks[job_id] = locks
+
             def verify_version():
                 findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
                 if findings:
@@ -2635,6 +2679,9 @@ class Server:
         except Exception as e:
             self._set(job_id, status='failed', error='%s: %s' % (type(e).__name__, e))
         finally:
+            locks = self.host_locks.pop(job_id, None)
+            if locks is not None:
+                locks.release()
             if directory is not None:
                 shutil.rmtree(directory, ignore_errors=True)
             ready.set()

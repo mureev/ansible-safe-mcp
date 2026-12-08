@@ -36,6 +36,7 @@ jobs:
         run: |
           python -B tests/test_approval_order.py
           python -B tests/test_approval_channel.py
+          python -B tests/test_host_lock.py
           python -B tests/test_chat_approval.py
           python -B tests/test_dsh_approver.py
           python -B tests/test_approval_scope.py

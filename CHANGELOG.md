@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-08
 
 - One guarded run per host across clients: an exclusive lock in the server's state directory covers arming, the
   change and the confirmation window, so a second client fails with a clear message instead of overwriting the first

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- One guarded run per host across clients: an exclusive lock in the server's state directory covers arming, the
+  change and the confirmation window, so a second client fails with a clear message instead of overwriting the first
+  snapshot. The kernel releases the lock if the process dies.
 - Harden the external approver channel (`ASM_APPROVER`): exit 0 approves, exit 1 declines, and any other
   exit is reported as a broken channel instead of a refusal; the command's last stderr line reaches the tool result;
   cancelling the MCP request stops a waiting approver; a granted version records `approved_by` and the apply audit

@@ -89,32 +89,32 @@ class ApproverTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("rejected", result.stderr)
 
-    def test_missing_bridge_denies(self):
+    def test_missing_bridge_is_a_channel_failure(self):
         result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("bridge unavailable", result.stderr)
 
     def test_malformed_payload_denies_without_connecting(self):
         with Bridge(self.sock, {"decision": "approve", "outcome": "allowed-once"}) as bridge:
             result = self.run_script("not json")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("unreadable request", result.stderr)
         self.assertIsNone(bridge.request, "a malformed request must not reach the bridge")
 
     def test_non_object_payload_denies(self):
         result = self.run_script("[]")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("not an object", result.stderr)
 
     def test_empty_title_denies(self):
         result = self.run_script(json.dumps({"title": "  ", "text": "details"}))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("no title or text", result.stderr)
 
     def test_answer_socket_without_reply_denies(self):
         with Bridge(self.sock, None):
             result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
 
     def test_log_is_private_and_records_the_outcome(self):
         with Bridge(self.sock, {"decision": "approve", "outcome": "allowed-once"}):

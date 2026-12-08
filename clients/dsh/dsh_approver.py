@@ -40,23 +40,24 @@ def trace(message):
         pass
 
 
-def deny(message):
-    trace("deny " + message)
-    print("deny: " + message, file=sys.stderr)
-    return 1
+def stop(code, message):
+    """Exit 1 for a decision, 2 for a broken channel: the server reports the two differently."""
+    trace(("deny " if code == 1 else "fail ") + message)
+    print(("deny: " if code == 1 else "error: ") + message, file=sys.stderr)
+    return code
 
 
 def main():
     try:
         request = json.load(sys.stdin)
     except Exception as exc:  # noqa: BLE001 - anything here is a denial
-        return deny("unreadable request: %s" % exc)
+        return stop(2, "unreadable request: %s" % exc)
     if not isinstance(request, dict):
-        return deny("request is not an object")
+        return stop(2, "request is not an object")
     title = request.get("title")
     text = request.get("text")
     if not isinstance(title, str) or not title.strip() or not isinstance(text, str):
-        return deny("request has no title or text")
+        return stop(2, "request has no title or text")
 
     short = title.strip()[:80].replace("\n", " ")
     try:
@@ -72,19 +73,21 @@ def main():
             buffer += chunk
         conn.close()
     except Exception as exc:  # noqa: BLE001 - no bridge, no approval
-        return deny("bridge unavailable for %r: %s" % (short, exc))
+        return stop(2, "bridge unavailable for %r: %s" % (short, exc))
 
     try:
         answer = json.loads(buffer.decode("utf-8") or "{}")
     except Exception as exc:  # noqa: BLE001
-        return deny("unreadable answer for %r: %s" % (short, exc))
+        return stop(2, "unreadable answer for %r: %s" % (short, exc))
     if not isinstance(answer, dict):
-        return deny("answer is not an object")
+        return stop(2, "answer is not an object")
 
     if answer.get("decision") == "approve":
         trace("approve %r" % short)
         return 0
-    return deny("%r: %s" % (short, answer.get("why") or answer.get("outcome") or "no decision"))
+    if answer.get("decision") == "deny":
+        return stop(1, "%r: %s" % (short, answer.get("why") or answer.get("outcome") or "denied"))
+    return stop(2, "no valid decision in the answer for %r" % short)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,8 @@ DSH adapter for that hook.
 2. `dsh_approver.py` forwards the request to `~/.dsh/ansible-safe-approval.sock`.
 3. The `@ansible-safe/dsh-approver` plugin (a DSH Host plugin) raises it through DSH's own approval service, so the
    card is the conversation's card and the decision is audited in the session.
-4. The decision goes back over the socket. Exit 0 approves; anything else denies.
+4. The decision goes back over the socket. The command exits 0 to approve, 1 for an explicit decline, and 2 when
+   the bridge itself is broken or absent, so a down channel is reported as a failure and never as a refusal.
 
 The server still decides **when** to ask: an unchanged playbook version never prompts. The plugin only carries that
 question to the person.

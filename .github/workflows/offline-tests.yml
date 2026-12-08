@@ -35,7 +35,9 @@ jobs:
       - name: Test approvals, MCP protocol and output masking
         run: |
           python -B tests/test_approval_order.py
+          python -B tests/test_approval_channel.py
           python -B tests/test_chat_approval.py
+          python -B tests/test_dsh_approver.py
           python -B tests/test_approval_scope.py
           python -B tests/test_tool_contract.py
           python -B tests/test_project_in_repo.py

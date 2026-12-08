@@ -10,6 +10,11 @@ import redact
 
 def approval_stop(how):
     """Describe what the approval transport reported, without guessing who answered."""
+    if how == 'approver declined':
+        return 'declined in the approver'
+    if how.startswith('approver '):
+        detail = how.split(':', 1)[1].strip() if ':' in how else how
+        return 'the approval channel failed (%s); no decision was made' % detail
     return {
         'chat approval declined': 'chat approval declined in the form',
         'chat approval not-approved': 'chat approval not received (the client returned decline)',

@@ -13,6 +13,7 @@ VENV="${ASM_VENV:-$APP/venv}"
 PROJECT="${ASM_PROJECT:?set ASM_PROJECT to your Ansible project folder, e.g. ASM_PROJECT=~/infra/ansible}"
 PYTHON="${ASM_PYTHON:-$(command -v /usr/bin/python3 || command -v python3)}"
 SOCK="${ASM_DSH_APPROVAL_SOCK:-${DSH_HOME:-$HOME/.dsh}/ansible-safe-approval.sock}"
+MASK="${ASM_MASK_DOMAINS:-}"
 BRIDGE="$APP/bridge/dsh_approver.py"
 
 [ -d "$PROJECT" ] || { echo "no such project folder: $PROJECT" >&2; exit 1; }
@@ -27,7 +28,13 @@ sed -e "s|__APP__|$APP|g" \
     -e "s|__PYTHON__|$PYTHON|g" \
     -e "s|__BRIDGE__|$BRIDGE|g" \
     -e "s|__SOCK__|$SOCK|g" \
+    -e "s|__MASK__|$MASK|g" \
     "$HERE/cordis.patch.yml.in" > "$HERE/cordis.patch.yml"
+if [ -z "$MASK" ]; then
+  # An empty value is not a domain list; leave the row without the variable.
+  grep -v '^ *ASM_MASK_DOMAINS: *$' "$HERE/cordis.patch.yml" > "$HERE/cordis.patch.yml.tmp"
+  mv "$HERE/cordis.patch.yml.tmp" "$HERE/cordis.patch.yml"
+fi
 chmod 600 "$HERE/cordis.patch.yml"
 echo "wrote $HERE/cordis.patch.yml"
 echo "bridge: $BRIDGE"

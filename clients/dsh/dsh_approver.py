@@ -4,8 +4,8 @@
 The MCP server runs this command for each approval it needs (a new playbook version, a
 governed check, adding a host) and passes {"title", "text"} as JSON on stdin. The command
 forwards that to the DSH plugin over a Unix socket; the plugin shows the approval card in
-the chat and returns the person's decision. Exit 0 approves, anything else denies, so a
-missing plugin or a broken socket fails closed.
+the chat and returns the person's decision. Exit 0 approves, 1 is an explicit decline, and 2
+means the bridge itself is broken, so a missing plugin or a broken socket can never read as a refusal.
 
 Install: this file is the source; the copy the server runs lives outside the agent's
 writable workspace, at ~/.config/claude-mcp/ansible-safe-mcp/bridge/dsh_approver.py, and

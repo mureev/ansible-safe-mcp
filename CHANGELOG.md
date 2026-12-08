@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 — 2026-12-08
+
+- `clients/dsh/configure.sh` passes `ASM_MASK_DOMAINS` through to the generated bundle when it is set, so the
+  DeepSeek Harness connection masks the same URL paths as the other clients.
+- Remove a real deployment detail from a test comment; the public repository keeps generic wording.
+- Fix the bridge's own description of its exit codes and list 0.5 in the roadmap.
+
 ## 0.5.0 — 2026-12-08
 
 - One guarded run per host across clients: an exclusive lock in the server's state directory covers arming, the

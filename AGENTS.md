@@ -288,6 +288,7 @@ the collection.
 | **0.2** ✓ | `hands` (one-off changes); OpenWrt; apply as a job that answers while you decide; the collection on Galaxy |
 | **0.3** | Windows and macOS hosts; jump hosts |
 | 0.4 | Every run inside a macOS sandbox (the [mac-terminal](https://github.com/mureev/mac-terminal-mcp) fence); Touch ID approvals |
+| **0.5** ✓ | One guarded run per host across clients; the external-approver contract; the DeepSeek Harness adapter |
 
 ## Public repository
 

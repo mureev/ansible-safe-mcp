@@ -238,8 +238,9 @@ If you also use [mac-terminal-mcp](https://github.com/mureev/mac-terminal-mcp), 
 
 **Other MCP clients:** run `server/ansible_safe_mcp.py` with a Python that has `ansible-core`, with `ASM_PROJECT`,
 `ASM_COLLECTIONS` (this repo's `collections/`) and `ASM_APPROVER` (a command that gets the request as JSON on stdin and
-approves by exiting 0). A client with neither a native dialog nor MCP elicitation needs its own adapter: see
-[clients/](clients/README.md). DeepSeek Harness has one in [clients/dsh/](clients/dsh/README.md).
+approves by exiting 0; the contract is [docs/approvers.md](docs/approvers.md)). A client with neither a native dialog nor
+MCP elicitation needs its own adapter: see [clients/](clients/README.md). DeepSeek Harness has one in
+[clients/dsh/](clients/dsh/README.md).
 
 ## Tests
 
@@ -249,6 +250,8 @@ approves by exiting 0). A client with neither a native dialog nor MCP elicitatio
 - `tests/test_redact.py`: the output masking, including hostile input that must stay fast.
 - `tests/test_dsh_approver.py`: the DeepSeek Harness bridge command against a stand-in socket (approve, decline,
   missing bridge, malformed input, the log's permissions). No hosts, no Ansible.
+- `tests/test_approval_channel.py`: the external approver contract (exit 0/1/other), cancelling a waiting approver,
+  `approved_by` in the record and the key file's mode. No hosts, no Ansible.
 - `tests/test_tool_contract.py`: every tool and argument described, titles, protocol negotiation.
 - `tests/test_install_codex.sh`: the Codex entry in `~/.codex/config.toml` is written and removed without touching
   anything else.

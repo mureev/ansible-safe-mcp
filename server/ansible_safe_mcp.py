@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -464,26 +465,36 @@ class Approvals:
         self._key = None
 
     def key(self):
+        """The signing key, created once and never rotated by a concurrent start.
+
+        Two clients that share this state can start together with no key; the lock makes the
+        create-then-read sequence atomic, and an existing Keychain item is never overwritten.
+        """
         if self._key:
             return self._key
+        with state_lock(os.path.join(self.cfg.state, 'approval-key')):
+            if self._key:
+                return self._key
+            self._key = self._create_key()
+            return self._key
+
+    def _create_key(self):
         if sys.platform == 'darwin' and not os.environ.get('ASM_APPROVAL_KEYFILE'):
             q = ['security', 'find-generic-password', '-s', 'ansible-safe-mcp', '-a', 'approvals', '-w']
             p = subprocess.run(q, capture_output=True, text=True)
             if p.returncode != 0:
                 subprocess.run(['security', 'add-generic-password', '-s', 'ansible-safe-mcp', '-a', 'approvals',
-                                '-w', secrets.token_hex(32), '-U'], capture_output=True, text=True)
+                                '-w', secrets.token_hex(32)], capture_output=True, text=True)
                 p = subprocess.run(q, capture_output=True, text=True)
             if p.returncode == 0 and p.stdout.strip():
-                self._key = p.stdout.strip().encode()
-                return self._key
+                return p.stdout.strip().encode()
         kf = os.environ.get('ASM_APPROVAL_KEYFILE') or os.path.join(self.cfg.state, 'approval.key')
         if not os.path.exists(kf):
             with open(kf, 'w') as f:
                 f.write(secrets.token_hex(32))
             os.chmod(kf, 0o600)
         with open(kf) as f:
-            self._key = f.read().strip().encode()
-        return self._key
+            return f.read().strip().encode()
 
     def _mac(self, h, playbook, targets):
         msg = json.dumps([h, playbook, sorted(targets)]).encode()
@@ -500,11 +511,14 @@ class Approvals:
         e = self._load().get(h)
         return bool(e) and hmac.compare_digest(e.get('mac', ''), self._mac(h, playbook, targets))
 
-    def add(self, h, playbook, targets):
+    def add(self, h, playbook, targets, how=''):
         with state_lock(self.path):
             data = self._load()
-            data[h] = {'playbook': playbook, 'targets': sorted(targets), 'mac': self._mac(h, playbook, targets),
-                       'approved_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+            record = {'playbook': playbook, 'targets': sorted(targets), 'mac': self._mac(h, playbook, targets),
+                      'approved_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+            if how:
+                record['approved_by'] = how[:40]
+            data[h] = record
             tmp = self.path + '.new'
             with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w') as f:
                 json.dump(data, f, indent=1)
@@ -517,18 +531,75 @@ class Approvals:
             return len(data)
         return sum(1 for e in data.values() if str(e.get('playbook', '')).startswith(prefix))
 
+_APPROVER_LOCK = threading.Lock()
+_APPROVER_PROCS = {}
+
+
+def _stop_approver(proc):
+    """Stop the command and anything it started: a shell's child can hold the pipes open."""
+    try:
+        if hasattr(os, 'killpg') and hasattr(os, 'getpgid'):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def cancel_approvers(request_id):
+    """Stop approver commands waiting on this MCP request. Returns how many were stopped."""
+    if request_id is None:
+        return 0
+    with _APPROVER_LOCK:
+        procs = list(_APPROVER_PROCS.pop(request_id, []) or [])
+    for proc in procs:
+        _stop_approver(proc)
+    return len(procs)
+
 
 def ask(cfg, title, text, *, chat_message=None):
-    """Ask the person. Returns (approved, how)."""
+    """Ask the person. Returns (approved, how).
+
+    The external approver contract: exit 0 approves, exit 1 declines, and any other exit is a
+    transport failure whose last stderr line is shown, so a broken channel never reads as a decision.
+    """
     confirm = getattr(cfg, 'ask_in_chat', None)
     if confirm is not None:
         message = chat_message or redact.redact(f'{title}\n\n{text}')
         decision = confirm(message)
         return decision == 'approved', 'chat' if decision == 'approved' else 'chat approval %s' % decision
     if cfg.approver:
-        p = subprocess.run(shlex.split(cfg.approver), input=json.dumps({'title': title, 'text': text}), text=True,
-                           capture_output=True, timeout=600)
-        return p.returncode == 0, 'approver command'
+        request_id = getattr(cfg, 'request_id', None)
+        try:
+            proc = subprocess.Popen(shlex.split(cfg.approver), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+        except OSError as e:
+            return False, 'approver failed to start: %s' % e
+        if request_id is not None:
+            with _APPROVER_LOCK:
+                _APPROVER_PROCS.setdefault(request_id, []).append(proc)
+        try:
+            _, err = proc.communicate(json.dumps({'title': title, 'text': text}), timeout=600)
+        except subprocess.TimeoutExpired:
+            _stop_approver(proc)
+            proc.communicate()
+            return False, 'approver timed out'
+        finally:
+            with _APPROVER_LOCK:
+                procs = _APPROVER_PROCS.get(request_id) or []
+                if proc in procs:
+                    procs.remove(proc)
+                if not procs:
+                    _APPROVER_PROCS.pop(request_id, None)
+        if proc.returncode == 0:
+            return True, 'approver'
+        if proc.returncode == 1:
+            return False, 'approver declined'
+        tail = ' '.join((err or '').strip().splitlines()[-1:]).strip()[:200]
+        return False, 'approver failed (exit %s)%s' % (proc.returncode, (': ' + tail) if tail else '')
     if sys.platform == 'darwin':
         # display alert is the native NSAlert (bold title, message, standard buttons); Deny is the default and
         # the cancel button, so Return or Esc never approves by accident
@@ -1848,7 +1919,7 @@ class Server:
                         per[h] = 'not run: check %s (version %s): %s' % (rel, v[:12], result)
                     continue
                 if how != 'chat':
-                    self.approvals.add(v, rel, ['*'])
+                    self.approvals.add(v, rel, ['*'], how)
             for h in hosts:
                 runnable[h] = (kind, script, lib, blocks, approved_in_chat)
         return hs, targets, per, runnable, asked_in_chat
@@ -2440,7 +2511,7 @@ class Server:
             details = [why] if why else []
             if approval_targets != targets:
                 details.insert(0, 'This run changes only %s. This approval also allows future one-host runs '
-                                  'on the listed hosts.' % targets[0])
+                                  'on: %s.' % (targets[0], ', '.join(approval_targets)[:400]))
             for label, values in (('Tags', tags), ('Checks', checks), ('Extra rollback paths', extra_paths),
                                   ('Services to restart on rollback', extra_services)):
                 if values:
@@ -2462,6 +2533,9 @@ class Server:
                     self._set(job_id, status='awaiting-approval', plan=preview[:6000])
                     ready.set()
                 ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
+                if ok and asked:
+                    self.audit.write('apply-approval', summary='%s on %s approved once (%s)' %
+                                     (rel, targets[0], how), version=h[:12])
             if not ok:
                 self._set(job_id, status='declined', asked=True, error=how)
                 self.audit.write('apply', summary='%s stopped (%s)' % (rel, approval_stop(how)), version=h[:12])
@@ -2490,7 +2564,7 @@ class Server:
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
             self._set(job_id, status='running', asked=asked)
             self.audit.write('apply', summary='%s on %s (job %s)' % (rel, ','.join(targets), job_id), version=h[:12],
-                             asked=asked, params=params)
+                             asked=asked, how=how or '', params=params)
             jd = os.path.join(self.cfg.jobs, job_id)
             vf = os.path.join(jd, 'vars.yml')
             if plan is None:
@@ -2582,7 +2656,7 @@ class Server:
                                          plan_txt[:1800]))
         ok, how = ask(self.cfg, 'Run %s on %s?' % (rel, ', '.join(targets)[:60]), text)
         if ok:
-            self.approvals.add(h, rel, targets)
+            self.approvals.add(h, rel, targets, how)
         return ok, True, how
 
     def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed'):
@@ -3751,6 +3825,9 @@ def main():
         if method == 'notifications/cancelled':
             if isinstance(params, dict):
                 chat.cancel(params.get('requestId'))
+                stopped = cancel_approvers(params.get('requestId'))
+                if stopped:
+                    server.audit.write('approval-cancel', summary='withdrew %d pending approval(s)' % stopped)
             continue
         if rid is None:
             continue  # notifications
@@ -3792,14 +3869,14 @@ def main():
                     elif name not in handlers:
                         raise ToolError('unknown tool %s' % name)
                     else:
-                        runner = server
+                        runner = copy(server)
+                        runner.cfg = copy(server.cfg)
+                        runner.cfg.request_id = rid
                         if request is not None:
                             def confirm(message):
                                 remaining = deadline - time.monotonic()
                                 return chat.confirm(request, message, remaining) if remaining > 0 else 'expired'
 
-                            runner = copy(server)
-                            runner.cfg = copy(server.cfg)
                             runner.cfg.ask_in_chat = confirm
                             runner.cfg.request_cancelled = lambda: chat.cancelled(request)
                             check_request(runner.cfg)

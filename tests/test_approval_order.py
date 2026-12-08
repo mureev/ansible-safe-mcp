@@ -232,7 +232,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.inventory["worker"] = {"asm_kind": "linux"}
         approved = set()
         self.server.approvals.approved.side_effect = lambda h, rel, hosts: (h, rel, tuple(hosts)) in approved
-        self.server.approvals.add.side_effect = lambda h, rel, hosts: approved.add((h, rel, tuple(hosts)))
+        self.server.approvals.add.side_effect = lambda h, rel, hosts, how="": approved.add((h, rel, tuple(hosts)))
         self.server._approve = asm.Server._approve.__get__(self.server)
         self.server._plan.side_effect = lambda _path, limit, *args, **kw: self.order.append(limit) or {}
         options = {"approval_options": {"checks": ["ssh"], "paths": [], "services": []}}

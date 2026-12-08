@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Harden the external approver channel (`ASM_APPROVER`): exit 0 approves, exit 1 declines, and any other
+  exit is reported as a broken channel instead of a refusal; the command's last stderr line reaches the tool result;
+  cancelling the MCP request stops a waiting approver; a granted version records `approved_by` and the apply audit
+  carries `how`; the fixed-host-set approval text lists the hosts; key creation is serialized across clients. The
+  contract is [docs/approvers.md](docs/approvers.md).
 - Add a DeepSeek Harness approval adapter in [`clients/dsh/`](clients/dsh/README.md): a DSH bundle plus the
   `ASM_APPROVER` bridge command, so the conversation's own approval card answers the server's question. The channel
   model for every client is described in [`clients/`](clients/README.md).

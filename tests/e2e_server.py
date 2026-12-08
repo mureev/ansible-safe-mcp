@@ -214,7 +214,7 @@ check('a hand-added connection variable in the inventory stops everything', e an
 open(inv, 'w').write(orig)
 t, e = tool('status', hosts='box')
 check('status', not e and 'approved playbook versions: 6' in t, t)
-# ---- a host reached through a jump host (as Kurs hosts are reached through veesp)
+# ---- a host reached through a jump host
 KEY = os.environ.get('ASM_TEST_KEY', '/root/.ssh/asm_test')
 t, e = tool('hosts', action='add', name='jmp', address='127.0.0.1', port=2222, kind='jump', look_user='look',
             key_file=KEY)

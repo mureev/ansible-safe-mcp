@@ -142,7 +142,8 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 
 | Risk | What stops it |
 |---|---|
-| Two clients change the same host at once | The server takes an exclusive per-host lock in its state directory for the whole guarded run; the second run fails instead of arming over the first, and the kernel releases the lock if the process dies. |
+| Two clients change the same host at once | The server takes an exclusive per-host lock in its state directory for the whole guarded run; the second run fails instead of arming over the first. The kernel releases the lock if the server dies; a child that
+  outlives it is still covered by the host's own revert timer. |
 | A change locks you out | The on-host revert timer. Confirmation needs a **new** connection, not a reused one: Ansible keeps SSH connections open, and an old connection can survive a firewall change that blocks every new one. |
 | Claude changes things you didn't approve | Two accounts per host. `look` uses one that can't change the system: on Linux no sudo beyond a short list of read commands (`/etc/sudoers.d/ansible-safe-look`: docker ps/logs/inspect/images/stats, journalctl `--no-pager`), checked with `visudo` before it is installed, and not in the `docker` group (Docker's socket is root in disguise); a read-only group on RouterOS. Only `apply` and `hands` use the change account, and only with your yes. |
 | Approving so often you stop reading | A saved local approval binds the playbook version, including tracked inputs, roles and exact hosts. That approved scope can rerun without asking. A Codex card authorizes one operation. On Linux confirmation precedes the remote dry run. Parameter values declared in `asm_params` are checked against the declaration, forbid template braces, and reach Ansible marked `!unsafe`. |
@@ -288,6 +289,7 @@ the collection.
 | **0.2** ✓ | `hands` (one-off changes); OpenWrt; apply as a job that answers while you decide; the collection on Galaxy |
 | **0.3** | Windows and macOS hosts; jump hosts |
 | 0.4 | Every run inside a macOS sandbox (the [mac-terminal](https://github.com/mureev/mac-terminal-mcp) fence); Touch ID approvals |
+| **0.5** ✓ | One guarded run per host across clients; the external-approver contract; the DeepSeek Harness adapter |
 
 ## Public repository
 

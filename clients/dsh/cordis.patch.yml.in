@@ -21,6 +21,7 @@
           ASM_PROJECT: __PROJECT__
           ASM_COLLECTIONS: __APP__/app/collections
           ASM_ANSIBLE_BIN: __VENV__/bin
+          ASM_MASK_DOMAINS: __MASK__
           ASM_APPROVER: __PYTHON__ -I -B __BRIDGE__
           ASM_DSH_APPROVAL_SOCK: __SOCK__
           ASM_DSH_APPROVAL_WAIT: '590'

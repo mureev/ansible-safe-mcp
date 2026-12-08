@@ -87,7 +87,15 @@ class ApproverTest(unittest.TestCase):
         with Bridge(self.sock, {"decision": "deny", "outcome": "rejected"}):
             result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))
         self.assertEqual(result.returncode, 1)
-        self.assertIn("rejected", result.stderr)
+        self.assertIn("declined", result.stderr)
+
+    def test_a_withdrawn_question_is_a_channel_failure(self):
+        for index, outcome in enumerate(("cancelled", "unavailable")):
+            sock = os.path.join(self.home, "approval-%d.sock" % index)
+            with Bridge(sock, {"decision": "deny", "outcome": outcome}):
+                result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}), sock=sock)
+            self.assertEqual(result.returncode, 2, outcome)
+            self.assertIn("no decision", result.stderr)
 
     def test_missing_bridge_is_a_channel_failure(self):
         result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))

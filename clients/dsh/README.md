@@ -47,7 +47,7 @@ Re-run `configure.sh` after changing the project path or moving the server copy.
 - **Keep the turn open after `apply`.** The server returns a job before the question is raised; follow it with
   `job`, or the ask has nowhere to appear.
 - **Everything else denies.** A rejection, a timeout, a stopped bridge, a malformed request or an ended turn runs
-  nothing. There is no fallback to the native dialog while `ASM_APPROVER` is set.
+  nothing. The command exits 1 only for an explicit rejection; anything else is reported as a broken channel. There is no fallback to the native dialog while `ASM_APPROVER` is set.
 - **The gate runs outside the workspace.** The copy the server executes lives in
   `~/.config/claude-mcp/ansible-safe-mcp/bridge/`, so an agent with write access to this repository cannot rewrite
   its own approval path. `sync.sh` refreshes it from `dsh_approver.py`.

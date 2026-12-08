@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import copy
 import difflib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -45,7 +46,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}')
@@ -1382,18 +1383,23 @@ class HostLocks:
 
     def acquire(self, hosts):
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
-        for host in sorted(hosts):
-            name = re.sub(r'[^A-Za-z0-9_.-]', '_', host)
-            path = os.path.join(self.dir, name + '.lock')
-            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)
-                self.release()
-                raise ToolError('another change is already running on %s; wait for it to finish or be reverted, '
-                                'then submit a new run' % host)
-            self.fds.append(fd)
+        try:
+            for host in sorted(hosts):
+                name = re.sub(r'[^A-Za-z0-9_.-]', '_', host)
+                path = os.path.join(self.dir, name + '.lock')
+                fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as e:
+                    os.close(fd)
+                    if e.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, 'EWOULDBLOCK', errno.EAGAIN)):
+                        raise ToolError('another change is already running on %s; wait for it to finish or be '
+                                        'reverted, then submit a new run' % host)
+                    raise ToolError('could not lock %s for a change: %s' % (host, e))
+                self.fds.append(fd)
+        except Exception:
+            self.release()
+            raise
 
     def release(self):
         for fd in self.fds:

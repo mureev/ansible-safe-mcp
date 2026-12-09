@@ -110,6 +110,58 @@ class ApproverChannelTest(unittest.TestCase):
         self.assertEqual(how, "approver")
         self.assertEqual(added, [], "an approver card grants this run, not a saved version approval")
 
+    def test_the_card_keeps_a_public_ssh_fingerprint(self):
+        saved = self.dir / "fingerprint.json"
+        cfg = self.cfg("cat > %s; exit 0" % saved)
+        fingerprint = "SHA256:Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St1Uv3Wx5Yz7Ab9Cd2E"
+        ok, how = asm.ask(cfg, "Add host?", "Host key:\n256 %s fixture\npassword=hunter2" % fingerprint)
+        self.assertTrue(ok)
+        request = json.loads(saved.read_text())
+        self.assertIn(fingerprint, request["text"])
+        self.assertNotIn("hunter2", request["text"])
+
+    def test_a_cancel_between_spawn_and_registration_stops_the_approver(self):
+        cfg = self.cfg("cat >/dev/null; sleep 30; exit 0", request_id="race")
+        self.addCleanup(asm.clear_request, "race")
+        real = asm.subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            asm.cancel_approvers("race")
+            return proc
+
+        with patch.object(asm.subprocess, "Popen", side_effect=spawn):
+            ok, how = asm.ask(cfg, "Run?", "details")
+        self.assertFalse(ok)
+        self.assertEqual(how, "request cancelled")
+        self.assertEqual(asm._APPROVER_PROCS.get("race"), None)
+
+    def test_a_waiting_approver_survives_clear_request_for_a_later_cancel(self):
+        cfg = self.cfg("cat >/dev/null; sleep 30; exit 0", request_id="late-call")
+        self.addCleanup(asm.clear_request, "late-call")
+        result = {}
+
+        def run():
+            result["answer"] = asm.ask(cfg, "Run?", "details")
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        time.sleep(0.4)
+        asm.clear_request("late-call")
+        self.assertEqual(asm.cancel_approvers("late-call"), 1)
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result["answer"], (False, "request cancelled"))
+
+    def test_a_cancelled_request_is_not_recorded(self):
+        added = []
+        approvals = SimpleNamespace(add=lambda *args: added.append(args))
+        asm.cancel_approvers("record-race")
+        self.addCleanup(asm.clear_request, "record-race")
+        self.assertFalse(asm.add_approval_unless_cancelled(
+            approvals, "record-race", "h", "playbooks/site.yml", ["web"], "dialog"))
+        self.assertEqual(added, [])
+
     def test_the_approver_gets_masked_title_and_text(self):
         saved = self.dir / "request.json"
         cfg = self.cfg("cat > %s; exit 0" % saved)

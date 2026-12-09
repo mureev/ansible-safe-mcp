@@ -17,6 +17,11 @@
  * an error rather than a card in the wrong chat. The card is attached to that callId
  * and withdrawn when its turn ends, its call is cancelled, or the bridge disconnects.
  *
+ * The join is by the one ask-capable call in flight when the request is read. DSH's MCP client
+ * does not pass a tool-call id to the MCP server, so a request whose call settles before this
+ * event loop reads it could be joined to a later call; the card always names the change, and
+ * keeping one ansible-safe change at a time per DSH session closes that window.
+ *
  * Fail closed: a malformed request, no single bound call, a broken socket, a withdrawal
  * or a timeout all deny the change.
  */
@@ -285,7 +290,8 @@ export function apply(ctx, config = {}) {
   function mayAsk(exec) {
     if (typeof exec?.name !== 'string' || !exec.name.startsWith(toolPrefix)) return false
     const tool = exec.name.slice(toolPrefix.length)
-    if (tool === 'apply' || tool === 'hands' || tool === 'hosts') return true
+    if (tool === 'apply' || tool === 'hands') return true
+    if (tool === 'hosts') return ['add', 'setup'].includes(exec.arguments?.action)
     if (tool === 'look') {
       return typeof exec.arguments?.check === 'string' && exec.arguments.check !== ''
     }

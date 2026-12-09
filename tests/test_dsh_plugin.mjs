@@ -192,6 +192,9 @@ test('a plain read in another chat does not make an apply card ambiguous', async
   ctx.turned.set('session-reader', 1)
   ctx.turned.set('session-applier', 2)
   const read = startCall(ctx, { agent: reader, callId: 'call-read', name: 'mcp__ansible-safe__look' })
+  const list = startCall(ctx, {
+    agent: reader, callId: 'call-list', name: 'mcp__ansible-safe__hosts', arguments: { action: 'list' },
+  })
   const applyCall = startCall(ctx, { agent: applier, callId: 'call-apply' })
 
   const answer = ask(socketPath, { title: 'Run site.yml on web?', text: 'version abc' })
@@ -201,6 +204,7 @@ test('a plain read in another chat does not make an apply card ambiguous', async
   ctx.approval.answer('allowed-once')
   assert.equal((await answer).decision, 'approve')
   await read.finish()
+  await list.finish()
   await applyCall.finish()
 })
 

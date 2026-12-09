@@ -56,6 +56,19 @@ class OpenWrtGuardTest(unittest.TestCase):
         self.assertFalse((self.guard_dir / "snapshot.tgz.new").exists())
         self.assertFalse((self.guard_dir / "arm.lock").exists())
 
+    def test_a_dead_arm_lock_is_broken(self):
+        self.addCleanup(self.stop_timer)
+        pid = subprocess.Popen(["true"])
+        pid.wait()
+        (self.guard_dir / "arm.lock").mkdir()
+        (self.guard_dir / "arm.lock" / "pid").write_text(str(pid.pid))
+        result = subprocess.run(
+            ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
+            env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("armed:", result.stdout)
+        self.assertFalse((self.guard_dir / "arm.lock").exists())
+
     def test_a_failed_snapshot_leaves_no_armed_file(self):
         config = self.root / "etc" / "config"
         config.chmod(0o000)  # the archive cannot read the guarded directory

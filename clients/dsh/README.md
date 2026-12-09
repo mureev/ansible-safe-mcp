@@ -54,6 +54,9 @@ project path, moving the server copy, or updating this bundle, then restart/re-a
   callId come from DSH's own tool event, not from the request text). No call means the request is stale and is
   refused; two calls means it cannot be attributed and both are refused. A card is withdrawn when its turn ends or
   its call is cancelled. This replaces the old "one open chat" guess, which could show a late card in another chat.
+  One limit remains: DSH's MCP client does not pass a tool-call id to the server, so a request whose call settles
+  before the plugin's event loop reads it could join a later call. The card names the change; keep one ansible-safe
+  change at a time in a DSH session.
 - **A DSH yes covers this run.** The card's button says "Allow once", and the server now treats it that way: it does
   not save a version approval from `ASM_APPROVER`. An approval saved by another client still applies (the server asks
   no one when the version is already approved). Expect a card on each apply from DSH.

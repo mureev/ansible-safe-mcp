@@ -26,9 +26,23 @@ stop_timer() {
   rm -f "$G/timer.pid"
 }
 
+lock_owner() { cat "$G/arm.lock/pid" 2>/dev/null; }
 lock_release() {
-  rmdir "$G/arm.lock" 2>/dev/null
-  rm -f "$G/snapshot.tgz.new" "$G/config.list.new" "$G/armed.new"
+  # Only the owner removes the lock and its own staging files. A trap that runs after a successful
+  # arm must not remove a later arm's state.
+  [ "$(lock_owner)" = "$$" ] || return 0
+  rm -f "$G/snapshot.tgz.new.$$" "$G/config.list.new.$$" "$G/armed.new.$$"
+  rm -rf "$G/arm.lock"
+}
+lock_acquire() {
+  if ! mkdir "$G/arm.lock" 2>/dev/null; then
+    old=$(lock_owner)
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then return 1; fi
+    # A killed arm leaves the directory; its PID no longer exists, so take it over.
+    rm -rf "$G/arm.lock"
+    mkdir "$G/arm.lock" 2>/dev/null || return 1
+  fi
+  echo $$ > "$G/arm.lock/pid"
 }
 
 arm() {
@@ -36,7 +50,7 @@ arm() {
   case "$secs" in ''|*[!0-9]*) say "arm needs a number of seconds"; return 2;; esac
   # Prepare the snapshot under one device-side lock: two routes to the same router can otherwise
   # both pass the armed check and build a snapshot over each other.
-  if ! mkdir "$G/arm.lock" 2>/dev/null; then say "another arm is already in progress"; return 3; fi
+  if ! lock_acquire; then say "another arm is already in progress"; return 3; fi
   trap lock_release 0
   trap 'lock_release; exit 3' 1 2 15
   if [ -e "$G/armed" ] || [ -e "$G/reverting" ]; then say "already armed; confirm or revert that change first"; return 3; fi
@@ -45,15 +59,16 @@ arm() {
   for p in $GUARDED; do [ -e "$R/$p" ] && present="$present $p"; done
   # Build beside the live names and switch them in with rename: a revert never reads half a snapshot.
   # shellcheck disable=SC2086
-  tar -C "$R/" -czf "$G/snapshot.tgz.new" $present || {
-    rm -f "$G/snapshot.tgz.new"; say "snapshot failed"; return 4;
+  tar -C "$R/" -czf "$G/snapshot.tgz.new.$$" $present || {
+    rm -f "$G/snapshot.tgz.new.$$"; say "snapshot failed"; return 4;
   }
-  ls "$R/etc/config" > "$G/config.list.new" 2>/dev/null
-  echo $(( $(date +%s) + secs )) > "$G/armed.new"
-  mv "$G/snapshot.tgz.new" "$G/snapshot.tgz"
-  mv "$G/config.list.new" "$G/config.list"
-  mv "$G/armed.new" "$G/armed"
+  ls "$R/etc/config" > "$G/config.list.new.$$" 2>/dev/null
+  echo $(( $(date +%s) + secs )) > "$G/armed.new.$$"
+  mv "$G/snapshot.tgz.new.$$" "$G/snapshot.tgz"
+  mv "$G/config.list.new.$$" "$G/config.list"
+  mv "$G/armed.new.$$" "$G/armed"
   lock_release
+  trap - 0 1 2 15
   # The timer outlives the SSH session: HUP is ignored and no file descriptor of the session is kept open.
   ( trap '' HUP; sleep "$secs"; sh "$G/guard.sh" revert timeout ) </dev/null >/dev/null 2>&1 &
   echo $! > "$G/timer.pid"
@@ -63,9 +78,14 @@ arm() {
 
 cancel() {
   if [ ! -e "$G/armed" ]; then say "no guard armed"; [ -f "$G/last" ] && cat "$G/last"; return 0; fi
+  if ! lock_acquire; then say "another arm is in progress"; return 3; fi
+  trap lock_release 0
+  trap 'lock_release; exit 3' 1 2 15
   rm -f "$G/armed"
   stop_timer
   rm -f "$G/snapshot.tgz" "$G/config.list"
+  lock_release
+  trap - 0 1 2 15
   log "cancelled: change kept"
   echo "confirmed $(date -u +%Y-%m-%dT%H:%M:%SZ): change kept" > "$G/last"
   say "cancelled: the change stays"

@@ -113,17 +113,27 @@ switch ($Action) {
     }
   }
   'confirm' {
-    if (-not (Test-Path -LiteralPath $Armed)) {
-      if (Test-Path -LiteralPath $Reverting) { 'error=too late: the host is reverting this change'; exit 5 }
-      'state=idle'; Last; exit 0
+    # The same mutex as arm: a new arm must not rename its snapshot between this confirm's removes.
+    $Lock = New-Object -TypeName System.Threading.Mutex -ArgumentList $false, 'Global\ansible-safe-guard-arm'
+    $held = $false
+    try { $held = $Lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+    if (-not $held) { $Lock.Dispose(); 'error=another arm is in progress'; exit 3 }
+    try {
+      if (-not (Test-Path -LiteralPath $Armed)) {
+        if (Test-Path -LiteralPath $Reverting) { 'error=too late: the host is reverting this change'; exit 5 }
+        'state=idle'; Last; exit 0
+      }
+      $cur = ((Get-Content -LiteralPath $Armed -Raw).Trim() -split ' ')[0]
+      if ($Id -and $Id -ne $cur) { "error=the armed change is $cur, not $Id"; exit 3 }
+      Unregister
+      Remove-Item -LiteralPath $Armed -Force
+      if (Test-Path -LiteralPath $Snap) { Remove-Item -LiteralPath $Snap -Recurse -Force }
+      Log "confirmed $cur"; Note ("confirmed " + (Stamp) + " $cur ")
+      'state=confirmed'; "id=$cur"; Last
+    } finally {
+      [void]$Lock.ReleaseMutex()
+      $Lock.Dispose()
     }
-    $cur = ((Get-Content -LiteralPath $Armed -Raw).Trim() -split ' ')[0]
-    if ($Id -and $Id -ne $cur) { "error=the armed change is $cur, not $Id"; exit 3 }
-    Unregister
-    Remove-Item -LiteralPath $Armed -Force
-    if (Test-Path -LiteralPath $Snap) { Remove-Item -LiteralPath $Snap -Recurse -Force }
-    Log "confirmed $cur"; Note ("confirmed " + (Stamp) + " $cur ")
-    'state=confirmed'; "id=$cur"; Last
   }
   'revert' {
     if (-not (Test-Path -LiteralPath $Armed)) { 'state=idle'; Last; exit 0 }

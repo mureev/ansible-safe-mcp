@@ -46,7 +46,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.5.2'
+VERSION = '0.5.3'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}')
@@ -558,13 +558,22 @@ def request_was_cancelled(request_id):
 
 
 def clear_request(request_id):
-    """Forget a finished request: neither a late cancellation nor an approver belongs to it now."""
+    """Forget a finished request's cancellation. A still-waiting approver is ask's to remove, so a
+    cancellation that arrives after the tool call returned can still stop it."""
     if request_id is None:
         return
     with _CANCELLED_LOCK:
         _CANCELLED.pop(request_id, None)
-    with _APPROVER_LOCK:
-        _APPROVER_PROCS.pop(request_id, None)
+
+
+def add_approval_unless_cancelled(approvals, request_id, h, rel, targets, how):
+    """Save a version approval only if the call was not cancelled while the answer arrived."""
+    with _CANCELLED_LOCK:
+        _prune_cancelled()
+        if request_id is not None and request_id in _CANCELLED:
+            return False
+        approvals.add(h, rel, targets, how)
+        return True
 
 
 def _stop_approver(proc):
@@ -595,6 +604,26 @@ def cancel_approvers(request_id):
     return len(procs)
 
 
+SSH_FINGERPRINT = re.compile(r'(?<!\S)(?:SHA256|SHA1|MD5):[A-Za-z0-9+/]{16,}={0,2}(?!\S)')
+
+
+def _card_text(text):
+    """Mask card text but keep SSH host-key fingerprints, which are public and meant to be compared."""
+    if not text:
+        return ''
+    kept = []
+
+    def keep(match):
+        marker = '__ASM_FP_%d__' % len(kept)
+        kept.append((marker, match.group(0)))
+        return marker
+
+    safe = redact.sanitize('', SSH_FINGERPRINT.sub(keep, text))
+    for marker, fingerprint in kept:
+        safe = safe.replace(marker, fingerprint)
+    return safe
+
+
 def ask(cfg, title, text, *, chat_message=None):
     """Ask the person. Returns (approved, how).
 
@@ -612,16 +641,24 @@ def ask(cfg, title, text, *, chat_message=None):
             return False, 'request cancelled'
         # The card is rendered from this text, and ASM_MASK_DOMAINS is part of the client's contract:
         # mask it here, before the bridge (and its log) sees it, exactly as the chat path already does.
-        request = json.dumps({'title': redact.sanitize('', title), 'text': redact.sanitize('', text)})
+        request = json.dumps({'title': _card_text(title), 'text': _card_text(text)})
         try:
             proc = subprocess.Popen(shlex.split(cfg.approver), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
         except OSError as e:
             return False, 'approver failed to start: %s' % e
-        if request_id is not None:
-            with _APPROVER_LOCK:
-                _APPROVER_PROCS.setdefault(request_id, []).append(proc)
         try:
+            if request_id is not None:
+                with _APPROVER_LOCK:
+                    _APPROVER_PROCS.setdefault(request_id, []).append(proc)
+            # The cancellation may have landed between the check above and this registration.
+            if request_was_cancelled(request_id):
+                _stop_approver(proc)
+                try:
+                    proc.communicate(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+                return False, 'request cancelled'
             _, err = proc.communicate(request, timeout=600)
         except subprocess.TimeoutExpired:
             _stop_approver(proc)
@@ -2075,6 +2112,10 @@ class Server:
                 approved_in_chat = how == 'chat'
                 if ok and request_was_cancelled(getattr(self.cfg, 'request_id', None)):
                     ok, how = False, 'request cancelled'
+                if ok and how not in ('chat', 'approver'):
+                    if not add_approval_unless_cancelled(
+                            self.approvals, getattr(self.cfg, 'request_id', None), v, rel, ['*'], how):
+                        ok, how = False, 'request cancelled'
                 result = ('approved once in chat' if how == 'chat' else 'approved for this run' if how == 'approver'
                           else 'approved' if ok else approval_stop(how))
                 self.audit.write('check-approval', summary='%s %s %s' % (rel, v[:12], result))
@@ -2082,8 +2123,6 @@ class Server:
                     for h in hosts:
                         per[h] = 'not run: check %s (version %s): %s' % (rel, v[:12], result)
                     continue
-                if how not in ('chat', 'approver'):
-                    self.approvals.add(v, rel, ['*'], how)
             for h in hosts:
                 runnable[h] = (kind, script, lib, blocks, approved_in_chat)
         return hs, targets, per, runnable, asked_in_chat
@@ -2852,7 +2891,9 @@ class Server:
         if request_was_cancelled(getattr(self.cfg, 'request_id', None)):
             return False, True, 'request cancelled'
         if ok and how != 'approver':
-            self.approvals.add(h, rel, targets, how)
+            if not add_approval_unless_cancelled(self.approvals, getattr(self.cfg, 'request_id', None),
+                                                 h, rel, targets, how):
+                return False, True, 'request cancelled'
         return ok, True, how
 
     def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed'):
@@ -3045,8 +3086,8 @@ class Server:
             before = before if rc == 0 else None
             rc, out = routeros.ssh_exec(
                 hv, cu, kh,
-                'mkdir -p "$R/tmp/asm-guard" && cat > "$R/tmp/asm-guard/guard.sh.new" '
-                '&& mv "$R/tmp/asm-guard/guard.sh.new" "$R/tmp/asm-guard/guard.sh" && %s arm %d'
+                'mkdir -p "$R/tmp/asm-guard" && cat > "$R/tmp/asm-guard/guard.sh.new.$$" '
+                '&& mv "$R/tmp/asm-guard/guard.sh.new.$$" "$R/tmp/asm-guard/guard.sh" && %s arm %d'
                 % (G.replace('/tmp', '"$R"/tmp'), window),
                 key=ck, timeout=60, stdin=guard)
             if rc != 0 or 'armed:' not in out:

@@ -8,7 +8,7 @@
 # bridge command into the owner-controlled app folder, generates the patch there, and leaves the
 # checkout out of the trust path. Add the installed folder in DeepSeek Harness: Plugins > Add plugin.
 set -euo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
 APP="${ASM_APP:-$HOME/.config/claude-mcp/ansible-safe-mcp}"
 VENV="${ASM_VENV:-$APP/venv}"
 PROJECT="${ASM_PROJECT:?set ASM_PROJECT to your Ansible project folder, e.g. ASM_PROJECT=~/infra/ansible}"
@@ -23,21 +23,35 @@ DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 [ -x "$VENV/bin/python" ] || { echo "no venv at $VENV; run the project's install.sh first" >&2; exit 1; }
 [ -f "$APP/app/server/ansible_safe_mcp.py" ] || { echo "no installed server copy at $APP/app; run the project install.sh first" >&2; exit 1; }
 # DSH resolves these from its own cwd, not from wherever configure.sh ran.
-APP="$(cd "$APP" && pwd)"
-PROJECT="$(cd "$PROJECT" && pwd)"
-VENV="$(cd "$VENV" && pwd)"
-case "$BUNDLE" in /*) ;; *) BUNDLE="$(pwd)/$BUNDLE" ;; esac
-case "$APP/" in
-  "$HERE/"*|"$PROJECT/"*) echo "refusing to install the gate inside a writable tree: $APP" >&2; exit 1 ;;
-esac
-case "$BUNDLE/" in
-  "$HERE/"*|"$PROJECT/"*) echo "refusing to install the deciding plugin inside a writable tree: $BUNDLE" >&2; exit 1 ;;
-esac
+APP="$(cd "$APP" && pwd -P)"
+PROJECT="$(cd "$PROJECT" && pwd -P)"
+VENV="$(cd "$VENV" && pwd -P)"
+BRIDGE="$APP/bridge/dsh_approver.py"
+case "$BUNDLE" in /*) ;; *) BUNDLE="$(pwd -P)/$BUNDLE" ;; esac
+
+# Both directions matter: a bundle inside the checkout is writable by the agent, and so is the
+# checkout inside a bundle folder (or the checkout itself).
+overlaps() {
+  case "$1/" in "$2/"*) return 0 ;; esac
+  case "$2/" in "$1/"*) return 0 ;; esac
+  return 1
+}
+resolve_dir() {
+  if [ -d "$1" ]; then (cd "$1" && pwd -P)
+  else echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; fi
+}
+if overlaps "$APP" "$HERE" || overlaps "$APP" "$PROJECT"; then
+  echo "refusing to install the gate inside a writable tree: $APP" >&2; exit 1
+fi
+BUNDLE="$(resolve_dir "$BUNDLE")"
+if overlaps "$BUNDLE" "$HERE" || overlaps "$BUNDLE" "$PROJECT"; then
+  echo "refusing to install the deciding plugin inside a writable tree: $BUNDLE" >&2; exit 1
+fi
 
 ASM_APPROVER_DEST="$APP/bridge" bash "$HERE/sync.sh" >/dev/null
 
 install -d -m 700 "$BUNDLE" "$BUNDLE/locale"
-BUNDLE="$(cd "$BUNDLE" && pwd)"
+BUNDLE="$(cd "$BUNDLE" && pwd -P)"
 install -m 600 "$HERE/index.js" "$BUNDLE/index.js"
 install -m 600 "$HERE/package.json" "$BUNDLE/package.json"
 install -m 600 "$HERE/icon.svg" "$BUNDLE/icon.svg"

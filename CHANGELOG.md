@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.3 — 2026-12-09
+
+- Keep SSH host-key fingerprints readable on the DSH add-host card. The card text is masked, but a public fingerprint
+  is now put back in place instead of becoming an opaque token, so the person can compare it with the key the server
+  pinned.
+- Close the cancellation races found in the 0.5.2 review: a cancel between starting and registering the approver now
+  stops it; a finished MCP request no longer drops its still-waiting approver from the cancellable set; and a version
+  approval is recorded under the cancellation lock, so a cancel cannot leave a saved approval behind.
+- Refuse to install the DSH bundle when `ASM_APP` or the bundle is the checkout itself or an ancestor of it, and use
+  physical paths for the bridge in the generated patch.
+- Break a dead OpenWrt arm lock, keep only the owner's staging files, and clear the trap after a successful arm so a
+  later arm's lock is not removed. Confirm on Windows takes the same arm mutex.
+- A `hosts list`/`test` in another chat no longer makes an apply's card ambiguous; only `add`/`setup` are tracked.
+
 ## 0.5.2 — 2026-12-09
 
 - Bind a DeepSeek Harness approval to the tool call that asked. The plugin takes the agent, session and callId from

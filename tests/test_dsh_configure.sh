@@ -24,10 +24,11 @@ for file in index.js package.json cordis.patch.yml locale/en.json locale/ru.json
   test -f "$APP/bundle/$file" || { echo "missing installed bundle file: $file" >&2; exit 1; }
 done
 test -f "$APP/bridge/dsh_approver.py" || { echo "bridge not installed" >&2; exit 1; }
-grep -q "installRoot: $APP/bundle" "$APP/bundle/cordis.patch.yml" || {
+APP_REAL="$(cd "$APP" && pwd -P)"
+grep -q "installRoot: $APP_REAL/bundle" "$APP/bundle/cordis.patch.yml" || {
   echo "the plugin is not bound to the installed bundle" >&2; exit 1
 }
-grep -q "ASM_APPROVER: .*$APP/bridge/dsh_approver.py" "$APP/bundle/cordis.patch.yml" || {
+grep -q "ASM_APPROVER: .*$APP_REAL/bridge/dsh_approver.py" "$APP/bundle/cordis.patch.yml" || {
   echo "the patch does not run the installed bridge" >&2; exit 1
 }
 grep -q "ASM_DSH_APPROVAL_SOCK: $DSH/ansible-safe-approval.sock" "$APP/bundle/cordis.patch.yml" || {
@@ -43,6 +44,10 @@ fi
 if ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH" \
      ASM_DSH_BUNDLE="$ROOT/clients/dsh" bash "$ROOT/clients/dsh/configure.sh" >/dev/null 2>&1; then
   echo "configure.sh accepted a bundle inside the checkout" >&2; exit 1
+fi
+if ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH" \
+     ASM_DSH_BUNDLE="$ROOT" bash "$ROOT/clients/dsh/configure.sh" >/dev/null 2>&1; then
+  echo "configure.sh accepted a bundle above the checkout" >&2; exit 1
 fi
 
 echo "dsh configure: all passed"

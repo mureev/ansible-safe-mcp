@@ -28,4 +28,8 @@
     - id: ansible-safe-approver
       name: '@ansible-safe/dsh-approver'
       config:
+        # The plugin refuses to run unless its real path is this installed bundle, so a copy
+        # loaded from an agent-writable checkout cannot decide approvals.
+        installRoot: __BUNDLE__
         socketPath: __SOCK__
+        toolPrefix: mcp__ansible-safe__

@@ -12,6 +12,8 @@ def approval_stop(how):
     """Describe what the approval transport reported, without guessing who answered."""
     if how == 'approver declined':
         return 'declined in the approver'
+    if how == 'request cancelled':
+        return 'cancelled with the request; no decision was made'
     if how.startswith('approver '):
         detail = how.split(':', 1)[1].strip() if ':' in how else how
         return 'the approval channel failed (%s); no decision was made' % detail

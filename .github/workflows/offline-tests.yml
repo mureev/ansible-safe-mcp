@@ -37,6 +37,7 @@ jobs:
           python -B tests/test_approval_order.py
           python -B tests/test_approval_channel.py
           python -B tests/test_host_lock.py
+          python -B tests/test_openwrt_guard.py
           python -B tests/test_chat_approval.py
           python -B tests/test_dsh_approver.py
           python -B tests/test_approval_scope.py
@@ -45,6 +46,8 @@ jobs:
           python -B tests/test_redact.py
       - name: Test captured inputs with Ansible
         run: python -B tests/test_staged_ansible.py
+      - name: Test the DeepSeek Harness plugin
+        run: node --test tests/test_dsh_plugin.mjs
       - name: Test SSH jump forwarding
         run: python -B tests/test_ssh_proxy.py
       - name: Test rollback guard transitions
@@ -54,3 +57,4 @@ jobs:
           bash -n install.sh
           bash tests/test_install_codex.sh
           bash tests/test_install_app.sh
+          bash tests/test_dsh_configure.sh

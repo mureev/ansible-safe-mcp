@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.2 — 2026-12-09
+
+- Bind a DeepSeek Harness approval to the tool call that asked. The plugin takes the agent, session and callId from
+  DSH's own `tools/execute` event, binds a request that arrives while exactly one ansible-safe call is in flight,
+  refuses a stale request or two in-flight calls, attaches the card to that call, and withdraws it when the turn ends
+  or the call is cancelled. The old "one open chat" guess could show a late card in another conversation.
+- Install the whole DSH gate outside the checkout. `configure.sh` now copies the deciding JS bundle to
+  `~/.config/claude-mcp/ansible-safe-mcp/bundle` and writes the generated patch there; the plugin refuses to start
+  when its own real path is not that installed bundle. Existing installs must remove the checkout bundle and add the
+  installed one.
+- Lock a physical host, not an inventory name. `HostLocks` takes every name and every pinned SSH host key, so two
+  routes to one device collide; Windows and OpenWrt build the snapshot under a device-side lock and switch it in by
+  rename, so two arms cannot overwrite each other.
+- Keep a cancellation from the moment the request arrives: `ask` checks it before starting the approver and after it
+  returns, `_approve` before recording anything, and the apply flow before arming.
+- Mask the card and the failure path. The external approver receives `title`/`text` after `ASM_MASK_DOMAINS`,
+  secret values, UUIDs and serials are hidden, and the approver's stderr is masked before it reaches the tool result.
+- An external approver's yes covers this run only. The card says "Allow once" and the server no longer stores a
+  version approval from `ASM_APPROVER`; the apply audit entry says so. A saved approval from another client still
+  applies.
+
 ## 0.5.1 — 2026-12-08
 
 - `clients/dsh/configure.sh` passes `ASM_MASK_DOMAINS` through to the generated bundle when it is set, so the

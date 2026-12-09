@@ -1,11 +1,12 @@
 #!/bin/bash
-# Write the DeepSeek Harness bundle patch for this machine.
+# Write the DeepSeek Harness bundle patch for this machine and install the bundle it names.
 #
 #   ASM_PROJECT=~/infra/ansible bash clients/dsh/configure.sh
 #
-# It detects the installed server copy and the venv, installs the bridge command outside the
-# agent-writable workspace, and writes cordis.patch.yml next to this script. Then add
-# clients/dsh (this folder) as a bundle in DeepSeek Harness: Plugins > Add plugin.
+# The deciding JavaScript plugin must not live in an agent-writable checkout: DSH loads whatever
+# folder was added as a bundle, including its cordis.patch.yml. This copies the bundle and the
+# bridge command into the owner-controlled app folder, generates the patch there, and leaves the
+# checkout out of the trust path. Add the installed folder in DeepSeek Harness: Plugins > Add plugin.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="${ASM_APP:-$HOME/.config/claude-mcp/ansible-safe-mcp}"
@@ -15,12 +16,34 @@ PYTHON="${ASM_PYTHON:-$(command -v /usr/bin/python3 || command -v python3)}"
 SOCK="${ASM_DSH_APPROVAL_SOCK:-${DSH_HOME:-$HOME/.dsh}/ansible-safe-approval.sock}"
 MASK="${ASM_MASK_DOMAINS:-}"
 BRIDGE="$APP/bridge/dsh_approver.py"
+BUNDLE="${ASM_DSH_BUNDLE:-$APP/bundle}"
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 
 [ -d "$PROJECT" ] || { echo "no such project folder: $PROJECT" >&2; exit 1; }
 [ -x "$VENV/bin/python" ] || { echo "no venv at $VENV; run the project's install.sh first" >&2; exit 1; }
 [ -f "$APP/app/server/ansible_safe_mcp.py" ] || { echo "no installed server copy at $APP/app; run the project install.sh first" >&2; exit 1; }
+# DSH resolves these from its own cwd, not from wherever configure.sh ran.
+APP="$(cd "$APP" && pwd)"
+PROJECT="$(cd "$PROJECT" && pwd)"
+VENV="$(cd "$VENV" && pwd)"
+case "$BUNDLE" in /*) ;; *) BUNDLE="$(pwd)/$BUNDLE" ;; esac
+case "$APP/" in
+  "$HERE/"*|"$PROJECT/"*) echo "refusing to install the gate inside a writable tree: $APP" >&2; exit 1 ;;
+esac
+case "$BUNDLE/" in
+  "$HERE/"*|"$PROJECT/"*) echo "refusing to install the deciding plugin inside a writable tree: $BUNDLE" >&2; exit 1 ;;
+esac
 
 ASM_APPROVER_DEST="$APP/bridge" bash "$HERE/sync.sh" >/dev/null
+
+install -d -m 700 "$BUNDLE" "$BUNDLE/locale"
+BUNDLE="$(cd "$BUNDLE" && pwd)"
+install -m 600 "$HERE/index.js" "$BUNDLE/index.js"
+install -m 600 "$HERE/package.json" "$BUNDLE/package.json"
+install -m 600 "$HERE/icon.svg" "$BUNDLE/icon.svg"
+for locale in "$HERE"/locale/*.json; do
+  [ -e "$locale" ] && install -m 600 "$locale" "$BUNDLE/locale/$(basename "$locale")"
+done
 
 sed -e "s|__APP__|$APP|g" \
     -e "s|__VENV__|$VENV|g" \
@@ -29,13 +52,26 @@ sed -e "s|__APP__|$APP|g" \
     -e "s|__BRIDGE__|$BRIDGE|g" \
     -e "s|__SOCK__|$SOCK|g" \
     -e "s|__MASK__|$MASK|g" \
-    "$HERE/cordis.patch.yml.in" > "$HERE/cordis.patch.yml"
+    -e "s|__BUNDLE__|$BUNDLE|g" \
+    "$HERE/cordis.patch.yml.in" > "$BUNDLE/cordis.patch.yml"
 if [ -z "$MASK" ]; then
   # An empty value is not a domain list; leave the row without the variable.
-  grep -v '^ *ASM_MASK_DOMAINS: *$' "$HERE/cordis.patch.yml" > "$HERE/cordis.patch.yml.tmp"
-  mv "$HERE/cordis.patch.yml.tmp" "$HERE/cordis.patch.yml"
+  grep -v '^ *ASM_MASK_DOMAINS: *$' "$BUNDLE/cordis.patch.yml" > "$BUNDLE/cordis.patch.yml.tmp"
+  mv "$BUNDLE/cordis.patch.yml.tmp" "$BUNDLE/cordis.patch.yml"
 fi
-chmod 600 "$HERE/cordis.patch.yml"
-echo "wrote $HERE/cordis.patch.yml"
+chmod 600 "$BUNDLE/cordis.patch.yml"
+
+echo "wrote $BUNDLE/cordis.patch.yml"
 echo "bridge: $BRIDGE"
-echo "next: add $HERE as a DeepSeek Harness bundle (Plugins > Add plugin)"
+echo "bundle: $BUNDLE"
+if [ -f "$HERE/cordis.patch.yml" ]; then
+  echo "note: $HERE/cordis.patch.yml is an older generated file; remove it so a checkout copy cannot pose as the bundle" >&2
+fi
+for profile in "$DSH_HOME"/profiles/*/package.json; do
+  [ -f "$profile" ] || continue
+  if grep -Fq "$HERE" "$profile"; then
+    echo "warning: $profile still links this checkout;" >&2
+    echo "  remove the @ansible-safe/dsh-approver bundle in DSH, then add $BUNDLE" >&2
+  fi
+done
+echo "next: in DeepSeek Harness remove any bundle added from this checkout, then add $BUNDLE (Plugins > Add plugin)"

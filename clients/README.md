@@ -15,4 +15,5 @@ MCP elicitation needs one. `ASM_APPROVER` is the general seam for those: the ser
 channel. The full contract is [docs/approvers.md](../docs/approvers.md).
 
 A saved local approval still decides **whether** the server asks: an unchanged playbook version never prompts, and a
-channel that cannot ask denies the change rather than applying it.
+channel that cannot ask denies the change rather than applying it. An external approver's yes is not saved, so that
+channel asks for each run.

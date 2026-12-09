@@ -19,7 +19,8 @@ a DSH card covers one run. The plugin only carries that question to the person.
 
 ## Requirements
 
-- macOS with DeepSeek Harness installed.
+- macOS with DeepSeek Harness installed. The plugin needs a DSH build with the `tools/execute` event carrying
+  `agent`, session and `callId` (0.2.2-rc.5 or newer); an older build fails closed with a clear startup error.
 - Ansible Safe installed with `install.sh`: the server copy in `~/.config/claude-mcp/ansible-safe-mcp/app` and its
   venv next to it.
 - An Ansible project folder to point `ASM_PROJECT` at.
@@ -56,9 +57,11 @@ project path, moving the server copy, or updating this bundle, then restart/re-a
 - **A DSH yes covers this run.** The card's button says "Allow once", and the server now treats it that way: it does
   not save a version approval from `ASM_APPROVER`. An approval saved by another client still applies (the server asks
   no one when the version is already approved). Expect a card on each apply from DSH.
-- **The call stays open while the card is raised.** The server asks from inside `apply` and returns the job after the
-  ask has run (or after its waiting limit), so the request cannot outlive the call that owns it; `wait_s=0` still
-  waits a short minimum. If the turn ends before an answer, the plugin withdraws the card and the run is stopped.
+- **The call is open while the card is raised.** The server asks from inside `apply` and waits for the ask to run
+  before returning the job (with a short minimum even for `wait_s=0`). If no decision arrives within its waiting
+  limit, `apply` returns a job id while the card may still be open; answer it there. A request whose call has already
+  gone is refused as stale and is never shown in another chat. If the turn ends before an answer, the plugin
+  withdraws the card and the run is stopped.
 - **Everything else denies.** A rejection, a timeout, a stopped bridge, a malformed request or an ended turn runs
   nothing. The command exits 1 only for an explicit rejection; anything else is reported as a broken channel. There is no fallback to the native dialog while `ASM_APPROVER` is set.
 - **The whole gate runs outside the workspace.** The bridge lives in
@@ -71,8 +74,9 @@ project path, moving the server copy, or updating this bundle, then restart/re-a
 
 ## Uninstall
 
-Disable the bundle in DSH, then remove `~/.config/claude-mcp/ansible-safe-mcp/bundle` and `.../bridge`. Approvals
-already recorded in the server's state stay; they are shared with the other clients.
+Remove the `@ansible-safe/dsh-approver` bundle in DSH first (that drops the profile's `link:` dependency), then
+delete `~/.config/claude-mcp/ansible-safe-mcp/bundle` and `.../bridge`. Approvals already recorded in the server's
+state stay; they are shared with the other clients.
 
 ## Test
 

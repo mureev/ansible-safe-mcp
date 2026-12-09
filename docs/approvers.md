@@ -27,9 +27,11 @@ Precedence when more than one channel is configured: the chat form, then `ASM_AP
 
 ## Security
 
-The command is the gate. Keep it outside any directory an agent can write to, and do not let an agent edit or
-replace it; a command that always exits 0 removes the gate for every client sharing this state. A client plugin
-that decides the answer is part of the gate too, so install it outside the checkout as well.
+The command is the gate. Keep it outside any directory an agent can write to during normal work, and do not let an
+agent edit or replace it; a command that always exits 0 removes the gate for every client sharing this state. A
+client plugin that decides the answer is part of the gate too, so install it outside the checkout as well. This
+protects a repo-writing agent: a session with full access to the whole home folder can still rewrite the installed
+copy, so grant that only when you accept it.
 
 ## Example
 

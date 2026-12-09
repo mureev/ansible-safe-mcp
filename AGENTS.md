@@ -142,7 +142,7 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 
 | Risk | What stops it |
 |---|---|
-| Two clients change the same host at once | The server takes an exclusive per-host lock in its state directory for the whole guarded run; the second run fails instead of arming over the first. The kernel releases the lock if the server dies; a child that
+| Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. Windows and OpenWrt also prepare a snapshot under a device-side lock and activate it by rename. The kernel releases the lock if the server dies; a child that
   outlives it is still covered by the host's own revert timer. |
 | A change locks you out | The on-host revert timer. Confirmation needs a **new** connection, not a reused one: Ansible keeps SSH connections open, and an old connection can survive a firewall change that blocks every new one. |
 | Claude changes things you didn't approve | Two accounts per host. `look` uses one that can't change the system: on Linux no sudo beyond a short list of read commands (`/etc/sudoers.d/ansible-safe-look`: docker ps/logs/inspect/images/stats, journalctl `--no-pager`), checked with `visudo` before it is installed, and not in the `docker` group (Docker's socket is root in disguise); a read-only group on RouterOS. Only `apply` and `hands` use the change account, and only with your yes. |
@@ -252,13 +252,21 @@ MCP elicitation needs its own adapter: see [clients/](clients/README.md). DeepSe
 - `tests/test_redact.py`: the output masking, including hostile input that must stay fast.
 - `tests/test_dsh_approver.py`: the DeepSeek Harness bridge command against a stand-in socket (approve, decline,
   missing bridge, malformed input, the log's permissions). No hosts, no Ansible.
-- `tests/test_approval_channel.py`: the external approver contract (exit 0/1/other), cancelling a waiting approver,
-  `approved_by` in the record and the key file's mode. No hosts, no Ansible.
-- `tests/test_host_lock.py`: one guarded run per host across clients, including a multi-host run and the lock file's
+- `tests/test_dsh_plugin.mjs`: the deciding plugin against a stand-in DSH context and a real Unix socket (a card
+  bound to one call, two sessions refused as ambiguous, a stale request, withdrawal when the turn ends or the call
+  is cancelled, the installed-copy check). Run with `node --test tests/test_dsh_plugin.mjs`. No hosts, no DSH.
+- `tests/test_approval_channel.py`: the external approver contract (exit 0/1/other), cancellation before the process
+  starts, one-run-only approval, masking of the card text and stderr, `approved_by` in the record and the key file's
   mode. No hosts, no Ansible.
+- `tests/test_host_lock.py`: one guarded run per physical host across clients, including two inventory names that
+  share a pinned SSH host key, a multi-host run and the lock file's mode. No hosts, no Ansible.
+- `tests/test_openwrt_guard.py`: the OpenWrt guard's snapshot is built beside the live names and switched in by
+  rename; two concurrent arms do not overwrite each other. No device.
 - `tests/test_tool_contract.py`: every tool and argument described, titles, protocol negotiation.
 - `tests/test_install_codex.sh`: the Codex entry in `~/.codex/config.toml` is written and removed without touching
   anything else.
+- `tests/test_dsh_configure.sh`: the DeepSeek Harness bundle and bridge are installed outside the checkout, the
+  generated patch names the installed copy, and a bundle inside the checkout is refused.
 - `tests/e2e_server.py`: the MCP server over stdio, 99 checks: adding a host, reads as the look account (not
   templated, no sudo), every lint refusal, plan, approve once, rerun without asking, edited playbook asks again,
   decline, a half-failed change reverted at once, the lockout, a tampered inventory, the audit log's hash chain, and

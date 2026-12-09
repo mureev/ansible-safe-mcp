@@ -123,7 +123,10 @@ def install_guard_script():
         "& icacls.exe $D /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "
         "'*S-1-5-32-545:(OI)(CI)RX' | Out-Null",
         "$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'))" % b64(body),
-        "[IO.File]::WriteAllText((Join-Path $D 'guard.ps1'), $t, (New-Object Text.UTF8Encoding $true))",
+        # Write beside the live script and rename: a concurrent arm never executes a half-written file.
+        "$tmp = Join-Path $D 'guard.ps1.new'",
+        "[IO.File]::WriteAllText($tmp, $t, (New-Object Text.UTF8Encoding $true))",
+        "Move-Item -LiteralPath $tmp -Destination (Join-Path $D 'guard.ps1') -Force",
         "'guard installed'",
     ])
 

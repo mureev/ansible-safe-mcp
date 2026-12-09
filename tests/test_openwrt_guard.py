@@ -1,0 +1,76 @@
+"""The OpenWrt guard prepares its snapshot atomically and admits one arm at a time."""
+
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GUARD = HERE.parent / "server" / "openwrt_guard.sh"
+
+
+class OpenWrtGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "root"
+        (self.root / "etc" / "config").mkdir(parents=True)
+        (self.root / "etc" / "config" / "network").write_text("config interface 'lan'\n")
+        (self.root / "etc" / "config" / "firewall").write_text("config defaults\n")
+        (self.root / "sbin").mkdir()
+        reload = self.root / "sbin" / "reload_config"
+        reload.write_text("#!/bin/sh\nexit 0\n")
+        reload.chmod(0o755)
+        self.guard_dir = self.root / "tmp" / "asm-guard"
+        self.guard_dir.mkdir(parents=True)
+        (self.guard_dir / "guard.sh").write_text(GUARD.read_text())
+        self.env = dict(os.environ, R=str(self.root))
+
+    def arm(self):
+        return subprocess.Popen(
+            ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def stop_timer(self):
+        pid_file = self.guard_dir / "timer.pid"
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text().strip()), 15)
+            except (OSError, ValueError):
+                pass
+
+    def test_two_arms_do_not_build_snapshots_over_each_other(self):
+        self.addCleanup(self.stop_timer)
+        first, second = self.arm(), self.arm()
+        out = first.communicate(timeout=30)[0] + second.communicate(timeout=30)[0]
+        self.assertEqual(out.count("armed:"), 1, out)
+        self.assertTrue("already armed" in out or "another arm is already in progress" in out, out)
+        with tarfile.open(self.guard_dir / "snapshot.tgz", "r:gz") as snapshot:
+            names = snapshot.getnames()
+        self.assertIn("etc/config/network", names)
+        self.assertIn("etc/config/firewall", names)
+        self.assertFalse((self.guard_dir / "snapshot.tgz.new").exists())
+        self.assertFalse((self.guard_dir / "arm.lock").exists())
+
+    def test_a_failed_snapshot_leaves_no_armed_file(self):
+        config = self.root / "etc" / "config"
+        config.chmod(0o000)  # the archive cannot read the guarded directory
+        self.addCleanup(lambda: config.chmod(0o700))
+        if os.geteuid() == 0:
+            self.skipTest("root ignores the read-only directory")
+        result = subprocess.run(
+            ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
+            env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("snapshot failed", result.stdout)
+        self.assertFalse((self.guard_dir / "armed").exists())
+        self.assertFalse((self.guard_dir / "snapshot.tgz").exists())
+        self.assertFalse((self.guard_dir / "arm.lock").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

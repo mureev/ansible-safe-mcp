@@ -9,27 +9,29 @@
  * card and the decision is audited in the session. The server keeps deciding *when*
  * to ask (an already approved playbook version asks nothing).
  *
- * Attribution: the request carries no session identity, and a socket callback is not in
- * the tool call's async chain (AsyncLocalStorage does not survive it), so the plugin
- * cannot learn which agent called. It therefore asks only when exactly one live agent
- * has an open turn — the caller — and denies otherwise. A delegated session is pinned to
- * `never` by DSH, so it can never be approved through the parent's card.
+ * Attribution: a socket callback has no tool-call identity in its async chain, so the
+ * socket cannot say which session asked. DSH's own `tools/execute` event is the trusted
+ * channel: this plugin tracks the ansible-safe calls that are in flight and, when a
+ * request arrives, binds it to the one call running at that moment (its agent, session
+ * and callId). No call is a stale request and two calls are ambiguous: both deny, with
+ * an error rather than a card in the wrong chat. The card is attached to that callId
+ * and withdrawn when its turn ends, its call is cancelled, or the bridge disconnects.
  *
- * Fail closed: a malformed request, no single open turn, a broken socket, a withdrawal
+ * Fail closed: a malformed request, no single bound call, a broken socket, a withdrawal
  * or a timeout all deny the change.
  */
 import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-export const inject = ['approval', 'agents']
+export const inject = ['approval', 'agents', 'tools']
 
 const DEFAULT_SOCKET = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'ansible-safe-approval.sock')
 const DEFAULT_TIMEOUT_MS = 570_000
-/** The MCP server raises apply's question just after the tool call returns; give the turn a moment. */
-const TURN_WAIT_MS = 20_000
 const MAX_PENDING = 4
+const TURN_POLL_MS = 500
 
 /** Write one JSON line to the caller and close the connection. */
 function reply(socket, payload) {
@@ -54,67 +56,108 @@ export function apply(ctx, config = {}) {
   if (config.timeoutMs !== undefined && !Number.isFinite(Number(config.timeoutMs))) {
     throw new Error('ansible-safe-approver: timeoutMs must be a number')
   }
+  if (typeof config.installRoot !== 'string' || config.installRoot === '') {
+    throw new Error('ansible-safe-approver: installRoot is missing; run configure.sh and add the installed bundle, '
+      + 'not this checkout')
+  }
+  let here
+  let root
+  try {
+    here = fs.realpathSync(path.dirname(fileURLToPath(import.meta.url)))
+    root = fs.realpathSync(config.installRoot)
+  } catch (error) {
+    throw new Error('ansible-safe-approver: cannot verify the installed bundle at ' + config.installRoot + ': '
+      + (error instanceof Error ? error.message : String(error)))
+  }
+  if (here !== root) {
+    throw new Error('ansible-safe-approver: this copy lives in ' + here + ', not in the installed bundle ' + root
+      + '; remove the checkout bundle from DSH, rerun configure.sh and add the installed copy')
+  }
+
   const socketPath = config.socketPath || DEFAULT_SOCKET
   const timeoutMs = Math.max(1_000, Number(config.timeoutMs) || DEFAULT_TIMEOUT_MS)
   const toolName = config.toolName || 'mcp__ansible-safe__approval'
+  const toolPrefix = config.toolPrefix || 'mcp__ansible-safe__'
 
   const sockets = new Set()
   const controllers = new Set()
+  /** Ansible-safe tool calls currently executing in DSH: {agent, callId, name, signal, turnSeq}. */
+  const calls = new Set()
   let pending = 0
 
-  /** Agents whose session has a turn in flight; DSH pins delegated sessions to `never`. */
-  function openTurnAgents() {
-    return (ctx.agents.list?.() || []).filter((agent) => {
-      try {
-        return ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq !== null
-      } catch {
-        return false
-      }
-    })
+  /** The turn start the call belongs to, or null once that turn has ended. */
+  function openTurn(agent) {
+    try {
+      return ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq
+    } catch {
+      return null
+    }
   }
 
-  /** Wait for the one caller turn; more than one is ambiguous and denies. */
-  async function singleOpenTurn(deadline) {
-    for (;;) {
-      const open = openTurnAgents()
-      if (open.length === 1) return { agent: open[0] }
-      if (open.length > 1) return { error: 'more than one agent has an open turn' }
-      if (Date.now() >= deadline) return { error: 'no agent with an open turn' }
-      await new Promise((resolve) => setTimeout(resolve, 250))
+  /** The one call running when the request arrives; none means stale, more than one is ambiguous. */
+  function bindCall() {
+    const live = [...calls].filter((call) => !call.cancelled && call.signal?.aborted !== true)
+    if (live.length === 1) return { call: live[0] }
+    if (live.length > 1) {
+      return { error: 'more than one ansible-safe call is in flight; the approval cannot be attributed to one chat' }
     }
+    return { error: 'no ansible-safe call is in flight; this approval request is stale and was not shown' }
   }
 
   async function decide(socket, request) {
     const title = request.title.trim()
     const text = request.text.trim()
-    const chosen = await singleOpenTurn(Date.now() + TURN_WAIT_MS)
-    if (chosen.error) {
-      return reply(socket, { decision: 'deny', outcome: 'unavailable', why: chosen.error })
+    const bound = bindCall()
+    if (bound.error) {
+      return reply(socket, { decision: 'deny', outcome: 'unavailable', why: bound.error })
     }
-
+    const call = bound.call
+    // The turn projection may not have been visible when the tool event fired; read it once now.
+    const turnSeq = call.turnSeq ?? openTurn(call.agent)
+    if (turnSeq == null) {
+      return reply(socket, { decision: 'deny', outcome: 'cancelled', why: 'the call\'s turn has ended' })
+    }
+    call.turnSeq = turnSeq
     const controller = new AbortController()
     controllers.add(controller)
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const onClose = () => controller.abort()
     socket.once('close', onClose)
+    const watch = setInterval(() => {
+      if (call.signal?.aborted) return controller.abort()
+      const now = openTurn(call.agent)
+      if (now == null || now !== call.turnSeq) controller.abort()
+    }, TURN_POLL_MS)
+    watch.unref?.()
     try {
       const outcome = await ctx.approval.request({
-        agent: chosen.agent,
-        toolName,
+        agent: call.agent,
+        callId: call.callId,
+        toolName: call.name || toolName,
         reason: title,
         // The client renders displayReason instead of reason, as the card's headline.
         displayReason: { en: text ? `${title}\n\n${text}` : title },
         signal: controller.signal,
       })
-      return reply(socket, { decision: outcome === 'allowed-once' ? 'approve' : 'deny', outcome })
+      if (outcome === 'allowed-once') {
+        return reply(socket, { decision: 'approve', outcome })
+      }
+      return reply(socket, {
+        decision: 'deny',
+        outcome,
+        why: controller.signal.aborted ? 'the call or its turn ended before a decision' : undefined,
+      })
     } catch (error) {
       return reply(socket, {
         decision: 'deny',
-        outcome: 'unavailable',
-        why: error instanceof Error ? error.message : String(error),
+        outcome: controller.signal.aborted ? 'cancelled' : 'unavailable',
+        why: controller.signal.aborted
+          ? 'the call or its turn ended before a decision'
+          : (error instanceof Error ? error.message : String(error)),
       })
     } finally {
       clearTimeout(timer)
+      clearInterval(watch)
       socket.off('close', onClose)
       controllers.delete(controller)
     }
@@ -236,4 +279,44 @@ export function apply(ctx, config = {}) {
       }
     }
   })
+
+  // Only calls that can raise an approval take part: a long read in another chat must not make an
+  // apply's card ambiguous. `look` asks only for a named check, and `hosts` only for add/setup.
+  function mayAsk(exec) {
+    if (typeof exec?.name !== 'string' || !exec.name.startsWith(toolPrefix)) return false
+    const tool = exec.name.slice(toolPrefix.length)
+    if (tool === 'apply' || tool === 'hands' || tool === 'hosts') return true
+    if (tool === 'look') {
+      return typeof exec.arguments?.check === 'string' && exec.arguments.check !== ''
+    }
+    return false
+  }
+
+  // The trusted identity channel: DSH reports every tool call here, with its agent, session and
+  // callId. Tracking the ansible-safe calls is what lets a socket request name the exact call it
+  // belongs to, instead of guessing from whichever chat happens to have an open turn.
+  ctx.effect(() => ctx.on('tools/execute', async (exec, next) => {
+    if (!mayAsk(exec) || exec.agent === undefined) {
+      return next()
+    }
+    const call = {
+      agent: exec.agent,
+      callId: exec.callId,
+      name: exec.name,
+      signal: exec.signal,
+      turnSeq: openTurn(exec.agent),
+      cancelled: false,
+    }
+    const onAbort = () => {
+      call.cancelled = true
+    }
+    calls.add(call)
+    exec.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await next()
+    } finally {
+      calls.delete(call)
+      exec.signal?.removeEventListener('abort', onAbort)
+    }
+  }))
 }

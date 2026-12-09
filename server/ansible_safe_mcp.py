@@ -46,7 +46,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.5.1'
+VERSION = '0.5.2'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}')
@@ -534,6 +534,37 @@ class Approvals:
 
 _APPROVER_LOCK = threading.Lock()
 _APPROVER_PROCS = {}
+# A cancellation can arrive before the approver process exists (the ask runs in another thread), so
+# remember the request until the call is done. Keys are never reused within one connection; the TTL
+# only keeps an abandoned entry from growing the map forever.
+_CANCELLED_LOCK = threading.Lock()
+_CANCELLED = {}
+_CANCEL_TTL = 900.0
+
+
+def _prune_cancelled(now=None):
+    now = time.monotonic() if now is None else now
+    for key in [k for k, at in _CANCELLED.items() if now - at > _CANCEL_TTL]:
+        _CANCELLED.pop(key, None)
+
+
+def request_was_cancelled(request_id):
+    """True once notifications/cancelled named this request, even if its approver had not started."""
+    if request_id is None:
+        return False
+    with _CANCELLED_LOCK:
+        _prune_cancelled()
+        return request_id in _CANCELLED
+
+
+def clear_request(request_id):
+    """Forget a finished request: neither a late cancellation nor an approver belongs to it now."""
+    if request_id is None:
+        return
+    with _CANCELLED_LOCK:
+        _CANCELLED.pop(request_id, None)
+    with _APPROVER_LOCK:
+        _APPROVER_PROCS.pop(request_id, None)
 
 
 def _stop_approver(proc):
@@ -554,6 +585,9 @@ def cancel_approvers(request_id):
     """Stop approver commands waiting on this MCP request. Returns how many were stopped."""
     if request_id is None:
         return 0
+    with _CANCELLED_LOCK:
+        _prune_cancelled()
+        _CANCELLED[request_id] = time.monotonic()
     with _APPROVER_LOCK:
         procs = list(_APPROVER_PROCS.pop(request_id, []) or [])
     for proc in procs:
@@ -572,8 +606,13 @@ def ask(cfg, title, text, *, chat_message=None):
         message = chat_message or redact.redact(f'{title}\n\n{text}')
         decision = confirm(message)
         return decision == 'approved', 'chat' if decision == 'approved' else 'chat approval %s' % decision
-    if cfg.approver:
+    if getattr(cfg, 'approver', None):
         request_id = getattr(cfg, 'request_id', None)
+        if request_was_cancelled(request_id):
+            return False, 'request cancelled'
+        # The card is rendered from this text, and ASM_MASK_DOMAINS is part of the client's contract:
+        # mask it here, before the bridge (and its log) sees it, exactly as the chat path already does.
+        request = json.dumps({'title': redact.sanitize('', title), 'text': redact.sanitize('', text)})
         try:
             proc = subprocess.Popen(shlex.split(cfg.approver), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -583,7 +622,7 @@ def ask(cfg, title, text, *, chat_message=None):
             with _APPROVER_LOCK:
                 _APPROVER_PROCS.setdefault(request_id, []).append(proc)
         try:
-            _, err = proc.communicate(json.dumps({'title': title, 'text': text}), timeout=600)
+            _, err = proc.communicate(request, timeout=600)
         except subprocess.TimeoutExpired:
             _stop_approver(proc)
             proc.communicate()
@@ -595,11 +634,15 @@ def ask(cfg, title, text, *, chat_message=None):
                     procs.remove(proc)
                 if not procs:
                     _APPROVER_PROCS.pop(request_id, None)
+        if request_was_cancelled(request_id):
+            return False, 'request cancelled'
         if proc.returncode == 0:
             return True, 'approver'
         if proc.returncode == 1:
             return False, 'approver declined'
         tail = ' '.join((err or '').strip().splitlines()[-1:]).strip()[:200]
+        # stderr comes from a child process that may echo the request (paths, URLs, tokens); mask it.
+        tail = redact.sanitize('', tail) if tail else ''
         return False, 'approver failed (exit %s)%s' % (proc.returncode, (': ' + tail) if tail else '')
     if sys.platform == 'darwin':
         # display alert is the native NSAlert (bold title, message, standard buttons); Deny is the default and
@@ -1371,31 +1414,101 @@ CONFIRMED, the host will put itself back at the deadline: say so plainly, then l
 
 
 class HostLocks:
-    """One change per host across clients: an exclusive lock held for the whole guarded run.
+    """One change per physical host across clients: an exclusive lock held for the whole guarded run.
 
-    Clients share this state directory, so a file lock is the only thing that sees all of them. The
-    kernel drops it if the process dies, so a crash cannot leave a host locked forever.
+    Inventory names are routes, not hosts: the same machine can be reached directly, through a jump
+    host or over a reverse tunnel under two names. Every name is locked, so an unreachable alias still
+    serializes through its name, and every pinned SSH host key is locked too, so aliases that present
+    the same device share one lock. Clients share this state directory, so a file lock is the only
+    thing that sees all of them; the kernel drops it if the process dies.
     """
 
     def __init__(self, cfg):
+        self.cfg = cfg
         self.dir = os.path.join(cfg.state, 'locks')
         self.fds = []
 
-    def acquire(self, hosts):
-        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+    @staticmethod
+    def _host_tag(address, port):
+        """The known_hosts spelling of an address:port, including IPv6 brackets."""
+        bare = address
+        if port == 22:
+            return [bare, '[%s]:22' % bare] if ':' in bare else [bare]
+        return ['[%s]:%d' % (bare, port)]
+
+    def _pinned_keys(self, entry):
+        """The SSH host keys pinned for this route, read from known_hosts (never a network call)."""
+        path = getattr(self.cfg, 'known_hosts', None)
+        if not path or not isinstance(entry, dict):
+            return []
+        address, port = entry.get('ansible_host'), entry.get('ansible_port', 22)
+        if not isinstance(address, str) or not address:
+            return []
         try:
-            for host in sorted(hosts):
-                name = re.sub(r'[^A-Za-z0-9_.-]', '_', host)
-                path = os.path.join(self.dir, name + '.lock')
+            port = int(port)
+        except (TypeError, ValueError):
+            port = 22
+        tags = set(self._host_tag(address, port))
+        keys = []
+        try:
+            with open(path) as f:
+                for line in f:
+                    fields = line.split()
+                    if len(fields) < 3 or fields[0].startswith('@'):
+                        continue
+                    if tags.intersection(fields[0].split(',')):
+                        keys.append(fields[1] + ' ' + fields[2])
+        except OSError:
+            return []
+        return keys
+
+    def _lock_ids(self, host, inventory):
+        """Every identity this run must hold for the host; shared keys make aliases collide."""
+        ids = [re.sub(r'[^A-Za-z0-9_.-]', '_', host)]
+        for key in self._pinned_keys(inventory.get(host)):
+            ids.append('key-' + hashlib.sha256(key.encode()).hexdigest()[:32])
+        return ids
+
+    def _inventory(self):
+        path = getattr(self.cfg, 'inventory', None)
+        if not path:
+            return {}
+        try:
+            return hosts_of(load_inventory(self.cfg))
+        except (OSError, ValueError, TypeError, yaml.YAMLError):
+            return {}
+
+    def acquire(self, hosts, inventory=None):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        entries = self._inventory() if inventory is None else inventory
+        owners = {}
+        for host in sorted(hosts):
+            for lock_id in self._lock_ids(host, entries):
+                owners.setdefault(lock_id, host)  # one run holds a shared key once
+        order = sorted(owners.items())
+        try:
+            for lock_id, host in order:
+                path = os.path.join(self.dir, lock_id + '.lock')
                 fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError as e:
                     os.close(fd)
                     if e.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, 'EWOULDBLOCK', errno.EAGAIN)):
+                        try:
+                            with open(path) as f:
+                                owner = f.read().strip()
+                        except OSError:
+                            owner = ''
+                        if owner and owner != host:
+                            where = '%s (the same host as %s)' % (owner, host)
+                        else:
+                            where = owner or host
                         raise ToolError('another change is already running on %s; wait for it to finish or be '
-                                        'reverted, then submit a new run' % host)
+                                        'reverted, then submit a new run' % where)
                     raise ToolError('could not lock %s for a change: %s' % (host, e))
+                os.ftruncate(fd, 0)
+                os.write(fd, (host + '\n').encode())
                 self.fds.append(fd)
         except Exception:
             self.release()
@@ -1951,20 +2064,25 @@ class Server:
             if force_chat or not self.approvals.approved(v, rel, ['*']):
                 who = {'routeros': 'the read-only router account', 'windows': 'the PC\'s administrator account',
                        'openwrt': 'root'}.get(kind, 'root (sudo)')
-                text = ('Run the check %s on %s hosts, as %s?\n\nversion %s\nOnce approved, this version runs on any '
-                        '%s host without asking; editing the script asks again. Checks are meant to only read.\n\n%s'
-                        % (rel, kind, who, v[:12], kind, (lib + script)[-1800:]))
+                scope = ('This approval covers this run only; the next check asks again.' if getattr(self.cfg, 'approver', None) else
+                         'Once approved, this version runs on any %s host without asking; editing the script asks '
+                         'again.' % kind)
+                text = ('Run the check %s on %s hosts, as %s?\n\nversion %s\n%s Checks are meant to only read.\n\n%s'
+                        % (rel, kind, who, v[:12], scope, (lib + script)[-1800:]))
                 ok, how = ask(self.cfg, 'Run check %s on %s hosts?' % (name, kind), text,
                               chat_message=check_message(name, ', '.join(hosts), who))
                 asked_in_chat = asked_in_chat or getattr(self.cfg, 'ask_in_chat', None) is not None
                 approved_in_chat = how == 'chat'
-                result = 'approved once in chat' if how == 'chat' else 'approved' if ok else approval_stop(how)
+                if ok and request_was_cancelled(getattr(self.cfg, 'request_id', None)):
+                    ok, how = False, 'request cancelled'
+                result = ('approved once in chat' if how == 'chat' else 'approved for this run' if how == 'approver'
+                          else 'approved' if ok else approval_stop(how))
                 self.audit.write('check-approval', summary='%s %s %s' % (rel, v[:12], result))
                 if not ok:
                     for h in hosts:
                         per[h] = 'not run: check %s (version %s): %s' % (rel, v[:12], result)
                     continue
-                if how != 'chat':
+                if how not in ('chat', 'approver'):
                     self.approvals.add(v, rel, ['*'], how)
             for h in hosts:
                 runnable[h] = (kind, script, lib, blocks, approved_in_chat)
@@ -2468,7 +2586,9 @@ class Server:
             shutil.rmtree(directory, ignore_errors=True)
             raise
         if self._load_job(job_id).get('approval') != 'chat':
-            ready.wait(timeout=wait)
+            # An external approver asks from inside this call and the plugin binds the card to it;
+            # keep it open until the ask has run, even when the caller asked for an immediate job id.
+            ready.wait(timeout=max(wait, 10) if getattr(self.cfg, 'approver', None) else wait)
         return self._job_text(self._load_job(job_id))
 
     def _start_apply(self, a, directory):
@@ -2577,16 +2697,32 @@ class Server:
             else:
                 if not self.approvals.approved(h, rel, approval_targets):
                     self._set(job_id, status='awaiting-approval', plan=preview[:6000])
+                if getattr(self.cfg, 'approver', None):
+                    # The card is bound to the live tool call, so this call must not return before the
+                    # ask has run. It may return while the person is still deciding: the request has
+                    # already been sent and bound by then.
+                    try:
+                        ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
+                    finally:
+                        ready.set()
+                else:
+                    # A native dialog blocks this thread; the caller can have the job id meanwhile.
                     ready.set()
-                ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
+                    ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
                 if ok and asked:
-                    self.audit.write('apply-approval', summary='%s on %s approved once (%s)' %
-                                     (rel, targets[0], how), version=h[:12])
+                    if how == 'approver':
+                        self.audit.write('apply-approval', summary='%s on %s approved for this run only '
+                                         '(approver, job %s)' % (rel, targets[0], job_id), version=h[:12])
+                    else:
+                        self.audit.write('apply-approval', summary='%s on %s approved once (%s)' %
+                                         (rel, targets[0], how), version=h[:12])
             if not ok:
                 self._set(job_id, status='declined', asked=True, error=how)
                 self.audit.write('apply', summary='%s stopped (%s)' % (rel, approval_stop(how)), version=h[:12])
                 return
 
+            # A cancellation that landed after the approver exited must still stop the run before arming.
+            check_request(self.cfg)
             locks = HostLocks(self.cfg)
             locks.acquire(targets)
             self.host_locks[job_id] = locks
@@ -2707,8 +2843,15 @@ class Server:
                 '(window %s).\n\n%s' % (rel, ', '.join(targets), h[:12],
                                          ('\nparams: ' + json.dumps(params)) if params else '', fmt_window(window),
                                          plan_txt[:1800]))
+        if getattr(self.cfg, 'approver', None):
+            # The card's only grant is "once" (and 'allowed-once' is what the approval service returns),
+            # so this run's yes must not become a saved version approval shared with other clients.
+            text += ('\n\nThis approval covers this run only. A playbook version already approved in another '
+                     'client keeps running without asking; otherwise the next apply asks again.')
         ok, how = ask(self.cfg, 'Run %s on %s?' % (rel, ', '.join(targets)[:60]), text)
-        if ok:
+        if request_was_cancelled(getattr(self.cfg, 'request_id', None)):
+            return False, True, 'request cancelled'
+        if ok and how != 'approver':
             self.approvals.add(h, rel, targets, how)
         return ok, True, how
 
@@ -2900,9 +3043,12 @@ class Server:
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
             rc, before = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null | sort', key=lk, timeout=60)
             before = before if rc == 0 else None
-            rc, out = routeros.ssh_exec(hv, cu, kh, 'mkdir -p "$R/tmp/asm-guard" && cat > "$R/tmp/asm-guard/guard.sh" '
-                                                    '&& %s arm %d' % (G.replace('/tmp', '"$R"/tmp'), window),
-                                        key=ck, timeout=60, stdin=guard)
+            rc, out = routeros.ssh_exec(
+                hv, cu, kh,
+                'mkdir -p "$R/tmp/asm-guard" && cat > "$R/tmp/asm-guard/guard.sh.new" '
+                '&& mv "$R/tmp/asm-guard/guard.sh.new" "$R/tmp/asm-guard/guard.sh" && %s arm %d'
+                % (G.replace('/tmp', '"$R"/tmp'), window),
+                key=ck, timeout=60, stdin=guard)
             if rc != 0 or 'armed:' not in out:
                 r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' %
                          out.strip()[-300:])
@@ -3931,22 +4077,30 @@ def main():
                                 return chat.confirm(request, message, remaining) if remaining > 0 else 'expired'
 
                             runner.cfg.ask_in_chat = confirm
-                            runner.cfg.request_cancelled = lambda: chat.cancelled(request)
-                            check_request(runner.cfg)
+                        # A cancellation is remembered from the moment the request arrives, even if it
+                        # beats the approver process or the chat form.
+                        runner.cfg.request_cancelled = lambda: (
+                            (chat.cancelled(request) if request is not None else False)
+                            or request_was_cancelled(rid))
+                        check_request(runner.cfg)
                         text, err = getattr(runner, handlers[name])(args), False
                 except ToolError as e:
                     text, err = str(e), True
                 except Exception as e:  # report, don't die
                     text, err = 'internal error: %s: %s' % (type(e).__name__, e), True
-                if request is not None and chat.finish(request) == 'cancelled' and (err or name == 'approval_probe'):
-                    return  # cancellation before dispatch has no job to report
-                structured = text.structured if isinstance(text, Report) and chat.version in STRUCTURED_PROTOCOLS else None
-                if len(text) > MAX_TEXT:
-                    text = text[:MAX_TEXT] + '\n[... cut at %d characters]' % MAX_TEXT
-                result = {'content': [{'type': 'text', 'text': text}], 'isError': err}
-                if structured is not None:
-                    result['structuredContent'] = structured
-                send({'jsonrpc': '2.0', 'id': rid, 'result': result})
+                try:
+                    if request is not None and chat.finish(request) == 'cancelled' and (err or name == 'approval_probe'):
+                        return  # cancellation before dispatch has no job to report
+                    structured = text.structured if isinstance(text, Report) and \
+                        chat.version in STRUCTURED_PROTOCOLS else None
+                    if len(text) > MAX_TEXT:
+                        text = text[:MAX_TEXT] + '\n[... cut at %d characters]' % MAX_TEXT
+                    result = {'content': [{'type': 'text', 'text': text}], 'isError': err}
+                    if structured is not None:
+                        result['structuredContent'] = structured
+                    send({'jsonrpc': '2.0', 'id': rid, 'result': result})
+                finally:
+                    clear_request(rid)
             threading.Thread(target=call, daemon=True).start()
         else:
             send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'method not found: %s' % method}})

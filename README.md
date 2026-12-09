@@ -57,9 +57,10 @@ is a plain Ansible collection on Galaxy.
 To check whether your MCP client displays an approval card, ask it to run `approval_probe`. The test contacts no
 hosts. It reports whether the client returned an explicit decision, declined, or timed out.
 Set `ASM_CHAT_APPROVALS=1` in Codex to show the server's confirmations in chat. A client with neither a native
-dialog nor MCP elicitation gets an adapter — DeepSeek Harness has one in [`clients/dsh/`](clients/dsh/README.md),
-and [`clients/`](clients/README.md) describes the channel model. Existing approval rules and
-rollback protections still apply. [In-chat approvals](docs/chat-approval.md)
+dialog nor MCP elicitation gets an adapter — DeepSeek Harness has one in [`clients/dsh/`](clients/dsh/README.md);
+it installs the deciding plugin and its bridge outside the checkout, binds each card to the tool call that asked in
+DSH's own event stream, and treats the card's "Allow once" as one run. [`clients/`](clients/README.md) describes the
+channel model. Existing approval rules and rollback protections still apply. [In-chat approvals](docs/chat-approval.md)
 
 Everything an agent needs, to install it and then to use it, is in **[AGENTS.md](AGENTS.md)**. Read it before installing.
 

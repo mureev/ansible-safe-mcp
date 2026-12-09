@@ -59,6 +59,7 @@ class ApproverChannelTest(unittest.TestCase):
 
     def test_cancelling_the_request_stops_the_approver(self):
         cfg = self.cfg("cat >/dev/null; sleep 30; exit 0")
+        self.addCleanup(asm.clear_request, "test-request")
         result = {}
 
         def run():
@@ -72,7 +73,71 @@ class ApproverChannelTest(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "ask did not return after the approver was stopped")
         ok, how = result["answer"]
         self.assertFalse(ok)
-        self.assertTrue(how.startswith("approver failed"), how)
+        self.assertEqual(how, "request cancelled")
+
+    def test_a_cancel_before_the_approver_starts_is_not_lost(self):
+        marker = self.dir / "started"
+        cfg = self.cfg("touch %s; cat >/dev/null; exit 0" % marker, request_id="early")
+        self.addCleanup(asm.clear_request, "early")
+        asm.cancel_approvers("early")
+        ok, how = asm.ask(cfg, "Run?", "details")
+        self.assertFalse(ok)
+        self.assertEqual(how, "request cancelled")
+        self.assertFalse(marker.exists(), "the approver ran after the request had been cancelled")
+
+    def test_a_cancel_before_the_record_writes_nothing(self):
+        cfg = self.cfg("cat >/dev/null; exit 0", request_id="late")
+        self.addCleanup(asm.clear_request, "late")
+        added = []
+        approvals = SimpleNamespace(approved=lambda *args: False, add=lambda *args: added.append(args))
+        server = SimpleNamespace(approvals=approvals, cfg=cfg)
+        asm.cancel_approvers("late")
+        ok, asked, how = asm.Server._approve(server, "playbooks/site.yml", ["web"], "abc", {}, 600, "plan")
+        self.assertFalse(ok)
+        self.assertTrue(asked)
+        self.assertEqual(how, "request cancelled")
+        self.assertEqual(added, [])
+
+    def test_an_approver_yes_covers_one_run_only(self):
+        cfg = self.cfg("cat >/dev/null; exit 0")
+        self.addCleanup(asm.clear_request, "test-request")
+        added = []
+        approvals = SimpleNamespace(approved=lambda *args: False, add=lambda *args: added.append(args))
+        server = SimpleNamespace(approvals=approvals, cfg=cfg)
+        ok, asked, how = asm.Server._approve(server, "playbooks/site.yml", ["web"], "abc", {}, 600, "plan")
+        self.assertTrue(ok)
+        self.assertTrue(asked)
+        self.assertEqual(how, "approver")
+        self.assertEqual(added, [], "an approver card grants this run, not a saved version approval")
+
+    def test_the_approver_gets_masked_title_and_text(self):
+        saved = self.dir / "request.json"
+        cfg = self.cfg("cat > %s; exit 0" % saved)
+        with patch.dict(os.environ, {"ASM_MASK_DOMAINS": "example.org"}):
+            ok, how = asm.ask(
+                cfg,
+                "Run on https://example.org/hidden-title?",
+                "See https://example.org/private/path and password=hunter2 and serial: AB123456")
+        self.assertTrue(ok)
+        self.assertEqual(how, "approver")
+        request = json.loads(saved.read_text())
+        self.assertNotIn("hidden-title", request["title"])
+        self.assertIn("<path sha256:", request["title"])
+        self.assertNotIn("private/path", request["text"])
+        self.assertNotIn("hunter2", request["text"])
+        self.assertIn("[REDACTED]", request["text"])
+        self.assertNotIn("AB123456", request["text"])
+        self.assertIn("****3456", request["text"])
+
+    def test_stderr_is_masked_before_it_reaches_the_result(self):
+        cfg = self.cfg('cat >/dev/null; echo "no bridge: https://example.org/secret token=abc12345" >&2; exit 2')
+        with patch.dict(os.environ, {"ASM_MASK_DOMAINS": "example.org"}):
+            ok, how = asm.ask(cfg, "Run?", "details")
+        self.assertFalse(ok)
+        self.assertNotIn("secret", how)
+        self.assertNotIn("abc12345", how)
+        self.assertIn("<path sha256:", how)
+        self.assertIn("[REDACTED]", how)
 
     def test_approvals_record_who_granted(self):
         state = self.dir / "state"

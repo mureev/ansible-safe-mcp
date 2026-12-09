@@ -26,17 +26,34 @@ stop_timer() {
   rm -f "$G/timer.pid"
 }
 
+lock_release() {
+  rmdir "$G/arm.lock" 2>/dev/null
+  rm -f "$G/snapshot.tgz.new" "$G/config.list.new" "$G/armed.new"
+}
+
 arm() {
   secs=$1
   case "$secs" in ''|*[!0-9]*) say "arm needs a number of seconds"; return 2;; esac
+  # Prepare the snapshot under one device-side lock: two routes to the same router can otherwise
+  # both pass the armed check and build a snapshot over each other.
+  if ! mkdir "$G/arm.lock" 2>/dev/null; then say "another arm is already in progress"; return 3; fi
+  trap lock_release 0
+  trap 'lock_release; exit 3' 1 2 15
   if [ -e "$G/armed" ] || [ -e "$G/reverting" ]; then say "already armed; confirm or revert that change first"; return 3; fi
   [ -f "$G/guard.sh" ] || { say "missing $G/guard.sh"; return 5; }
   present=""
   for p in $GUARDED; do [ -e "$R/$p" ] && present="$present $p"; done
+  # Build beside the live names and switch them in with rename: a revert never reads half a snapshot.
   # shellcheck disable=SC2086
-  tar -C "$R/" -czf "$G/snapshot.tgz" $present || { rm -f "$G/snapshot.tgz"; say "snapshot failed"; return 4; }
-  ls "$R/etc/config" > "$G/config.list" 2>/dev/null
-  echo $(( $(date +%s) + secs )) > "$G/armed"
+  tar -C "$R/" -czf "$G/snapshot.tgz.new" $present || {
+    rm -f "$G/snapshot.tgz.new"; say "snapshot failed"; return 4;
+  }
+  ls "$R/etc/config" > "$G/config.list.new" 2>/dev/null
+  echo $(( $(date +%s) + secs )) > "$G/armed.new"
+  mv "$G/snapshot.tgz.new" "$G/snapshot.tgz"
+  mv "$G/config.list.new" "$G/config.list"
+  mv "$G/armed.new" "$G/armed"
+  lock_release
   # The timer outlives the SSH session: HUP is ignored and no file descriptor of the session is kept open.
   ( trap '' HUP; sleep "$secs"; sh "$G/guard.sh" revert timeout ) </dev/null >/dev/null 2>&1 &
   echo $! > "$G/timer.pid"

@@ -89,6 +89,19 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server._finish.assert_called_once()
         self.assertFalse(any("pid" in call.kwargs for call in self.server._set.call_args_list))
 
+    def test_an_external_approver_is_asked_before_the_apply_returns(self):
+        self.server.cfg.approver = "/bin/true"  # the branch chooses the approver path; _approve is mocked
+
+        def approve(*args):
+            self.assertFalse(self.ready.is_set(), "the apply returned before the approver was asked")
+            self.order.append("approve")
+            return True, True, "approver"
+
+        self.server._approve.side_effect = approve
+        self.run_flow()
+        self.assertTrue(self.ready.is_set())
+        self.assertEqual(self.order, ["approve", "plan", "run"])
+
     def test_declining_skips_the_remote_dry_run(self):
         self.server._approve.side_effect = None
         self.server._approve.return_value = False, True, "test"

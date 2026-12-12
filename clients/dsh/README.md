@@ -36,6 +36,11 @@ It installs two owner-controlled copies outside this workspace, under
 `cordis.patch.yml`) and the bridge command in `bridge/dsh_approver.py`. The checkout is only the source; DSH must
 load the installed copy.
 
+On upgrade, leaving `ASM_MASK_DOMAINS` unset keeps the installed patch's domain mask. Set it to a new list
+to replace the mask or set `ASM_MASK_DOMAINS=''` to clear it. A new installation defaults to no domain mask.
+The installer validates the new patch before replacing the old one atomically. If the previous patch is
+unreadable, check its settings and provide the intended mask explicitly before retrying.
+
 Then add the installed folder as a bundle in DSH: **Plugins → Add plugin**, choosing
 `~/.config/claude-mcp/ansible-safe-mcp/bundle`. It inserts two rows: the MCP server (`@deepseek-ai/dsh-mcp-client`)
 and the bridge (`@ansible-safe/dsh-approver`). If an older install added `clients/dsh` from the checkout, remove that

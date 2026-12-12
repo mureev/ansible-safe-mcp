@@ -10,19 +10,19 @@
       config:
         serverName: ansible-safe
         transport: stdio
-        command: __VENV__/bin/python
+        command: __COMMAND__
         args:
           - '-I'
           - '-B'
-          - __APP__/app/server/ansible_safe_mcp.py
+          - __SERVER__
         toolCallTimeoutMs: 660000
         failOnStartupError: true
         env:
           ASM_PROJECT: __PROJECT__
-          ASM_COLLECTIONS: __APP__/app/collections
-          ASM_ANSIBLE_BIN: __VENV__/bin
+          ASM_COLLECTIONS: __COLLECTIONS__
+          ASM_ANSIBLE_BIN: __BIN__
           ASM_MASK_DOMAINS: __MASK__
-          ASM_APPROVER: __PYTHON__ -I -B __BRIDGE__
+          ASM_APPROVER: __APPROVER__
           ASM_DSH_APPROVAL_SOCK: __SOCK__
           ASM_DSH_APPROVAL_WAIT: '590'
     - id: ansible-safe-approver

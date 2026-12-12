@@ -14,7 +14,6 @@ VENV="${ASM_VENV:-$APP/venv}"
 PROJECT="${ASM_PROJECT:?set ASM_PROJECT to your Ansible project folder, e.g. ASM_PROJECT=~/infra/ansible}"
 PYTHON="${ASM_PYTHON:-$(command -v /usr/bin/python3 || command -v python3)}"
 SOCK="${ASM_DSH_APPROVAL_SOCK:-${DSH_HOME:-$HOME/.dsh}/ansible-safe-approval.sock}"
-MASK="${ASM_MASK_DOMAINS:-}"
 BRIDGE="$APP/bridge/dsh_approver.py"
 BUNDLE="${ASM_DSH_BUNDLE:-$APP/bundle}"
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
@@ -52,10 +51,76 @@ if overlaps "$BUNDLE" "$CHECKOUT" || overlaps "$BUNDLE" "$PROJECT"; then
   echo "refusing to install the deciding plugin inside a writable tree: $BUNDLE" >&2; exit 1
 fi
 
-ASM_APPROVER_DEST="$APP/bridge" bash "$HERE/sync.sh" >/dev/null
-
 install -d -m 700 "$BUNDLE" "$BUNDLE/locale"
 BUNDLE="$(cd "$BUNDLE" && pwd -P)"
+patch="$BUNDLE/cordis.patch.yml"
+if [ -L "$patch" ] || { [ -e "$patch" ] && [ ! -f "$patch" ]; }; then
+  echo "expected a regular patch file in the bundle" >&2; exit 1
+fi
+patch_tmp="$(mktemp "$BUNDLE/.cordis.patch.XXXXXX")"
+trap 'rm -f "$patch_tmp"' EXIT
+
+# Render each placeholder once as a complete YAML string. ASM_APPROVER is also
+# parsed by shlex.split on the server, so quote its two executable paths first.
+"$VENV/bin/python" -I -B - "$HERE/cordis.patch.yml.in" "$APP" "$VENV" "$PROJECT" "$PYTHON" "$BRIDGE" \
+  "$SOCK" "$BUNDLE" > "$patch_tmp" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+
+import yaml  # already installed with ansible-core
+
+template, app, venv, project, python, bridge, sock, bundle = sys.argv[1:]
+
+
+def read_mask(text):
+    try:
+        rows, = yaml.safe_load(text)
+        client, = [row for row in rows['insert'] if row['id'] == 'mcp-ansible-safe']
+        mask = client['config']['env'].get('ASM_MASK_DOMAINS', '')
+        if not isinstance(mask, str):
+            raise ValueError
+        return mask
+    except (yaml.YAMLError, KeyError, TypeError, ValueError, AttributeError):
+        raise SystemExit('Cannot read the DSH patch safely. Check its MCP environment and masking settings.') from None
+
+
+previous = Path(bundle) / 'cordis.patch.yml'
+mask = os.environ.get('ASM_MASK_DOMAINS')
+if mask is None:
+    try:
+        mask = read_mask(previous.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        mask = ''
+
+values = {
+    'COMMAND': venv + '/bin/python',
+    'SERVER': app + '/app/server/ansible_safe_mcp.py',
+    'PROJECT': project,
+    'COLLECTIONS': app + '/app/collections',
+    'BIN': venv + '/bin',
+    'MASK': mask,
+    'APPROVER': shlex.join([python, '-I', '-B', bridge]),
+    'SOCK': sock,
+    'BUNDLE': bundle,
+}
+lines = []
+with open(template, encoding='utf-8') as source:
+    for line in source:
+        if not mask and '__MASK__' in line:
+            continue
+        lines.append(re.sub(r'__([A-Z]+)__', lambda m: json.dumps(values[m[1]], ensure_ascii=False), line))
+patch = ''.join(lines)
+if read_mask(patch) != mask:
+    raise SystemExit('The generated DSH patch lost its masking settings.')
+sys.stdout.buffer.write(patch.encode('utf-8'))
+PYTHON
+test -s "$patch_tmp"
+ASM_APPROVER_DEST="$APP/bridge" bash "$HERE/sync.sh" >/dev/null
+
 install -m 600 "$HERE/index.js" "$BUNDLE/index.js"
 install -m 600 "$HERE/package.json" "$BUNDLE/package.json"
 install -m 600 "$HERE/icon.svg" "$BUNDLE/icon.svg"
@@ -63,21 +128,8 @@ for locale in "$HERE"/locale/*.json; do
   [ -e "$locale" ] && install -m 600 "$locale" "$BUNDLE/locale/$(basename "$locale")"
 done
 
-sed -e "s|__APP__|$APP|g" \
-    -e "s|__VENV__|$VENV|g" \
-    -e "s|__PROJECT__|$PROJECT|g" \
-    -e "s|__PYTHON__|$PYTHON|g" \
-    -e "s|__BRIDGE__|$BRIDGE|g" \
-    -e "s|__SOCK__|$SOCK|g" \
-    -e "s|__MASK__|$MASK|g" \
-    -e "s|__BUNDLE__|$BUNDLE|g" \
-    "$HERE/cordis.patch.yml.in" > "$BUNDLE/cordis.patch.yml"
-if [ -z "$MASK" ]; then
-  # An empty value is not a domain list; leave the row without the variable.
-  grep -v '^ *ASM_MASK_DOMAINS: *$' "$BUNDLE/cordis.patch.yml" > "$BUNDLE/cordis.patch.yml.tmp"
-  mv "$BUNDLE/cordis.patch.yml.tmp" "$BUNDLE/cordis.patch.yml"
-fi
-chmod 600 "$BUNDLE/cordis.patch.yml"
+mv -f "$patch_tmp" "$patch"
+trap - EXIT
 
 echo "wrote $BUNDLE/cordis.patch.yml"
 echo "bridge: $BRIDGE"

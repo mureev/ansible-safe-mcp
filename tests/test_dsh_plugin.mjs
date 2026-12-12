@@ -271,3 +271,21 @@ test('a missing installRoot refuses to start', async (t) => {
   t.after(() => ctx.dispose())
   assert.throws(() => apply(ctx, { socketPath: tempSocket(t) }), /installRoot is missing/)
 })
+
+for (const state of ['cancelled', 'next turn', 'job returned']) {
+  test(`revalidate a decision before the next poll: ${state}`, async (t) => {
+    const { ctx, socketPath } = await setup(t)
+    const agent = { session: { id: 'session-a' } }
+    ctx.turned.set('session-a', 1)
+    const call = startCall(ctx, { agent, callId: 'call-1' })
+    const answer = ask(socketPath, { title: 'Run site.yml?', text: 'version abc' })
+    await waitFor(() => ctx.approval.seen.length === 1)
+    // Resolve the promise and invalidate its context before the continuation runs.
+    if (state === 'job returned') await call.finish()
+    ctx.approval.answer('allowed-once')
+    if (state === 'cancelled') call.controller.abort()
+    if (state === 'next turn') ctx.turned.set('session-a', 2)
+    assert.equal((await answer).decision, state === 'job returned' ? 'approve' : 'deny')
+    await call.finish()
+  })
+}

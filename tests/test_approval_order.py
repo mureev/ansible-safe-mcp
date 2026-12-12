@@ -551,5 +551,54 @@ class ApprovalOrderTest(unittest.TestCase):
                 server._plan("/test.yml", "web", {}, require_success=True)
 
 
+class JobHistoryTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.server = asm.Server.__new__(asm.Server)
+        self.server.cfg = SimpleNamespace(project=tmp.name, jobs=tmp.name, state=tmp.name,
+                                          inventory=os.path.join(tmp.name, "inventory.yml"))
+        self.server.jobs_lock = threading.Lock()
+        self.server.approvals = Mock()
+        self.server.approvals.count.return_value = 0
+        self.server.audit = Mock()
+        self.server.audit.tail.return_value = []
+        for i in range(35):
+            self.record(f"12312359{i:04x}", 100 + i)
+        self.record("01010001ffff", 140)
+        self.record("010100010000", 141)
+
+    def record(self, jid, started, status="done"):
+        (Path(self.server.cfg.jobs) / jid).mkdir()
+        self.server._save_job(dict(id=jid, started=started, status=status, playbook="sample.yml", targets=["sample"]))
+
+    def test_incomplete_or_damaged_records_do_not_hide_valid_jobs(self):
+        for i, body in enumerate(["{", "[]", "{}", '{"started": null}']):
+            directory = Path(self.server.cfg.jobs) / f"ffff000{i}"
+            directory.mkdir()
+            (directory / "job.json").write_text(body)
+        for i, bad in enumerate([{"started": None}, {"started": 10**400}, {"pid": {}},
+                                 {"results": {"sample": {}}}, {"targets": [None]}]):
+            jid = f"eeee000{i}"
+            self.record(jid, 200, "running")
+            path = Path(self.server.cfg.jobs) / jid / "job.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), **bad}))
+        jobs = self.server.t_job({}).structured["jobs"]
+        self.assertEqual(len(jobs), 15)
+        self.assertEqual(jobs[0]["jobId"], "010100010000")
+        self.assertIn("running jobs: none", self.server.t_status({}))
+
+    def test_recent_jobs_use_start_times_before_limiting_the_list(self):
+        result = self.server.t_job({"action": "list"})
+        ids = [row["jobId"] for row in result.structured["jobs"]]
+        self.assertEqual(len(ids), 15)
+        self.assertEqual(ids[:2], ["010100010000", "01010001ffff"])
+        self.assertEqual(ids, [line.split()[0] for line in result.splitlines()])
+
+    def test_status_finds_active_jobs_behind_completed_runs(self):
+        self.record("01010000abcd", 99, "running")
+        self.assertIn("01010000abcd sample.yml on sample", self.server.t_status({}))
+
+
 if __name__ == "__main__":
     unittest.main()

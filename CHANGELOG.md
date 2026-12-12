@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.5 — 2026-12-12
+
+- Sort recent jobs by their actual start times across year boundaries and within the same minute.
+- Include active jobs in status even when many newer jobs have already finished.
 
 - Recheck the DSH turn and cancellation state when a decision arrives, including between turn polls.
 - Preserve spaces, quotes and punctuation in DSH installation paths and the bridge command.

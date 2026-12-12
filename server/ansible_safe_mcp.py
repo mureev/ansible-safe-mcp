@@ -17,9 +17,11 @@ import difflib
 import errno
 import fcntl
 import hashlib
+import heapq
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -46,7 +48,7 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
-VERSION = '0.5.4'
+VERSION = '0.5.5'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
 ADDR_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}')
@@ -3283,11 +3285,18 @@ class Server:
         try:
             with open(os.path.join(self.cfg.jobs, job_id, 'job.json')) as f:
                 job = json.load(f)
-        except (OSError, ValueError):
+            if (not isinstance(job, dict) or job.get('id') != job_id
+                    or not isinstance(job.get('started', 0), (int, float))
+                    or not math.isfinite(job.get('started', 0))
+                    or not isinstance(job.get('pid', 0), int)
+                    or not isinstance(job.get('status'), str) or not isinstance(job.get('playbook'), str)):
+                raise ValueError('invalid job record')
+            window = int(job.get('window') or 600)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             raise ToolError('no such job: %s' % job_id)
         # a job runs in a thread of the server that started it; if that server is gone (restarted, the app quit),
         # nobody will finish it: say so instead of "running" forever. The hosts' own timers still revert.
-        stale = time.time() - job.get('started', time.time()) > int(job.get('window') or 600) + 6 * 3600
+        stale = time.time() - job.get('started', time.time()) > window + 6 * 3600
         if job.get('status') in ('preparing', 'planning', 'awaiting-approval', 'running') and job.get('pid') \
                 and job['pid'] != os.getpid() and (stale or not pid_alive(job['pid'])):
             job.update(status='interrupted', finished=time.time(),
@@ -3420,7 +3429,7 @@ class Server:
                         job_id, job['playbook'], v, job_id, job.get('plan', '')))
         if st == 'declined':
             return 'Job %s: %s (version %s) did not run: %s. Nothing changed.' % (
-                job_id, job['playbook'], v, approval_stop(job.get('error', '')))
+                job_id, job['playbook'], v, approval_stop(job.get('error') or ''))
         if st == 'failed':
             return 'Job %s: %s did not run. %s' % (job_id, job['playbook'], job.get('error', ''))
         if st == 'interrupted':
@@ -3519,20 +3528,35 @@ class Server:
                              'paths': a.get('paths'), 'services': a.get('services'), 'wait_s': a.get('wait_s', 60)})
 
     # ---- tool: job
+    def _job_history(self):
+        # IDs contain month/day and a random suffix. They cannot order jobs
+        # across New Year or even within one minute.
+        for jid in os.listdir(self.cfg.jobs):
+            try:
+                job = self._load_job(jid)
+            except ToolError:
+                continue
+            targets = job.get('targets', [])
+            results = job.get('results') or {}
+            if (not isinstance(targets, list) or not all(isinstance(t, str) for t in targets)
+                    or not isinstance(results, dict)
+                    or not all(isinstance(r, dict) and isinstance(r.get('outcome'), str) for r in results.values())
+                    or not isinstance(job.get('plan_summary') or {}, dict)
+                    or any(not isinstance(job.get(k) or '', str) for k in ('detail', 'error', 'text'))):
+                continue
+            yield job
+
     def t_job(self, a):
         job_id = a.get('id', '')
         action = a.get('action', 'status')
         if action == 'list' or not job_id:
             rows, jobs = [], []
-            for jid in sorted(os.listdir(self.cfg.jobs), reverse=True)[:15]:
-                try:
-                    j = self._load_job(jid)
-                except ToolError:
-                    continue
+            for j in heapq.nlargest(15, self._job_history(), key=lambda job: (job.get('started', 0), job['id'])):
+                jid = j['id']
                 res = j.get('results') or {}
                 jobs.append(job_summary(j))
                 rows.append('%s  %s%s  %s  %s' % (jid, (j['type'] + ' ') if j.get('type') in ('plan', 'check')
-                                                  else '', j['playbook'],
+                                                  else '', jobs[-1]['playbook'],
                                                   j['status'],
                                                 ', '.join('%s=%s' % (h, r['outcome']) for h, r in sorted(res.items()))))
             return Report('\n'.join(rows) or 'No jobs yet.', {'jobs': jobs})
@@ -3749,14 +3773,11 @@ try {
         lines.append('lint: clean' if not findings else 'lint REFUSES %d thing(s):\n%s' % (
             len(findings), lint.format_findings(findings, 10)))
         running = []
-        for jid in sorted(os.listdir(self.cfg.jobs), reverse=True)[:30]:
-            try:
-                j = self._load_job(jid)
-            except ToolError:
-                continue
+        for j in self._job_history():
+            jid = j['id']
             if j['status'] in ('preparing', 'planning', 'awaiting-approval', 'running'):
-                running.append('%s %s%s on %s' % (jid, 'plan of ' if j.get('type') == 'plan' else '', j['playbook'],
-                                                  ','.join(j['targets']) or '-'))
+                running.append('%s %s%s on %s' % (jid, 'plan of ' if j.get('type') == 'plan' else '', redact.redact(j['playbook']),
+                                                  ','.join(j.get('targets') or []) or '-'))
         lines.append('running jobs: ' + ('; '.join(running) if running else 'none'))
         broot = os.path.join(self.cfg.state, 'backups')
         if os.path.isdir(broot):
@@ -3807,7 +3828,7 @@ def job_summary(job):
     summary.update(job.get('plan_summary') or {})
     reason = job.get('detail') or job.get('error')
     if job['status'] == 'declined':
-        reason = approval_stop(job.get('error', ''))
+        reason = approval_stop(job.get('error') or '')
     elif not reason and job['status'] == 'failed' and job.get('text'):
         reason = job['text']  # older Plan and check jobs stored failures only as text
     if reason:

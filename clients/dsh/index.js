@@ -119,7 +119,7 @@ export function apply(ctx, config = {}) {
     const call = bound.call
     // The turn projection may not have been visible when the tool event fired; read it once now.
     const turnSeq = call.turnSeq ?? openTurn(call.agent)
-    if (turnSeq == null) {
+    if (turnSeq == null || openTurn(call.agent) !== turnSeq) {
       return reply(socket, { decision: 'deny', outcome: 'cancelled', why: 'the call\'s turn has ended' })
     }
     call.turnSeq = turnSeq
@@ -128,10 +128,11 @@ export function apply(ctx, config = {}) {
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const onClose = () => controller.abort()
     socket.once('close', onClose)
+    const expired = () => controller.signal.aborted || call.signal?.aborted || openTurn(call.agent) !== turnSeq
+    const onCancel = () => controller.abort()
+    call.signal?.addEventListener('abort', onCancel, { once: true })
     const watch = setInterval(() => {
-      if (call.signal?.aborted) return controller.abort()
-      const now = openTurn(call.agent)
-      if (now == null || now !== call.turnSeq) controller.abort()
+      if (expired()) controller.abort()
     }, TURN_POLL_MS)
     watch.unref?.()
     try {
@@ -144,13 +145,17 @@ export function apply(ctx, config = {}) {
         displayReason: { en: text ? `${title}\n\n${text}` : title },
         signal: controller.signal,
       })
+      // A decision can race cancellation or arrive between turn polls. An async job
+      // may already have returned its id, so only check the bound turn and signals.
+      if (expired()) {
+        return reply(socket, { decision: 'deny', outcome: 'cancelled', why: 'the approval is no longer active' })
+      }
       if (outcome === 'allowed-once') {
         return reply(socket, { decision: 'approve', outcome })
       }
       return reply(socket, {
         decision: 'deny',
         outcome,
-        why: controller.signal.aborted ? 'the call or its turn ended before a decision' : undefined,
       })
     } catch (error) {
       return reply(socket, {
@@ -163,6 +168,7 @@ export function apply(ctx, config = {}) {
     } finally {
       clearTimeout(timer)
       clearInterval(watch)
+      call.signal?.removeEventListener('abort', onCancel)
       socket.off('close', onClose)
       controllers.delete(controller)
     }

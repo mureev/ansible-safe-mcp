@@ -5,7 +5,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-APP="$TMP/app"
+APP="$TMP/app & tools | #1's"
 DSH="$TMP/dsh"
 
 mkdir -p "$APP/app/server" "$APP/venv/bin" "$TMP/project"
@@ -25,18 +25,22 @@ for file in index.js package.json cordis.patch.yml locale/en.json locale/ru.json
 done
 test -f "$APP/bridge/dsh_approver.py" || { echo "bridge not installed" >&2; exit 1; }
 APP_REAL="$(cd "$APP" && pwd -P)"
-grep -q "installRoot: $APP_REAL/bundle" "$APP/bundle/cordis.patch.yml" || {
-  echo "the plugin is not bound to the installed bundle" >&2; exit 1
-}
-grep -q "ASM_APPROVER: .*$APP_REAL/bridge/dsh_approver.py" "$APP/bundle/cordis.patch.yml" || {
-  echo "the patch does not run the installed bridge" >&2; exit 1
-}
-grep -q "ASM_DSH_APPROVAL_SOCK: $DSH/ansible-safe-approval.sock" "$APP/bundle/cordis.patch.yml" || {
-  echo "the patch has the wrong socket" >&2; exit 1
-}
-grep -q "ASM_MASK_DOMAINS: example.org" "$APP/bundle/cordis.patch.yml" || {
-  echo "the patch lost ASM_MASK_DOMAINS" >&2; exit 1
-}
+python3 - "$APP_REAL" "$DSH" <<'PYTHON'
+import shlex
+import sys
+import yaml
+
+app, dsh = sys.argv[1:]
+with open(app + '/bundle/cordis.patch.yml') as source:
+    client, plugin = yaml.safe_load(source)[0]['insert']
+assert plugin['config']['installRoot'] == app + '/bundle'
+assert client['config']['command'] == app + '/venv/bin/python'
+assert client['config']['args'][-1] == app + '/app/server/ansible_safe_mcp.py'
+env = client['config']['env']
+assert shlex.split(env['ASM_APPROVER'])[1:] == ['-I', '-B', app + '/bridge/dsh_approver.py']
+assert env['ASM_DSH_APPROVAL_SOCK'] == dsh + '/ansible-safe-approval.sock'
+assert env['ASM_MASK_DOMAINS'] == 'example.org'
+PYTHON
 if grep -q '__[A-Z]*__' "$APP/bundle/cordis.patch.yml"; then
   echo "the generated patch still has a placeholder" >&2; exit 1
 fi

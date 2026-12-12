@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Recheck the DSH turn and cancellation state when a decision arrives, including between turn polls.
+- Preserve spaces, quotes and punctuation in DSH installation paths and the bridge command.
+
 ## 0.5.4 — 2026-12-12
 
 - Fix two OpenWrt arm-lock races from the 0.5.3 review: a lock whose owner has not written its PID yet is never

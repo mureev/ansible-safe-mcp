@@ -37,9 +37,15 @@ lock_release() {
 lock_acquire() {
   if ! mkdir "$G/arm.lock" 2>/dev/null; then
     old=$(lock_owner)
-    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then return 1; fi
-    # A killed arm leaves the directory; its PID no longer exists, so take it over.
-    rm -rf "$G/arm.lock"
+    # An owner that has not written its PID yet still owns the lock; never break a live or
+    # just-created one.
+    [ -n "$old" ] || return 1
+    if kill -0 "$old" 2>/dev/null; then return 1; fi
+    # A killed arm leaves the directory. Rename it aside so two breakers cannot remove each other's
+    # fresh lock, then take the name.
+    stale="$G/arm.lock.stale.$$"
+    mv "$G/arm.lock" "$stale" 2>/dev/null || return 1
+    rm -rf "$stale"
     mkdir "$G/arm.lock" 2>/dev/null || return 1
   fi
   echo $$ > "$G/arm.lock/pid"
@@ -67,8 +73,9 @@ arm() {
   mv "$G/snapshot.tgz.new.$$" "$G/snapshot.tgz"
   mv "$G/config.list.new.$$" "$G/config.list"
   mv "$G/armed.new.$$" "$G/armed"
-  lock_release
-  trap - 0 1 2 15
+  # Keep the lock until the script exits, after the timer is registered: a cancel from another
+  # route must not take the lock in the gap, delete armed, and let this arm start a timer anyway.
+  # The EXIT trap releases it.
   # The timer outlives the SSH session: HUP is ignored and no file descriptor of the session is kept open.
   ( trap '' HUP; sleep "$secs"; sh "$G/guard.sh" revert timeout ) </dev/null >/dev/null 2>&1 &
   echo $! > "$G/timer.pid"

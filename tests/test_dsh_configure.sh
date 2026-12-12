@@ -49,5 +49,13 @@ if ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH
      ASM_DSH_BUNDLE="$ROOT" bash "$ROOT/clients/dsh/configure.sh" >/dev/null 2>&1; then
   echo "configure.sh accepted a bundle above the checkout" >&2; exit 1
 fi
+if ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH" \
+     ASM_DSH_BUNDLE="$ROOT/bundle" bash "$ROOT/clients/dsh/configure.sh" >/dev/null 2>&1; then
+  echo "configure.sh accepted a bundle inside the checkout root" >&2; exit 1
+fi
+if ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH" \
+     ASM_DSH_BUNDLE="$TMP/missing/parent/bundle" bash "$ROOT/clients/dsh/configure.sh" >/dev/null 2>&1; then
+  echo "configure.sh accepted a missing parent" >&2; exit 1
+fi
 
 echo "dsh configure: all passed"

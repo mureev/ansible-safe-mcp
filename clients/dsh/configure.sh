@@ -36,15 +36,19 @@ overlaps() {
   case "$2/" in "$1/"*) return 0 ;; esac
   return 1
 }
-resolve_dir() {
-  if [ -d "$1" ]; then (cd "$1" && pwd -P)
-  else echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; fi
-}
-if overlaps "$APP" "$HERE" || overlaps "$APP" "$PROJECT"; then
+CHECKOUT="$(cd "$HERE/../.." && pwd -P)"
+if overlaps "$APP" "$CHECKOUT" || overlaps "$APP" "$PROJECT"; then
   echo "refusing to install the gate inside a writable tree: $APP" >&2; exit 1
 fi
-BUNDLE="$(resolve_dir "$BUNDLE")"
-if overlaps "$BUNDLE" "$HERE" || overlaps "$BUNDLE" "$PROJECT"; then
+if [ -d "$BUNDLE" ]; then
+  BUNDLE="$(cd "$BUNDLE" && pwd -P)"
+else
+  parent="$(cd "$(dirname "$BUNDLE")" 2>/dev/null && pwd -P)" || {
+    echo "no such folder: $(dirname "$BUNDLE")" >&2; exit 1
+  }
+  BUNDLE="$parent/$(basename "$BUNDLE")"
+fi
+if overlaps "$BUNDLE" "$CHECKOUT" || overlaps "$BUNDLE" "$PROJECT"; then
   echo "refusing to install the deciding plugin inside a writable tree: $BUNDLE" >&2; exit 1
 fi
 

@@ -69,6 +69,15 @@ class OpenWrtGuardTest(unittest.TestCase):
         self.assertIn("armed:", result.stdout)
         self.assertFalse((self.guard_dir / "arm.lock").exists())
 
+    def test_a_lock_without_an_owner_is_not_broken(self):
+        (self.guard_dir / "arm.lock").mkdir()
+        result = subprocess.run(
+            ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
+            env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("another arm is already in progress", result.stdout)
+        self.assertFalse((self.guard_dir / "armed").exists())
+
     def test_a_failed_snapshot_leaves_no_armed_file(self):
         config = self.root / "etc" / "config"
         config.chmod(0o000)  # the archive cannot read the guarded directory

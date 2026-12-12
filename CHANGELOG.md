@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.4 — 2026-12-12
+
+- Fix two OpenWrt arm-lock races from the 0.5.3 review: a lock whose owner has not written its PID yet is never
+  broken, and a dead lock is renamed aside before it is replaced so two breakers cannot remove each other's fresh
+  lock. The arm keeps the lock until the script exits, after its timer is registered, so a cancel cannot confirm the
+  change between the snapshot and the timer.
+- Refuse an `ASM_APP` or DSH bundle anywhere in the checkout, not only under `clients/dsh`, and fail clearly when the
+  bundle's parent folder does not exist instead of resolving it to `/`.
+
 ## 0.5.3 — 2026-12-09
 
 - Keep SSH host-key fingerprints readable on the DSH add-host card. The card text is masked, but a public fingerprint

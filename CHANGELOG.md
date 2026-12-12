@@ -4,6 +4,7 @@
 
 - Recheck the DSH turn and cancellation state when a decision arrives, including between turn polls.
 - Preserve spaces, quotes and punctuation in DSH installation paths and the bridge command.
+- Keep the installed domain mask on DSH upgrades and replace the validated patch atomically.
 
 ## 0.5.4 — 2026-12-12
 

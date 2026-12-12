@@ -10,7 +10,7 @@ DSH="$TMP/dsh"
 
 mkdir -p "$APP/app/server" "$APP/venv/bin" "$TMP/project"
 : > "$APP/app/server/ansible_safe_mcp.py"
-printf '#!/bin/sh\nexit 0\n' > "$APP/venv/bin/python"
+printf '#!/bin/sh\nexec python3 "$@"\n' > "$APP/venv/bin/python"
 chmod +x "$APP/venv/bin/python"
 
 checkout_patch="$ROOT/clients/dsh/cordis.patch.yml"
@@ -44,6 +44,40 @@ PYTHON
 if grep -q '__[A-Z]*__' "$APP/bundle/cordis.patch.yml"; then
   echo "the generated patch still has a placeholder" >&2; exit 1
 fi
+
+configure_again() {
+  ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH" \
+    bash "$ROOT/clients/dsh/configure.sh" >/dev/null
+}
+patch="$APP/bundle/cordis.patch.yml"
+unset ASM_MASK_DOMAINS
+cp "$patch" "$TMP/original"
+configure_again
+cmp "$TMP/original" "$patch"
+
+# Older installations used a plain YAML scalar for this setting.
+sed 's/"example.org"/example.org/' "$TMP/original" > "$patch"
+configure_again
+cmp "$TMP/original" "$patch"
+# Existing readers must retain the previous file while the new patch takes its place.
+ln "$patch" "$TMP/open-copy"
+ASM_MASK_DOMAINS=example.net configure_again
+cmp "$TMP/original" "$TMP/open-copy"
+grep -q 'ASM_MASK_DOMAINS: "example.net"' "$patch"
+ASM_MASK_DOMAINS='' configure_again
+if grep -q 'ASM_MASK_DOMAINS' "$patch"; then
+  echo "explicitly empty mask was ignored" >&2; exit 1
+fi
+
+printf 'invalid: [\n' > "$patch"
+cp "$patch" "$TMP/broken"
+if configure_again 2>"$TMP/err"; then
+  echo "replaced an unreadable patch without knowing its mask" >&2; exit 1
+fi
+cmp "$TMP/broken" "$patch"
+test -z "$(find "$APP/bundle" -name '.cordis.patch.*' -print)"
+ASM_MASK_DOMAINS=example.org configure_again
+cmp "$TMP/original" "$patch"
 
 if ASM_APP="$APP" ASM_VENV="$APP/venv" ASM_PROJECT="$TMP/project" DSH_HOME="$DSH" \
      ASM_DSH_BUNDLE="$ROOT/clients/dsh" bash "$ROOT/clients/dsh/configure.sh" >/dev/null 2>&1; then

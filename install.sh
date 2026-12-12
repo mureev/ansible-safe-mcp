@@ -53,7 +53,7 @@ find_python() {
   return 1
 }
 
-claude_running() { [ -z "${SKIP_APP_CONTROL:-}" ] && pgrep -x Claude >/dev/null 2>&1; }
+claude_running() { [ -z "${SKIP_APP_CONTROL:-}" ] && pgrep -u "$EUID" -x Claude >/dev/null 2>&1; }
 quit_claude() {
   claude_running || return 0
   say "Claude is open. It has to be closed while its config is edited."

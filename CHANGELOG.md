@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Check whether Claude Desktop is open in the installing account only. Another user can keep working during installation.
+
 ## 0.5.5 — 2026-12-12
 
 - Sort recent jobs by their actual start times across year boundaries and within the same minute.

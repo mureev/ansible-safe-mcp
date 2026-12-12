@@ -4,6 +4,17 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 fixture="$(mktemp -d)"
 trap 'chmod -R u+w "$fixture"; rm -rf "$fixture"' EXIT
+# Detect the application only in the account whose configuration we edit.
+sed -n '/^claude_running() /p' "$here/install.sh" > "$fixture/process.sh"
+(
+  unset SKIP_APP_CONTROL
+  source "$fixture/process.sh"
+  pgrep() { [[ "$*" == "-u $EUID -x Claude" ]]; }
+  claude_running || { echo "expected account-scoped process lookup"; exit 1; }
+  SKIP_APP_CONTROL=1
+  if claude_running; then exit 1; fi
+)
+
 export ANSIBLE_LOCAL_TEMP="$fixture/ansible-local"
 mkdir -p "$fixture/source/server" "$fixture/source/collections" "$fixture/target/app" "$fixture/runtime/bin"
 export ASM_FIXTURE_PYTHON="$(command -v python3)"

@@ -1476,7 +1476,8 @@ Workflow: hosts (list) -> look (read state with the configured look account) -> 
 apply (asks once per playbook version before the remote dry run on Linux, then runs under an on-host revert
 timer and keeps the change only after a fresh connection proves the host works) -> job (follow long runs).
 Use plan for a free, read-only diff when the user wants to see it before approving.
-For a genuine one-off, hands writes the steps as a playbook in oneoffs/ and runs it the same way.
+Observer mode requires separate project review and disables hands and project edits.
+Otherwise hands writes one-off steps as a playbook in oneoffs/ and runs it the same way.
 
 Rules: describe the change and its scope before apply. Declare inputs that change per run as params in the first play's
 vars.asm_params (e.g. asm_params: {client: {type: str, pattern: '^[a-z0-9-]+$'}}) so one approval covers them.
@@ -2314,6 +2315,8 @@ class Server:
     def t_playbook(self, a):
         action = a.get('action', 'list')
         cfg = self.cfg
+        if getattr(cfg, 'observer_socket', None) is not None and action not in ('list', 'read', 'lint'):
+            raise ToolError('observer mode: project edits require separate review outside this server')
         if action == 'list':
             out = []
             for root in ('playbooks', 'oneoffs', 'roles', 'checks'):
@@ -3582,6 +3585,8 @@ class Server:
     # ---- tool: hands
     def t_hands(self, a):
         """A one-off change: the steps become a playbook in oneoffs/, then run like apply (asks, guarded)."""
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            raise ToolError('observer mode: hands is disabled. Apply a separately reviewed playbook.')
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
             raise ToolError('hosts: a host, group or pattern from the inventory')
@@ -4045,7 +4050,7 @@ TOOLS = [
                     'write is linted: constructs that would run on the Mac (lookups, delegate_to, localhost, '
                     'check_mode: false...) are refused. Declare per-run inputs in the first play\'s vars.asm_params '
                     'so one approval covers them, e.g. asm_params: {client: {type: str, pattern: "^[a-z0-9-]+$"}}. '
-                    'Never put secrets in a playbook.',
+                    'Observer mode permits only list, read and lint. Never put secrets in a playbook.',
      'inputSchema': {'type': 'object', 'properties': {
          'action': S('list (default), read, write, delete or lint', enum=['list', 'read', 'write', 'delete', 'lint']),
          'path': S('project-relative path, e.g. playbooks/updates.yml, roles/web/tasks/main.yml, checks/linux/x.sh'),
@@ -4105,7 +4110,7 @@ TOOLS = [
                     'commands on routers, PowerShell on Windows), why, and the paths they touch and services to '
                     'restart. They are saved as a playbook in oneoffs/ and run like apply. The selected approval '
                     'channel asks the user, the host arms a revert, and confirmation needs a fresh connection. Prefer a '
-                    'real playbook for anything repeated.' + UNTRUSTED,
+                    'real playbook for anything repeated. Disabled in observer mode.' + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern'),
          'why': S('one line: what this fixes (shown to the user in the approval dialog)'),

@@ -36,7 +36,11 @@ class Observation(unittest.TestCase):
                 for variant in ('pass', 'replay', 'extra', 'deny', 'timeout'):
                     with listener.accept()[0] as peer:
                         peer.settimeout(2)
-                        body = peer.makefile('rb').readline()
+                        # Wait for the client's write shutdown before replying and closing.
+                        with peer.makefile('rb') as stream:
+                            body = stream.read(4097)
+                        if len(body) > 4096 or body.count(b'\n') != 1 or not body.endswith(b'\n'):
+                            return
                         requests.append(json.loads(body))
                         replies.append(b'PASS ' + hashlib.sha256(body).hexdigest().encode() + b'\n')
                         if variant == 'timeout':

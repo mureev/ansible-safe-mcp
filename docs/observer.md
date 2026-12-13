@@ -3,10 +3,14 @@
 An administrator can set `ASM_OBSERVER_SOCKET` in the MCP server launch environment to the absolute
 path of a trusted Unix stream socket. Configure every client and restart the servers. Unset preserves
 the usual confirmation flow. Empty, unreachable or refusing endpoints stop observed jobs. This option
-covers single-target apply and hands, including saved approvals. It does not govern standalone Ansible,
+covers single-target apply, including saved approvals. It does not govern standalone Ansible,
 other clients without the setting, or changes made outside MCP.
 
-When configured, the server restricts look to shipped reads and hosts to list and test.
+When configured, the server disables hands and limits playbook to list, read and lint.
+Stage and review changes separately, including one-offs, then use apply. Protect the
+reviewed project from other writers. The server does not verify Git publication.
+
+The server restricts look to shipped reads and hosts to list and test.
 It rejects commands and project check scripts before host selection or approval, including
 previously approved scripts. Check the required readings before enabling this mode. Preserve
 an independent owner recovery path. The status tool reports whether observation is required,
@@ -27,6 +31,7 @@ After approval, preflight and host locking, before arming, the controller sends 
 After the change, a fresh login and the ordinary checks, the controller sends a verify request before
 confirmation. Linux uses the matching collection action plugin. Other platforms use the server.
 Each request opens a new connection, sends a single JSON line and shuts down the write side.
+Wait for request EOF before replying. Reject trailing data, oversized or incomplete requests.
 
 - `protocol` is the integer 1. `phase` is `prepare` or `verify`.
 - `nonce` is a new random 256-bit hex string per request.

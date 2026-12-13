@@ -148,6 +148,27 @@ class ApprovalOrderTest(unittest.TestCase):
                     self.server, "_look_ansible", return_value={"web": "healthy"}):
                 self.assertIn("healthy", self.server.t_look(dict(hosts="web", read="overview")))
 
+    def test_observer_preserves_reviewed_inputs(self):
+        project = Path(self.server.cfg.project)
+        play = project / "playbooks" / "test.yml"
+        play.parent.mkdir()
+        play.write_text("- hosts: all\n  tasks: []\n")
+        original = play.read_text()
+        for endpoint in ("", "/example/observer"):
+            self.server.cfg.observer_socket = endpoint
+            with patch.object(asm, "load_inventory") as load, patch.object(self.server, "_commit") as commit:
+                for path in ("playbooks/test.yml", "oneoffs/work.yml", "roles/app/tasks/main.yml", "checks/linux/test.sh"):
+                    for action in ("write", "delete"):
+                        with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                            self.server.t_playbook(dict(action=action, path=path, content="changed"))
+                with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                    self.server.t_hands(dict(hosts="web", why="example", steps=["true"], paths=["/tmp/example"]))
+                load.assert_not_called()
+                commit.assert_not_called()
+            self.assertEqual(self.server.t_playbook(dict(action="read", path="playbooks/test.yml")), original)
+            self.assertIn("playbooks/test.yml", self.server.t_playbook({}))
+            self.assertIn("Lint:", self.server.t_playbook(dict(action="lint", path="playbooks/test.yml")))
+
     def test_job_rollback_contract(self):
         path = Path(self.server.cfg.project, "job.yml")
         path.write_text("- hosts: all\n  vars: {asm_job_rollback: true}\n")

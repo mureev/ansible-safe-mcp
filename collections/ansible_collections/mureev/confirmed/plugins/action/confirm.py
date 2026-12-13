@@ -4,6 +4,9 @@
 """Action plugin for mureev.confirmed.confirm: fresh connection, checks, then keep the change."""
 from __future__ import annotations
 
+import json
+import os
+
 from ansible.errors import AnsibleConnectionFailure, AnsibleError
 from ansible.plugins.action import ActionBase
 
@@ -12,7 +15,7 @@ DEFAULT_DIR = '/var/lib/ansible-confirmed'
 
 class ActionModule(ActionBase):
     TRANSFERS_FILES = False
-    _VALID_ARGS = frozenset(('id', 'checks', 'revert_on_failure', 'fresh_connection', 'state_dir'))
+    _VALID_ARGS = frozenset(('id', 'checks', 'revert_on_failure', 'fresh_connection', 'state_dir', 'require_observer'))
 
     def _module(self, name, args, task_vars):
         return self._execute_module(module_name=name, module_args=args, task_vars=task_vars)
@@ -57,6 +60,10 @@ class ActionModule(ActionBase):
         if st.get('state') != 'armed':
             last = st.get('last', '')
             if want and last.startswith('confirmed ') and (' %s ' % want) in last + ' ':
+                if args.get('require_observer'):
+                    result.update(failed=True, confirmed=False, state='confirmed', id=want,
+                                  msg='host already confirmed without a fresh observer result')
+                    return result
                 result.update(changed=False, state='confirmed', id=want, last=last, msg='already confirmed')
                 return result
             result.update(failed=True, state=st.get('state'), last=last,
@@ -100,6 +107,20 @@ class ActionModule(ActionBase):
             if not ok:
                 failed.append(c)
         result['checks'] = results
+
+        if not failed and args.get('require_observer'):
+            from ansible_collections.mureev.confirmed.plugins.module_utils import observer
+            try:
+                endpoint, scope = json.loads(os.environ['ASM_OBSERVATION'])
+                ok = (scope['plan'] and scope['job'] == want and scope['host'] == task_vars['inventory_hostname']
+                      and observer.request(endpoint, scope, 'verify'))
+            except (KeyError, TypeError, ValueError):
+                ok = False
+            results.append({'check': 'independent observer', 'ok': ok, 'detail': 'passed' if ok else 'refused'})
+            if ok:
+                result['observer_plan'] = scope['plan']
+            else:
+                failed.append('independent observer')
 
         if failed:
             if args.get('revert_on_failure', True):

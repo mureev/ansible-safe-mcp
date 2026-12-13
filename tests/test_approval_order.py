@@ -83,6 +83,67 @@ class ApprovalOrderTest(unittest.TestCase):
                                 ["ssh"], [], [], "approved", self.inventory,
                                 "Publish a config", self.ready)
 
+    def test_other_platforms_revert_on_observer_denial(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        scope = dict(job="test-job", host="web")
+        arm = (0, "state=armed")
+        success = (0, "")
+        reverted = (0, "state=reverted")
+        for kind in ("windows", "openwrt", "macos", "synology"):
+            with self.subTest(kind=kind), patch.object(asm, "routeros_commands", return_value=[]), \
+                    patch.object(asm, "collection_guard_sh", return_value=""), \
+                    patch.object(asm, "run_playbook", return_value=({"tasks": []}, "", 0)), \
+                    patch.object(asm.routeros, "ssh_exec") as ssh, patch.object(asm.windows, "win_exec") as win, \
+                    patch.object(asm.observer, "request", return_value=False) as request:
+                observation = ("/example/observer", scope)
+                if kind == "windows":
+                    win.side_effect = [success, success, arm, success, reverted]
+                    self.server._run_windows("test-job", "test.yml", ["web"], [], 60, [], observation=observation)
+                elif kind == "openwrt":
+                    ssh.side_effect = [success, (0, "armed: test"), success, reverted, success]
+                    self.server._run_openwrt("test-job", "test.yml", "vars", ["web"], [], 60, observation=observation)
+                else:
+                    ssh.side_effect = [arm, success, reverted]
+                    self.server._run_macos("test-job", "test.yml", "vars", ["web"], [], 60, [], [],
+                                           asm.GUARD_DIR[kind], observation=observation)
+                request.assert_called_once_with("/example/observer", scope, "verify")
+                saved = self.server._save_job.call_args.args[0]
+                self.assertEqual(saved["results"]["web"]["outcome"], "reverted-now")
+
+    def test_router_observer_denial_prevents_commit(self):
+        session = Mock(state="safe")
+        session.probe.return_value = True
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        scope = dict(job="test-job", host="web")
+        with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                patch.object(asm.routeros, "run_command", return_value=(True, "unchanged")), \
+                patch.object(asm, "run_playbook", return_value=({"tasks": []}, "", 0)), \
+                patch.object(asm.observer, "request", return_value=False) as request:
+            self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 60,
+                                      observation=("/example/observer", scope))
+        request.assert_called_once_with("/example/observer", scope, "verify")
+        session.revert.assert_called_once()
+        session.commit.assert_not_called()
+
+    def test_observer_unavailable_before_arm(self):
+        self.server.cfg.observer_socket = ""
+        self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("independent observation", self.server._set.call_args.kwargs["error"])
+
+    def test_observed_job_passes_scope_to_confirmation(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        with patch.object(asm.observer, "request", return_value=True) as request:
+            self.run_flow()
+        endpoint, scope, phase = request.call_args.args
+        self.assertEqual(phase, "prepare")
+        self.assertEqual(scope["host"], "web")
+        self.assertEqual(json.loads(self.launch.call_args.kwargs["env"]["ASM_OBSERVATION"]), [endpoint, scope])
+        self.assertIn("require_observer: true", Path(self.launch.call_args.args[0][1]).read_text())
+
     def test_approval_precedes_plan_and_guarded_apply(self):
         self.run_flow()
         self.assertEqual(self.order, ["approve", "plan", "run"], self.server._set.call_args)
@@ -436,6 +497,27 @@ class ApprovalOrderTest(unittest.TestCase):
                 asm, "run_playbook", return_value=(result, "", 0),
             ):
                 finish("test-job", worker)
+            saved = self.server._save_job.call_args.args[0]
+            self.assertEqual(saved["results"]["web"]["outcome"], expected)
+
+        self.server._load_job.return_value["observer_plan"] = "bound"
+        for observation, _ in observations[-2:]:
+            result = {"tasks": [{"hosts": {"web": observation}}]}
+            with patch.object(asm, "scratch", return_value=tempfile.mkdtemp(dir=root)), patch.object(
+                    asm, "run_playbook", return_value=(result, "", 0)):
+                finish("test-job", worker)
+            saved = self.server._save_job.call_args.args[0]
+            self.assertEqual(saved["results"]["web"]["outcome"], "unverified")
+
+    def test_confirmation_requires_matching_observer_plan(self):
+        self.server._save_job = Mock()
+        self.server._load_job.return_value = {"targets": ["web"], "observer_plan": "bound"}
+        for receipt, expected in ((None, "unverified"), ("other", "unverified"), ("bound", "confirmed")):
+            entry = dict(status="changed", confirmed=True, id="test-job", observer_plan=receipt)
+            task = dict(action="mureev.confirmed.confirm", hosts={"web": entry})
+            log = Path(self.server.cfg.jobs) / "test-job" / "stdout.log"
+            log.write_text("ASM_JSON:" + json.dumps(dict(tasks=[task])))
+            asm.Server._finish(self.server, "test-job", Mock(returncode=0))
             saved = self.server._save_job.call_args.args[0]
             self.assertEqual(saved["results"]["web"]["outcome"], expected)
 

@@ -1,0 +1,41 @@
+# Independent confirmation observer
+
+An administrator can set `ASM_OBSERVER_SOCKET` in the MCP server launch environment to the absolute
+path of a trusted Unix stream socket. Configure every client and restart the servers. Unset preserves
+the usual confirmation flow. Empty, unreachable or refusing endpoints stop observed jobs. This option
+covers single-target apply and hands, including saved approvals. It does not govern standalone Ansible,
+other clients without the setting, or changes made outside MCP.
+
+The owner supplies the observer. Protect the launcher, installed server, collection, socket directory,
+observer and policy against writes by the executor. Use an isolated account for observation, authenticate
+the connecting local process and restrict who can use the change credentials. The digest below correlates
+messages. It cannot authenticate either peer. An echo service offers no protection.
+Only approve trusted code. An administrator on the managed device can interfere with the guard itself.
+If the host kept a change but the observer result is missing, inspect both sides before retrying.
+A host receipt alone cannot establish that the consumer passed.
+
+## Protocol version 1
+
+After approval, preflight and host locking, before arming, the controller sends one prepare request.
+After the change, a fresh login and the ordinary checks, the controller sends a verify request before
+confirmation. Linux uses the matching collection action plugin. Other platforms use the server.
+Each request opens a new connection, sends a single JSON line and shuts down the write side.
+
+- `protocol` is the integer 1. `phase` is `prepare` or `verify`.
+- `nonce` is a new random 256-bit hex string per request.
+- `scope` contains `run` (random 256-bit hex for the pair), `job`, `host`, `kind`, `version` and
+  `plan` (the Plan ID binding version, selected targets, parameters and window).
+- For a pass, reply with ASCII `PASS `, lowercase SHA-256 hex of the exact request bytes including
+  the final LF, then one LF and EOF. Any other response, disconnect before the complete reply or
+  timeout (five seconds per phase) fails. Budget for both verification and rollback.
+
+Default deny. Match a previously reviewed Plan ID, host and version. During prepare check the
+baseline and fallback, pin the policy and reserve a short-lived record for the exact scope. During
+verify consume the reservation once, reject expired, changed or repeated requests, and test the
+consumer independently with fresh positive and negative controls. Never execute commands supplied
+in a request. A missing measurement must fail. Work that exceeds the budget requires a different
+rollout strategy. No observer daemon or default allow policy is installed by this project.
+
+A failed prepare stops before arming. A failed verify follows the ordinary failed-check path.
+Verify the actual rollback and external effects separately. Host confirmation alone does not establish
+safe retirement of the old service or recovery of persistent data.

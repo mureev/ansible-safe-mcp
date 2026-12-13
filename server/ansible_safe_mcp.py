@@ -48,6 +48,10 @@ import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
 
+sys.path.insert(0, os.path.join(ROOT, 'collections'))
+from ansible_collections.mureev.confirmed.plugins.module_utils import observer  # noqa: E402
+sys.path.pop(0)
+
 VERSION = '0.5.5'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$')
@@ -106,6 +110,7 @@ class Config:
         self.state = os.path.abspath(os.path.expanduser(os.environ.get(
             'ASM_STATE', os.path.join(home, '.local', 'state', 'ansible-safe-mcp'))))
         self.collections = os.environ.get('ASM_COLLECTIONS', os.path.join(ROOT, 'collections'))
+        self.observer_socket = os.environ.get('ASM_OBSERVER_SOCKET')
         self.approver = os.environ.get('ASM_APPROVER', '')
         self.chat_approvals = os.environ.get('ASM_CHAT_APPROVALS') == '1'
         self.chat_policy = os.path.join(home, '.config', 'claude-mcp', 'ansible-safe-mcp', 'chat-policy.json')
@@ -1566,6 +1571,13 @@ class HostLocks:
         self.fds = []
 
 
+def observation_passed(observation, host, job_id, result):
+    endpoint, scope = observation
+    ok = scope['host'] == host and scope['job'] == job_id and observer.request(endpoint, scope, 'verify')
+    result['checks'].append({'check': 'independent observer', 'ok': ok})
+    return ok
+
+
 class Server:
     def __init__(self):
         self.cfg = Config()
@@ -2789,6 +2801,20 @@ class Server:
                 verify_version()
             if not chat_approved and self._apply_needs_fresh_chat(review):
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
+            observation = None
+            endpoint = getattr(self.cfg, 'observer_socket', None)
+            if endpoint is not None:
+                if len(targets) != 1:
+                    raise ToolError('independent observation requires exactly one target')
+                scope = dict(job=job_id, version=h, host=targets[0], kind=kind,
+                             plan=approval_scope.plan_id(h, targets, params, window),
+                             run=secrets.token_hex(32))
+                if not observer.request(endpoint, scope, 'prepare'):
+                    raise ToolError('independent observation unavailable or refused before arming')
+                observation = (endpoint, scope)
+                self._set(job_id, observer_plan=scope['plan'])
+                check_request(self.cfg)
+                verify_version()
             self._set(job_id, status='running', asked=asked)
             self.audit.write('apply', summary='%s on %s (job %s)' % (rel, ','.join(targets), job_id), version=h[:12],
                              asked=asked, how=how or '', params=params)
@@ -2797,14 +2823,14 @@ class Server:
             if plan is None:
                 write_vars(vf, 'change', params)
                 if kind == 'openwrt':
-                    self._run_openwrt(job_id, path, vf, targets, checks, window)
+                    self._run_openwrt(job_id, path, vf, targets, checks, window, observation=observation)
                 elif kind == 'windows':
-                    self._run_windows(job_id, path, targets, checks, window, extra_paths)
+                    self._run_windows(job_id, path, targets, checks, window, extra_paths, observation=observation)
                 elif kind in POSIX_SSH:
                     self._run_macos(job_id, path, vf, targets, checks, window, extra_paths, extra_services,
-                                    GUARD_DIR[kind])
+                                    GUARD_DIR[kind], observation=observation)
                 else:
-                    self._run_routeros(job_id, path, vf, targets, checks, window)
+                    self._run_routeros(job_id, path, vf, targets, checks, window, observation=observation)
                 return
             snap = {t: {'paths': sorted(set(plan.get(t, {}).get('paths', set())) | set(extra_paths)),
                         'services': list(dict.fromkeys(plan.get(t, {}).get('services', []) + extra_services)),
@@ -2850,12 +2876,16 @@ class Server:
                     '    - mureev.confirmed.confirm:',
                     '        id: %s' % json.dumps(job_id),
                     '        checks: %s' % yaml_val(checks),
+                    '        require_observer: true' if observation else '',
                     '']))
             progress = os.path.join(jd, 'progress.log')
             cmd = [self.cfg.playbook_bin, wrapper, '-e', '@' + vf, '--limit', hosts_pat] + list(
                 self._load_job(job_id).get('tags') or [])
+            env = ansible_env(self.cfg, progress)
+            if observation:
+                env['ASM_OBSERVATION'] = json.dumps(observation)
             with open(os.path.join(jd, 'stdout.log'), 'w') as stdout, open(os.path.join(jd, 'stderr.log'), 'w') as stderr:
-                proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=ansible_env(self.cfg, progress),
+                proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=env,
                                         stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
             # The server still owns the job while it reads the result and handles a failed apply.
             self._finish(job_id, proc)
@@ -2898,7 +2928,7 @@ class Server:
                 return False, True, 'request cancelled'
         return ok, True, how
 
-    def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed'):
+    def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed', observation=None):
         """macOS and Synology: the collection's guard script installed over SSH (launchd or systemd backend); no
         Python needed on the host."""
         jd = os.path.join(self.cfg.jobs, job_id)
@@ -2962,6 +2992,8 @@ class Server:
                     crc, cout = routeros.ssh_exec(hv, cu, kh, c, key=ck, timeout=60)
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = guard_cmd('revert check-failed %s' % job_id)
                     ok = routeros_kv(out).get('state') == 'reverted'
@@ -2981,7 +3013,7 @@ class Server:
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
 
-    def _run_windows(self, job_id, path, targets, checks, window, paths):
+    def _run_windows(self, job_id, path, targets, checks, window, paths, observation=None):
         """Windows: a snapshot of the listed paths and a one-time SYSTEM scheduled task that restores it."""
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
@@ -3041,6 +3073,8 @@ class Server:
                     crc, cout = ex("$ErrorActionPreference = 'Stop'\n" + c, timeout=120)
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = ex(windows.guard_call('revert', Why='check-failed'))
                     ok = routeros_kv(out).get('state') == 'reverted'
@@ -3065,7 +3099,7 @@ class Server:
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
 
-    def _run_openwrt(self, job_id, path, vf, targets, checks, window):
+    def _run_openwrt(self, job_id, path, vf, targets, checks, window, observation=None):
         """OpenWrt: the guard is a snapshot + timer on the device (openwrt_guard.sh, sent at arm time)."""
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
@@ -3135,6 +3169,8 @@ class Server:
                     crc, cout = routeros.ssh_exec(hv, cu, kh, c, key=ck, timeout=60)
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = guard_cmd('revert check-failed')
                     if 'reverted' in out:
@@ -3163,7 +3199,7 @@ class Server:
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
 
-    def _run_routeros(self, job_id, path, vf, targets, checks, window):
+    def _run_routeros(self, job_id, path, vf, targets, checks, window, observation=None):
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
 
@@ -3242,14 +3278,20 @@ class Server:
                     cok, cout = routeros.run_command(hv, cu, kh, c, key=ck, timeout=60)
                     r['checks'].append({'check': c, 'ok': cok, 'detail': cout.strip()[-200:]})
                     bad = bad or not cok
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     sess.revert()
                     r.update(outcome='reverted-now', detail='a check failed after the change — undone (Ctrl+D)')
+                elif observation is not None and (time.time() >= deadline or sess.state != 'safe'):
+                    sess.revert()
+                    r.update(outcome='not-confirmed', detail='observation exceeded the Safe Mode window')
                 else:
                     released = sess.commit()
                     r.update(outcome='confirmed', released=released)
             stop.set()
             note('%s: %s' % (host, r['outcome']))
+            restored = False
             if before is not None:
                 # an undo takes the router a moment: after a revert, wait (up to ~12 s) until the export settles
                 for attempt in range(7 if r['outcome'] in ('reverted-now', 'lost') else 1):
@@ -3259,12 +3301,15 @@ class Server:
                     if not ok or routeros.normalize_export(after) == before:
                         break
                 if ok and r['outcome'] in ('reverted-now', 'lost') and routeros.normalize_export(after) == before:
+                    restored = True
                     r['export_diff'] = '(identical to before: the router is back where it was)'
                 elif ok:
                     import difflib as _d
                     diff = list(_d.unified_diff(before.splitlines(), routeros.normalize_export(after).splitlines(),
                                                 'before', 'after', lineterm='', n=0))
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
+            if observation is not None and r['outcome'] == 'reverted-now' and not restored:
+                r.update(outcome='not-confirmed', detail='undo requested, original export not verified')
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
@@ -3328,7 +3373,12 @@ class Server:
                         r['outcome'] = 'not-armed'
                         r['detail'] = e.get('msg')
                 elif act.endswith('confirmed.confirm'):
-                    if e.get('status') in ('changed', 'ok') and e.get('confirmed', True):
+                    if (job.get('observer_plan') and (e.get('state') == 'confirmed' or
+                            e.get('status') in ('changed', 'ok')) and
+                            (e.get('confirmed') is not True or e.get('id') != job_id or
+                             e.get('observer_plan') != job['observer_plan'])):
+                        r.update(outcome='unverified', detail='missing independent confirmation receipt')
+                    elif e.get('status') in ('changed', 'ok') and e.get('confirmed', True):
                         r['outcome'] = 'confirmed'
                         r['checks'] = e.get('checks')
                     else:
@@ -3387,13 +3437,14 @@ class Server:
                 for host, entry in ((observation or {}).get('tasks') or [{}])[-1].get('hosts', {}).items():
                     last = str(entry.get('last', ''))
                     parts = last.split()
+                    kept = 'unverified' if job.get('observer_plan') else 'confirmed'
                     if entry.get('state') == 'confirmed' and entry.get('id') == job_id:
-                        results[host].update(outcome='confirmed')
+                        results[host].update(outcome=kept)
                     elif len(parts) >= 3 and parts[2] == job_id:
                         if parts[0] == 'reverted':
                             results[host].update(outcome='reverted-by-host', detail=last)
                         elif parts[0] == 'confirmed':
-                            results[host].update(outcome='confirmed', detail=last)
+                            results[host].update(outcome=kept, detail=last)
                         elif parts[0] == 'revert-failed' and entry.get('id') == job_id:
                             results[host].update(outcome='revert-failed', detail=last)
             finally:
@@ -3463,6 +3514,7 @@ class Server:
             'not-armed': 'NOT ARMED: nothing was changed',
             'lost': 'SESSION LOST: the router undoes the change by itself',
             'unprotected': 'APPLIED, NOT PROTECTED: the router left Safe Mode on its own',
+            'unverified': 'UNVERIFIED: change may be kept without observer proof. Inspect before retrying',
             'unknown': 'UNKNOWN: see the log',
         }
         for h, r in sorted(job.get('results', {}).items()):

@@ -746,6 +746,34 @@ def playbook_path(cfg, rel):
 STAGE_SKIP_DIRS = {'.git', '__pycache__'}
 
 
+def validate_rollback_mode(path, imports, services, observed, kinds, tags):
+    declared = False
+    with open(path, 'rb') as stream:
+        sources = [stream.read(), *(content for _, content in imports)]
+    for data in sources:
+        plays = yaml.load(data, Loader=lint.Loader)
+        for play in plays if isinstance(plays, list) else ():
+            values = play.get('vars') if isinstance(play, dict) else None
+            if isinstance(values, dict) and 'asm_job_rollback' in values:
+                if imports or len(plays) != 1 or values['asm_job_rollback'] is not True:
+                    raise ToolError('asm_job_rollback requires literal true in a single standalone play')
+                declared = True
+    if declared:
+        if not observed or kinds != ['linux'] or tags or services != ['@job']:
+            raise ToolError('asm_job_rollback requires one observed Linux host, no tags and services=["@job"]')
+    elif isinstance(services, list) and '@job' in services:
+        raise ToolError('@job requires asm_job_rollback in the play')
+    if isinstance(services, list) and any(str(s).startswith('asm-job-') for s in services):
+        raise ToolError('asm-job- service names are reserved')
+
+
+def validate_planned_services(plan, services):
+    for result in plan.values():
+        for name in result.get('services', []):
+            if services == ['@job'] or name == '@job' or name.startswith('asm-job-'):
+                raise ToolError('inferred services conflict with job rollback isolation')
+
+
 def imported_playbooks(project, entry):
     """Resolve static import_playbook dependencies, including siblings excluded from the broad tree hash."""
     root = os.path.realpath(project)
@@ -2439,6 +2467,8 @@ class Server:
             findings.extend(lint.lint_tree(self.cfg.project, ('roles',), fenced=True))
             if findings:
                 raise ToolError('Lint refuses the fenced Linux job:\n' + lint.format_findings(findings))
+        validate_rollback_mode(path, imports, a.get('services'), bool(getattr(self.cfg, 'observer_socket', None)),
+                               [hs[t].get('asm_kind', 'linux') for t in targets], tag_args)
         return path, rel, limit, params, targets, tag_args
 
     def _plan(self, path, limit, params, tag_args=(), *, require_success=False):
@@ -2611,6 +2641,7 @@ class Server:
                  'windows': windows_plan_text}[kind](path, targets))
             return Report(text, summary)
         plan = self._plan(path, limit, params, tag_args)
+        validate_planned_services(plan, hash_options["approval_options"]["services"])
         approved = self.approvals.approved(h, rel, approval_targets)
         self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
                                                          if tag_args else ''), version=h[:12])
@@ -2803,6 +2834,7 @@ class Server:
             if kind not in SERVER_GUARDED:
                 self._set(job_id, status='planning', asked=asked)
                 plan = self._plan(path, ':'.join(targets), params, tags, require_success=True)
+                validate_planned_services(plan, extra_services)
                 self._set(job_id, plan=plan_text(plan)[:6000])
                 verify_version()
             if not chat_approved and self._apply_needs_fresh_chat(review):
@@ -2841,6 +2873,11 @@ class Server:
             snap = {t: {'paths': sorted(set(plan.get(t, {}).get('paths', set())) | set(extra_paths)),
                         'services': list(dict.fromkeys(plan.get(t, {}).get('services', []) + extra_services)),
                         'firewall': 'firewall' in plan.get(t, {}).get('flags', set())} for t in targets}
+            if extra_services == ['@job']:
+                if not observation:
+                    raise ToolError('job rollback requires independent observation')
+                unit = 'asm-job-%s.service' % secrets.token_hex(16)
+                snap[targets[0]].update(services=[unit], rollback_unit=unit)
             self._set(job_id, snapshot=snap)
             write_vars(vf, 'change', dict(params, asm_snapshot=snap))
             hosts_pat = ':'.join(targets)

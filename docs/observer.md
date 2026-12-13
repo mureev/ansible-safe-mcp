@@ -46,3 +46,20 @@ rollout strategy. No observer daemon or default allow policy is installed by thi
 A failed prepare stops before arming. A failed verify follows the ordinary failed-check path.
 Verify the actual rollback and external effects separately. Host confirmation alone does not establish
 safe retirement of the old service or recovery of persistent data.
+
+## Per-run rollback service on Linux with systemd
+
+For a reviewed play that compensates an external write, declare literal
+`vars: {asm_job_rollback: true}` in one standalone play and pass `services: ["@job"]`
+to both plan and apply. Use one observed Linux host without tag filters or other restart
+services. The plan binds the marker. After prepare, the controller replaces it with a fresh
+`asm-job-<random>.service` in the guard and supplies the same name as
+`asm_snapshot[inventory_hostname].rollback_unit` to the play. The prefix is reserved.
+A failure before staging cannot select a previous run's compensator by that name.
+
+Check mode must work without the unit. On real runs fail before writing if the field is absent
+(including older controllers). The play must stage and verify a loaded, active unit with its own
+per-run preimage and idempotent reload action before changing the external state. Keep both
+available throughout recovery. The guard skips missing units and try-reload-or-restart may
+skip inactive units. This feature isolates names only. Test early abort, actual compensation,
+replay and loss of power independently before relying on recovery.

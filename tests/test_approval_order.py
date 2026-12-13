@@ -148,6 +148,53 @@ class ApprovalOrderTest(unittest.TestCase):
                     self.server, "_look_ansible", return_value={"web": "healthy"}):
                 self.assertIn("healthy", self.server.t_look(dict(hosts="web", read="overview")))
 
+    def test_job_rollback_contract(self):
+        path = Path(self.server.cfg.project, "job.yml")
+        path.write_text("- hosts: all\n  vars: {asm_job_rollback: true}\n")
+        asm.validate_rollback_mode(path, [], ["@job"], True, ["linux"], [])
+        for services, observed, kinds, tags in (
+            ([], True, ["linux"], []), (["old"], True, ["linux"], []),
+            (["@job"], False, ["linux"], []), (["@job"], True, ["linux"] * 2, []),
+            (["@job"], True, ["windows"], []), (["@job"], True, ["linux"], ["--tags", "web"])
+        ):
+            with self.assertRaises(asm.ToolError):
+                asm.validate_rollback_mode(path, [], services, observed, kinds, tags)
+        content = path.read_bytes()
+        path.write_text("- hosts: all\n")
+        for services in (["@job"], ["asm-job-old.service"]):
+            with self.assertRaises(asm.ToolError):
+                asm.validate_rollback_mode(path, [], services, True, ["linux"], [])
+        with self.assertRaises(asm.ToolError):
+            asm.validate_rollback_mode(path, [("child.yml", content)], [], True, ["linux"], [])
+
+    def test_job_rollback_is_fresh_and_exclusive(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        self.server._load_job.return_value["tags"] = []
+        self.server._plan.side_effect = None
+        self.server._plan.return_value = {}
+        units = set()
+        with patch.object(asm.observer, "request", return_value=True) as request:
+            for job in ("first", "second", "conflict"):
+                folder = Path(self.server.cfg.jobs, job)
+                folder.mkdir()
+                if job == "conflict":
+                    self.server._plan.return_value = {"web": {"services": ["old"]}}
+                self.server._apply_flow(job, "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                        ["ssh"], [], ["@job"], "approved", self.inventory,
+                                        "Publish a config", self.ready)
+                if job == "conflict":
+                    self.assertIn("isolation", self.server._set.call_args.kwargs["error"])
+                    break
+                values = asm.yaml.load((folder / "vars.yml").read_text(), Loader=asm.lint.Loader)
+                snap = values["asm_snapshot"]["web"]
+                unit = snap["rollback_unit"]
+                self.assertRegex(unit, r"^asm-job-[a-f0-9]{32}\.service$")
+                self.assertEqual(snap["services"], [unit])
+                units.add(unit)
+        self.assertEqual(len(units), 2)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(self.launch.call_count, 2)
+
     def test_observer_unavailable_before_arm(self):
         self.server.cfg.observer_socket = ""
         self.run_flow()
@@ -542,7 +589,9 @@ class ApprovalOrderTest(unittest.TestCase):
             self.assertEqual(saved["results"]["web"]["outcome"], expected)
 
     def test_tag_filters_cannot_exclude_the_rollback_guard(self):
-        with patch.object(asm, "playbook_path", return_value=("/test.yml", "playbooks/test.yml")), patch.object(
+        path = Path(self.server.cfg.project, "test.yml")
+        path.write_text("- hosts: all\n")
+        with patch.object(asm, "playbook_path", return_value=(str(path), "playbooks/test.yml")), patch.object(
             asm, "imported_playbooks", return_value=[],
         ), patch.object(asm, "list_targets", return_value=["web"]), patch.object(
                 asm.lint, "lint_yaml_file", return_value=[]):

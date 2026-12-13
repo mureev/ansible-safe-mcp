@@ -128,6 +128,26 @@ class ApprovalOrderTest(unittest.TestCase):
         session.revert.assert_called_once()
         session.commit.assert_not_called()
 
+    def test_observer_limits_inventory_and_look_before_dispatch(self):
+        for endpoint in ("", "/example/observer"):
+            self.server.cfg.observer_socket = endpoint
+            with patch.object(asm, "load_inventory") as load:
+                for action in ("add", "remove", "rename", "setup"):
+                    with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                        self.server.t_hosts(dict(action=action, name="web"))
+                for args in (dict(command="true"), dict(check="example"), dict(read="overview", command="true")):
+                    with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                        self.server.t_look(dict(hosts="all", **args))
+                load.assert_not_called()
+            self.server.approvals.approved.assert_not_called()
+            with patch.object(asm, "load_inventory", return_value={"all": {}}):
+                self.assertIn("web", self.server.t_hosts(dict(action="list")))
+            with patch.object(self.server, "_test_host", return_value="tested"):
+                self.assertEqual(self.server.t_hosts(dict(action="test", name="web")), "tested")
+            with patch.object(self.server, "_resolve", return_value=["web"]), patch.object(
+                    self.server, "_look_ansible", return_value={"web": "healthy"}):
+                self.assertIn("healthy", self.server.t_look(dict(hosts="web", read="overview")))
+
     def test_observer_unavailable_before_arm(self):
         self.server.cfg.observer_socket = ""
         self.run_flow()

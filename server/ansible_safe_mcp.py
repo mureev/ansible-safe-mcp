@@ -3,7 +3,7 @@
 # MIT License (see LICENSE)
 """ansible-safe-mcp: run Ansible from Claude. Every change undoes itself unless it's confirmed.
 
-A local stdio MCP server. Reads run as an unprivileged account; changes run once their playbook version is
+A local stdio MCP server. Reads use the configured look account; changes run once their playbook version is
 approved, under the mureev.confirmed safety net: a revert timer on the host, cancelled only after a fresh
 connection proves the host still works.
 
@@ -1444,7 +1444,7 @@ READS = {
 }
 INSTRUCTIONS = """ansible-safe-mcp runs Ansible on the user's hosts. Changes undo themselves unless confirmed.
 
-Workflow: hosts (list) -> look (read state; free, unprivileged) -> playbook (write a .yml under playbooks/) ->
+Workflow: hosts (list) -> look (read state with the configured look account) -> playbook (write a .yml under playbooks/) ->
 apply (asks once per playbook version before the remote dry run on Linux, then runs under an on-host revert
 timer and keeps the change only after a fresh connection proves the host works) -> job (follow long runs).
 Use plan for a free, read-only diff when the user wants to see it before approving.
@@ -1591,10 +1591,14 @@ class Server:
     # ---- tool: hosts
     def t_hosts(self, a):
         action = a.get('action', 'list')
+        if getattr(self.cfg, 'observer_socket', None) is not None and action not in ('list', 'test'):
+            raise ToolError('observer mode allows only hosts list and test; inventory changes require the owner')
         inv = load_inventory(self.cfg)
         hs = hosts_of(inv)
         if action == 'list':
             if not hs:
+                if getattr(self.cfg, 'observer_socket', None) is not None:
+                    return 'No hosts yet. Ask the owner to provision the inventory.'
                 return 'No hosts yet. Add one with hosts(action="add", name, address, look_user, change_user).'
             rows = []
             for n, v in sorted(hs.items()):
@@ -1939,6 +1943,8 @@ class Server:
 
     # ---- tool: look
     def t_look(self, a):
+        if getattr(self.cfg, 'observer_socket', None) is not None and ('command' in a or 'check' in a):
+            raise ToolError('observer mode allows only built-in reads; omit command and check')
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
             raise ToolError('hosts: a host name, group or Ansible pattern from the inventory (not localhost)')
@@ -3817,7 +3823,9 @@ try {
         return '\n\n'.join(out)
 
     def t_status(self, a):
+        observer_mode = getattr(self.cfg, 'observer_socket', None) is not None
         lines = ['ansible-safe-mcp %s' % VERSION, 'project: %s' % self.cfg.project,
+                 'independent observation: ' + ('required (availability untested)' if observer_mode else 'off'),
                  'hosts: %d, approved playbook versions: %d, approved check versions: %d' % (
                      len(hosts_of(load_inventory(self.cfg))), self.approvals.count() - self.approvals.count('checks/'),
                      self.approvals.count('checks/'))]
@@ -3931,7 +3939,7 @@ TOOLS = [
                     'SSH fingerprint and accounts for approval before pinning the host key. Confirm in the Codex '
                     'chat card when enabled, or in the local dialog otherwise. On Linux, adding also gives the look '
                     'account docker ps/logs/inspect and journalctl through sudo, nothing else; setup does that for a '
-                    'host added earlier. Rename and remove ask nothing; they grant no access.',
+                    'host added earlier. Observer mode allows only list and test.',
      'inputSchema': {'type': 'object', 'properties': {
          'action': S('list (default), add, test, setup, rename or remove',
                      enum=['list', 'add', 'test', 'setup', 'rename', 'remove']),
@@ -3956,9 +3964,9 @@ TOOLS = [
      'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False,
                      'openWorldHint': True}},
     {'name': 'look', 'title': 'Look',
-     'description': 'Read state on hosts. Built-in reads need no confirmation. A custom check may need approval. '
+     'description': 'Read state on hosts. Observer mode permits built-in reads only. A custom check may need approval. '
                     'Give one of: read= a shipped read; command= any read-only shell command '
-                    '(it runs as the look account, which cannot change the system); check= a script from the '
+                    '(the look account can have administrative rights); check= a script from the '
                     'project\'s checks/<kind>/ (runs as root where the kind needs it; the user approves each script '
                     'version locally or one run in a Codex chat card). Output is masked (secrets, keys, UUIDs, serials).'
                     + UNTRUSTED,

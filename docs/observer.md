@@ -6,6 +6,13 @@ the usual confirmation flow. Empty, unreachable or refusing endpoints stop obser
 covers single-target apply and hands, including saved approvals. It does not govern standalone Ansible,
 other clients without the setting, or changes made outside MCP.
 
+When configured, the server restricts look to shipped reads and hosts to list and test.
+It rejects commands and project check scripts before host selection or approval, including
+previously approved scripts. Check the required readings before enabling this mode. Preserve
+an independent owner recovery path. The status tool reports whether observation is required,
+without probing the socket. Review the installed reads, trusted plan code, backup access and
+credential isolation separately. These restrictions do not isolate the controller process.
+
 The owner supplies the observer. Protect the launcher, installed server, collection, socket directory,
 observer and policy against writes by the executor. Use an isolated account for observation, authenticate
 the connecting local process and restrict who can use the change credentials. The digest below correlates

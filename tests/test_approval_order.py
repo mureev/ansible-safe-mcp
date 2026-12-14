@@ -652,6 +652,49 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertNotIn("synthetic-secret", message)
         self.assertEqual(asm.host_approval_message("Add fixture?", "", "bad fingerprint"), "")
 
+    def test_local_check_approval_tracks_exact_inventory_and_inputs(self):
+        self.inventory["web"].update(asm_change_user="admin")
+        self.inventory["other"] = self.inventory["web"].copy()
+        self.server._resolve = Mock(return_value=["web"])
+        saved = {}
+        cache = self.server.approvals
+        cache.add.side_effect = lambda key, rel, targets, how: saved.update({key: (rel, targets)})
+        cache.approved.side_effect = lambda key, rel, targets: saved.get(key) == (rel, targets)
+        with patch.object(asm, "load_check", return_value=("true", "# lib")) as source, \
+                patch.object(asm, "ask", return_value=(True, "local")) as ask:
+            def prepare():
+                return self.server._prepare_checks("group", "sample")
+            prepare()
+            self.assertEqual(list(saved.values()), [("checks/linux/sample.sh", ["web"])])
+            self.assertIn("web", ask.call_args.args[2])
+            prepare()
+            self.assertEqual(ask.call_count, 1)
+            self.server._resolve.return_value = ["other"]
+            prepare()
+            self.server._resolve.return_value = ["other", "web"]
+            prepare()
+            self.server._resolve.return_value.reverse()
+            prepare()
+            self.assertEqual(ask.call_count, 3)
+            self.inventory["web"]["asm_change_user"] = "different"
+            prepare()
+            source.return_value = ("true", "# edited")
+            prepare()
+            self.assertEqual(ask.call_count, 5)
+            with patch.object(asm, "check_runner", return_value="different runner"):
+                prepare()
+                self.assertEqual(ask.call_count, 6)
+            prepared = prepare()
+            with patch.object(asm, "hosts_of", return_value={}):
+                with self.assertRaisesRegex(asm.ToolError, "host scope changed"):
+                    self.server._run_checks("group", "sample", 30, prepared)
+            source.return_value = ("false", "# edited")
+            with self.assertRaisesRegex(asm.ToolError, "script changed"):
+                self.server._run_checks("group", "sample", 30, prepared)
+            self.server.cfg.observer_socket = "/example/observer"
+            with self.assertRaisesRegex(asm.ToolError, "observer"):
+                self.server._run_checks("group", "sample", 30, prepared)
+
     def test_chat_check_uses_reviewed_bytes_on_one_host_and_never_caches(self):
         name, code, library = "reviewed", "printf fixture", "# library"
         self.inventory["web"].update(asm_change_user="admin")

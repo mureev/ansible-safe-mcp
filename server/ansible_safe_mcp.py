@@ -1448,6 +1448,19 @@ def check_version(kind, name, script, lib):
     return h.hexdigest()
 
 
+def check_runner(kind):
+    return {'openwrt': 'sh -c "$(cat)"', 'macos': 'sudo -n /bin/bash -c "$(cat)"',
+            'routeros': 'routeros', 'windows': 'windows'}.get(kind, 'sudo -n bash -c "$(cat)"')
+
+
+def check_grant(project, rel, version, hosts, inventory, execution):
+    # The content version is also used by owner policies. Keep that identity
+    # stable and use a separate key for reusable local approvals.
+    records = [approval_scope.digest(project, rel, version, h, inventory[h]) for h in sorted(hosts)]
+    body = json.dumps(['check-targets-v1', execution, records], separators=(',', ':'))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def routeros_string(s):
     s = re.sub(r'[\\"$?]', lambda m: '\\' + m.group(0), str(s))
     return '"%s"' % s.replace('\r\n', '\\n').replace('\n', '\\n').replace('\t', '\\t')
@@ -2400,15 +2413,17 @@ class Server:
             force_chat = bool(fresh and kind == 'linux' and any(
                 approval_scope.digest(self.cfg.project, rel, v, h, hs[h]) in fresh for h in hosts))
             approved_in_chat = False
-            if force_chat or not self.approvals.approved(v, rel, ['*']):
-                who = {'routeros': 'the read-only router account', 'windows': 'the PC\'s administrator account',
-                       'openwrt': 'root'}.get(kind, 'root (sudo)')
-                scope = ('This approval covers this run only; the next check asks again.' if getattr(self.cfg, 'approver', None) else
-                         'Once approved, this version runs on any %s host without asking; editing the script asks '
-                         'again.' % kind)
-                text = ('Run the check %s on %s hosts, as %s?\n\nversion %s\n%s Checks are meant to only read.\n\n%s'
-                        % (rel, kind, who, v[:12], scope, (lib + script)[-1800:]))
-                ok, how = ask(self.cfg, 'Run check %s on %s hosts?' % (name, kind), text,
+            hosts = sorted(hosts)
+            who = {'routeros': 'the router look account', 'windows': 'the Windows look account (administrator)',
+                   'openwrt': 'the device change account (typically root)'}.get(kind, 'root (sudo)')
+            grant = check_grant(self.cfg.project, rel, v, hosts, hs, check_runner(kind))
+            if force_chat or not self.approvals.approved(grant, rel, hosts):
+                scope = ('This approval covers this run only.' if getattr(self.cfg, 'approver', None) else
+                         'Reuse only for this project, version, target set and inventory records.')
+                text = ('Run the check %s as %s on %s?\n\nversion %s, scope %s\n%s '
+                        'Checks are meant to only read.\n\n%s'
+                        % (rel, who, ', '.join(hosts), v[:12], grant[:12], scope, (lib + script)[-1800:]))
+                ok, how = ask(self.cfg, 'Run check %s on %d %s host(s)?' % (name, len(hosts), kind), text,
                               chat_message=check_message(name, ', '.join(hosts), who))
                 asked_in_chat = asked_in_chat or getattr(self.cfg, 'ask_in_chat', None) is not None
                 approved_in_chat = how == 'chat'
@@ -2416,7 +2431,7 @@ class Server:
                     ok, how = False, 'request cancelled'
                 if ok and how not in ('chat', 'approver'):
                     if not add_approval_unless_cancelled(
-                            self.approvals, getattr(self.cfg, 'request_id', None), v, rel, ['*'], how):
+                            self.approvals, getattr(self.cfg, 'request_id', None), grant, rel, hosts, how):
                         ok, how = False, 'request cancelled'
                 result = ('approved once in chat' if how == 'chat' else 'approved for this run' if how == 'approver'
                           else 'approved' if ok else approval_stop(how))
@@ -2433,7 +2448,9 @@ class Server:
         hs, targets, per, runnable, _ = prepared
         if not targets:
             return 'No hosts matched %r (jump hosts are not checked).' % pattern
-        if runnable and getattr(self.cfg, 'ask_in_chat', None) is not None:
+        if runnable:
+            if observation_required(self.cfg):
+                raise ToolError('observer mode allows only built-in reads')
             current = hosts_of(load_inventory(self.cfg))
             if any(current.get(host) != hs[host] for host in runnable):
                 raise ToolError('the check host scope changed after approval; nothing ran')
@@ -2479,8 +2496,7 @@ class Server:
                     rc, body = windows.win_exec(hv, hv['asm_look_user'], kh, (lib + '\n' + script) if lib else script,
                                                 key=hv.get('asm_look_key'), timeout=timeout)
                 else:
-                    runner = {'openwrt': 'sh -c "$(cat)"', 'macos': 'sudo -n /bin/bash -c "$(cat)"'}.get(
-                        kind, 'sudo -n bash -c "$(cat)"')
+                    runner = check_runner(kind)
                     rc, body = routeros.ssh_exec(hv, hv['asm_change_user'], kh, runner, key=hv.get('asm_change_key'),
                                                  timeout=timeout, stdin=(lib + '\n' + script) if lib else script)
             except Exception as e:  # one host's failure must not hide the others
@@ -4403,7 +4419,7 @@ TOOLS = [
                     'Give one of: read= a shipped read; command= any read-only shell command '
                     '(the look account can have administrative rights); check= a script from the '
                     'project\'s checks/<kind>/ (runs as root where the kind needs it; the user approves each script '
-                    'version locally or one run in a Codex chat card). Output is masked (secrets, keys, UUIDs, serials).'
+                    'version and target set locally or one run in a Codex chat card). Output is masked (secrets, keys, UUIDs, serials).'
                     + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern, e.g. web-1, home or web:&prod'),

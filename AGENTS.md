@@ -126,9 +126,10 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 `playbook action=write path=checks/linux/firewall.sh`, run them with `look hosts=web check=firewall`.
 
 - They run as **root** on Linux, macOS and Synology (`sudo -n bash`, script on stdin), as the device's account on
-  OpenWrt, as the read-only account on RouterOS and as the administrator on Windows. So each **script version** is
-  eligible for a saved local approval, like a playbook version. A Codex card approves one operation. Keep them
-  to reading.
+  OpenWrt, as the read-only account on RouterOS and as the administrator on Windows. So a saved local approval covers the exact project, script
+  and library version, execution role and selected inventory records for that platform. Earlier platform-wide
+  approvals must be renewed. A Codex card approves one operation. Observer mode disables project checks.
+  Keep checks read-only. The controller cannot enforce that inside a privileged script.
 - RouterOS checks are blocks, one SSH exec each: `## title` starts a block (each command runs under `:do ...
   on-error`, so a missing menu fails only its block), `## title [raw]` sends one command as it is (an export must be
   one), `## title [tail=N]` keeps the last N lines, `#> label` names the next command.

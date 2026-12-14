@@ -65,6 +65,16 @@ A host receipt alone cannot establish that the consumer passed.
 After approval, preflight and host locking, before arming, the controller sends one prepare request.
 After the change, a fresh login and the ordinary checks, the controller sends a verify request before
 confirmation. Linux uses the matching collection action plugin. Other platforms use the server.
+For observed Linux jobs only, the server runs arm and the change without the observer
+environment. The arm task requires a live timer and matching ID before work. A clean
+exit and a successful target task beyond fact gathering are required before the
+server rechecks the approved version and launches a separate one-action confirmation
+play. This process inherits the locks and receives the observation scope without
+the change parameters or tag filters. A failed launch can leave the host timer armed.
+Check host state and the consumer before retrying. Confirmation output is in confirm.log.
+Separate interpreters do not isolate processes under the same account. Protect the
+job directory and authenticate the specific verification worker independently.
+
 Each request opens a new connection, sends a single JSON line and shuts down the write side.
 Wait for request EOF before replying. Reject trailing data, oversized or incomplete requests.
 

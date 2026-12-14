@@ -70,6 +70,19 @@ class Observation(unittest.TestCase):
         self.assertTrue(result['failed'])
         self.assertFalse(result['confirmed'])
 
+    def test_wrong_device_receipt_cannot_inherit_requested_id(self):
+        for receipt in ({}, dict(id='other'), dict(id='job', reverted=True), dict(id='job', confirmed=False)):
+            action = ActionModule.__new__(ActionModule)
+            action._task = SimpleNamespace(args=dict(id='job', require_observer=True), check_mode=False)
+            action._connection = Mock()
+            action._module = Mock(side_effect=[dict(state='armed', id='job'), {}, dict(state='confirmed', **receipt)])
+            with patch.object(ActionBase, 'run', return_value={}), patch.dict(
+                    os.environ, ASM_OBSERVATION=json.dumps([self.endpoint, self.scope])), patch.object(
+                    observer, 'request', return_value=True):
+                result = action.run(task_vars=dict(inventory_hostname='web'))
+            self.assertTrue(result['failed'])
+            self.assertFalse(result['confirmed'])
+
     def test_device_confirmation_boundary(self):
         for decision, host, outcome in ((True, 'web', 'confirm'), (False, 'web', 'revert'),
                                         (True, 'other', 'revert'), (None, 'web', 'revert')):
@@ -77,7 +90,7 @@ class Observation(unittest.TestCase):
             action._task = SimpleNamespace(args=dict(id='job', require_observer=True), check_mode=False)
             action._connection = Mock()
             action._module = Mock(side_effect=[dict(state='armed', id='job'), {},
-                                               dict(state='confirmed' if outcome == 'confirm' else 'reverted')])
+                                               dict(id='job', state='confirmed' if outcome == 'confirm' else 'reverted')])
             env = {} if decision is None else {'ASM_OBSERVATION': json.dumps([self.endpoint, self.scope])}
             with patch.object(ActionBase, 'run', return_value={}), patch.dict(os.environ, env, clear=True), \
                     patch.object(observer, 'request', return_value=decision) as request:

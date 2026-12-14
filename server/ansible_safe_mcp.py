@@ -364,6 +364,8 @@ def ansible_env(cfg, progress=None):
         'PYTHONDONTWRITEBYTECODE': '1',
     })
     env.pop('ASM_PROGRESS', None)
+    for name in ('ASM_OBSERVER_SOCKET', 'ASM_OBSERVATION', 'ASM_ROLLBACK_ORDERS'):
+        env.pop(name, None)
     if progress:
         env['ASM_PROGRESS'] = progress
     return env
@@ -409,6 +411,28 @@ def parse_json_output(out):
             except ValueError:
                 return None
     return None
+
+
+def observed_change(doc, job_id, host):
+    """Only a successful armed change with actual target work can reach a fresh verifier."""
+    tasks = (doc or {}).get('tasks', [])
+    if len(tasks) < 2 or tasks[0]['action'] != 'mureev.confirmed.arm':
+        return False
+    arm = tasks[0]['hosts'].get(host, {})
+    if (set(tasks[0]['hosts']) != {host} or arm.get('status') != 'changed' or arm.get('id') != job_id
+            or arm.get('state') != 'armed' or arm.get('armed') is not True or arm.get('timer_alive') is not True):
+        return False
+    work = False
+    for task in tasks[1:]:
+        if task['action'].startswith('mureev.confirmed.') or set(task['hosts']) - {host}:
+            return False
+        if host in task['hosts']:
+            status = task['hosts'][host].get('status')
+            if status not in ('ok', 'changed', 'skipped'):
+                return False
+            if status != 'skipped' and task['action'].split('.')[-1] not in ('gather_facts', 'setup'):
+                work = True
+    return work
 
 
 def run_playbook(cfg, playbook, varsfile, limit=None, check=False, timeout=600, extra=()):
@@ -2981,8 +3005,7 @@ class Server:
             with os.fdopen(os.open(ssh_wrapper, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), 'w') as f:
                 args = (sys.executable, os.path.join(HERE, 'guarded_ssh.py'), ssh_binary, job_id)
                 f.write('#!/bin/sh\nexec %s "$@"\n' % shlex.join(args))
-            with open(wrapper, 'w') as f:
-                f.write('\n'.join([
+            change = [
                     '- name: "safety net: arm"',
                     '  hosts: %s' % json.dumps(hosts_pat),
                     '  gather_facts: false',
@@ -2996,10 +3019,15 @@ class Server:
                     '        services: "{{ asm_snapshot[inventory_hostname].services }}"',
                     '        firewall: "{{ asm_snapshot[inventory_hostname].firewall }}"',
                     '        fence: true',
+                    '      register: asm_guard_receipt' if observation else '',
+                    ('      failed_when: asm_guard_receipt is failed or asm_guard_receipt.timer_alive is not true'
+                     ' or asm_guard_receipt.armed is not true or asm_guard_receipt.state != "armed"'
+                     ' or asm_guard_receipt.id != %s' % json.dumps(job_id)) if observation else '',
                     '- import_playbook: %s' % json.dumps(path),
                     '  vars:',
                     '    ansible_connection: ssh',
-                    '    ansible_ssh_executable: %s' % json.dumps(ssh_wrapper),
+                    '    ansible_ssh_executable: %s' % json.dumps(ssh_wrapper)]
+            confirmation = [
                     '- name: "safety net: confirm"',
                     '  hosts: %s' % json.dumps(hosts_pat),
                     '  gather_facts: false',
@@ -3012,19 +3040,40 @@ class Server:
                     '        id: %s' % json.dumps(job_id),
                     '        checks: %s' % yaml_val(checks),
                     '        require_observer: true' if observation else '',
-                    '']))
+                    '']
+            with open(wrapper, 'w') as f:
+                f.write('\n'.join(change + ([''] if observation else confirmation)))
             progress = os.path.join(jd, 'progress.log')
             cmd = [self.cfg.playbook_bin, wrapper, '-e', '@' + vf, '--limit', hosts_pat] + list(
                 self._load_job(job_id).get('tags') or [])
             env = ansible_env(self.cfg, progress)
-            if observation:
-                env['ASM_OBSERVATION'] = json.dumps(observation)
             with open(os.path.join(jd, 'stdout.log'), 'w') as stdout, open(os.path.join(jd, 'stderr.log'), 'w') as stderr:
                 proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=env,
                                         pass_fds=tuple(locks.fds),
                                         stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
             # The server still owns the job while it reads the result and handles a failed apply.
-            self._finish(job_id, proc)
+            if not observation:
+                self._finish(job_id, proc)
+                return
+            proc.wait()
+            with open(os.path.join(jd, 'stdout.log')) as f:
+                change_doc = parse_json_output(f.read())
+            if proc.returncode or not observed_change(change_doc, job_id, targets[0]):
+                self._finish(job_id, proc, observed_tasks=(change_doc or {}).get('tasks', []))
+                return
+            verify_version()
+            # New interpreter, one generated action, no user tags or change parameters.
+            final = os.path.join(jd, 'confirm.yml')
+            final_vars = os.path.join(jd, 'confirm-vars.yml')
+            with open(final, 'x') as f:
+                f.write('\n'.join(confirmation))
+            write_vars(final_vars, 'change')
+            cmd = [self.cfg.playbook_bin, final, '-e', '@' + final_vars, '--limit', hosts_pat]
+            env = dict(ansible_env(self.cfg, progress), ASM_OBSERVATION=json.dumps(observation))
+            with open(os.path.join(jd, 'confirm.log'), 'x') as stdout, open(os.path.join(jd, 'stderr.log'), 'a') as stderr:
+                verifier = subprocess.Popen(cmd, cwd=jd, env=env, pass_fds=tuple(locks.fds),
+                                            stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
+            self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True)
         except Exception as e:
             self._set(job_id, status='failed', error='%s: %s' % (type(e).__name__, e))
         finally:
@@ -3532,12 +3581,23 @@ class Server:
             self._save_job(job)
         return job
 
-    def _finish(self, job_id, proc):
+    def _finish(self, job_id, proc, *, observed_tasks=None, verifying=False):
         proc.wait()
         jd = os.path.join(self.cfg.jobs, job_id)
         job = self._load_job(job_id)
-        with open(os.path.join(jd, 'stdout.log')) as f:
+        with open(os.path.join(jd, 'confirm.log' if verifying else 'stdout.log')) as f:
             doc = parse_json_output(f.read())
+        missing_report = doc is None
+        if observed_tasks is not None:
+            tasks = [task for task in observed_tasks if not task['action'].endswith('confirmed.confirm')]
+            if not job.get('observer_plan'):
+                raise ToolError('missing observer plan after guarded work, inspect host before retry')
+            if verifying:
+                receipts = (doc or {}).get('tasks', [])
+                if (len(receipts) == 1 and receipts[0]['action'] == 'mureev.confirmed.confirm'
+                        and set(receipts[0]['hosts']) == set(job['targets'])):
+                    tasks.extend(receipts)
+            doc = {'tasks': tasks}
         results = {}
         for t in job['targets']:
             results[t] = {'outcome': 'unknown', 'changed': 0}
@@ -3551,12 +3611,13 @@ class Server:
                         r['outcome'] = 'armed'
                         r['deadline'] = e.get('deadline_iso')
                     else:
-                        r['outcome'] = 'not-armed'
+                        r['outcome'] = 'unknown' if e.get('armed') or e.get('state') == 'armed' else 'not-armed'
                         r['detail'] = e.get('msg')
                 elif act.endswith('confirmed.confirm'):
                     if (job.get('observer_plan') and (e.get('state') == 'confirmed' or
                             e.get('status') in ('changed', 'ok')) and
-                            (e.get('confirmed') is not True or e.get('id') != job_id or
+                            (proc.returncode != 0 or e.get('state') != 'confirmed' or e.get('reverted') or
+                             e.get('confirmed') is not True or e.get('id') != job_id or
                              e.get('observer_plan') != job['observer_plan'])):
                         r.update(outcome='unverified', detail='missing independent confirmation receipt')
                     elif e.get('status') in ('changed', 'ok') and e.get('confirmed', True):
@@ -3634,7 +3695,7 @@ class Server:
         job['rc'] = proc.returncode
         job['finished'] = time.time()
         job['results'] = results
-        if doc is None:
+        if missing_report:
             with open(os.path.join(jd, 'stderr.log')) as f:
                 job['error'] = f.read()[-3000:]
         self._save_job(job)

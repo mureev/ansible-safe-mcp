@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shlex
+import shutil
 import sys
 import tempfile
 import threading
@@ -25,6 +26,8 @@ class ApprovalOrderTest(unittest.TestCase):
 
     def setUp(self):
         self.real_version_hash = asm.version_hash
+        self.real_popen = asm.subprocess.Popen
+        self.real_env = asm.ansible_env
         project = self.context(tempfile.TemporaryDirectory())
         self.server = asm.Server.__new__(asm.Server)
         self.server.cfg = SimpleNamespace(project=project, jobs=project, state=project, playbook_bin="test-ansible",
@@ -67,23 +70,123 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertEqual(kwargs["pass_fds"], tuple(next(iter(self.server.host_locks.values())).fds))
         self.order.append("run")
         wrapper = Path(cmd[1]).read_text()
-        self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))
-        self.assertIn("mureev.confirmed.confirm", wrapper)
-        self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
         plays = asm.yaml.load(wrapper, Loader=asm.lint.Loader)
-        self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.arm"]["fence"])
-        self.assertEqual(plays[1]["vars"]["ansible_connection"], "ssh")
-        self.assertTrue(Path(plays[1]["vars"]["ansible_ssh_executable"]).is_file())
-        self.assertNotIn("ansible_ssh_executable", plays[2]["vars"])
+        if "ASM_OBSERVATION" in kwargs["env"]:
+            self.assertEqual(len(plays), 1)
+            self.assertNotIn("--tags", cmd)
+            self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
+            self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.confirm"]["require_observer"])
+        else:
+            self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))
+            self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.arm"]["fence"])
+            self.assertEqual(plays[1]["vars"]["ansible_connection"], "ssh")
+            self.assertTrue(Path(plays[1]["vars"]["ansible_ssh_executable"]).is_file())
+            if getattr(self.server.cfg, "observer_socket", None):
+                self.assertEqual(len(plays), 2)
+                self.assertIn("timer_alive", plays[0]["tasks"][0]["failed_when"])
+                job = Path(cmd[1]).parent.name
+                kwargs["stdout"].write("ASM_JSON:" + json.dumps(self.change_doc(job)))
+            else:
+                self.assertIn("mureev.confirmed.confirm", wrapper)
+                self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
+                self.assertNotIn("ansible_ssh_executable", plays[2]["vars"])
         # The real subprocess owns duplicates of these handles.
         kwargs["stdout"].close()
         kwargs["stderr"].close()
-        return SimpleNamespace(pid=123)
+        return Mock(pid=123, returncode=0)
+
+    @staticmethod
+    def change_doc(job):
+        arm = dict(status="changed", armed=True, state="armed", timer_alive=True, id=job)
+        return {"tasks": [dict(action="mureev.confirmed.arm", hosts={"web": arm}),
+                          dict(action="copy", hosts={"web": {"status": "changed"}})]}
+
+    def test_observed_requires_successful_target_work(self):
+        for status in ("ignored", "failed", "unreachable", "skipped"):
+            doc = self.change_doc("job")
+            doc["tasks"][1]["hosts"]["web"]["status"] = status
+            self.assertFalse(asm.observed_change(doc, "job", "web"))
+        for key in ("armed", "timer_alive", "state", "id"):
+            doc = self.change_doc("job")
+            doc["tasks"][0]["hosts"]["web"][key] = False
+            self.assertFalse(asm.observed_change(doc, "job", "web"))
+        for action in ("mureev.confirmed.confirm", "gather_facts", "ansible.builtin.setup"):
+            doc = self.change_doc("job")
+            doc["tasks"][1]["action"] = action
+            self.assertFalse(asm.observed_change(doc, "job", "web"))
 
     def run_flow(self):
         self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
                                 ["ssh"], [], [], "approved", self.inventory,
                                 "Publish a config", self.ready)
+
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "requires Ansible")
+    def test_split_interpreters_with_real_callback(self):
+        self.split_interpreters(True)
+
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "requires Ansible")
+    def test_missing_timer_stops_before_change(self):
+        self.split_interpreters(False)
+
+    def split_interpreters(self, alive):
+        # Only synthetic controller actions, no remote modules or connections.
+        cfg = self.server.cfg
+        root = Path(cfg.project)
+        cfg.observer_socket = "/example/observer"
+        cfg.playbook_bin = shutil.which("ansible-playbook")
+        cfg.inventory = str(root / "inventory")
+        Path(cfg.inventory).write_text("web ansible_connection=local asm_change_user=fixture\n")
+        cfg.ansible_cfg = str(root / "ansible.cfg")
+        callbacks = Path(asm.__file__).parent / "plugins/callback"
+        Path(cfg.ansible_cfg).write_text(f"[defaults]\ncallback_plugins={callbacks}\ncollections_path={root}/collections\n")
+        plugins = root / "collections/ansible_collections/mureev/confirmed/plugins"
+        for folder in ("action", "modules"):
+            (plugins / folder).mkdir(parents=True)
+        for action, result in (
+                ("arm", f"dict(changed=True, armed=True, state='armed', timer_alive={alive}, id=self._task.args['id'])"),
+                ("confirm", "dict(changed=True, confirmed=True, state='confirmed', id=self._task.args['id'], "
+                 "observer_plan=json.loads(os.environ['ASM_OBSERVATION'])[1]['plan'])")):
+            (plugins / "modules" / (action + ".py")).touch()
+            (plugins / "action" / (action + ".py")).write_text(
+                "import os,json\nfrom ansible.plugins.action import ActionBase\n"
+                "class ActionModule(ActionBase):\n"
+                "    _requires_connection = False\n"
+                "    def run(self, tmp=None, task_vars=None):\n"
+                "        return " + result + "\n")
+        play = root / "work.yml"
+        play.write_text("""- hosts: web
+  gather_facts: false
+  tasks:
+    - ansible.builtin.assert:
+        that:
+          - lookup('env', 'ASM_OBSERVATION') == ''
+          - lookup('env', 'ASM_OBSERVER_SOCKET') == ''
+          - lookup('env', 'ASM_ROLLBACK_ORDERS') == ''
+      tags: [web]
+""")
+        self.launch.side_effect = self.real_popen
+        asm.ansible_env.side_effect = self.real_env
+        job = self.server._load_job.return_value
+        job.update(targets=["web"])
+        self.server._set.side_effect = lambda _, **kw: job.update(kw)
+        self.server._save_job = Mock()
+        self.server._finish.side_effect = asm.Server._finish.__get__(self.server)
+        with patch.object(asm.observer, "request", return_value=True), patch.dict(
+                os.environ, ASM_OBSERVER_SOCKET="outer", ASM_OBSERVATION="outer", ASM_ROLLBACK_ORDERS="outer"), \
+                patch.object(asm, "run_playbook", return_value=(None, "", 1)):
+            self.server._apply_flow("test-job", str(play), "playbooks/test.yml", {}, ["web"], 60,
+                                    ["ssh"], [], [], "approved", self.inventory,
+                                    "Publish a config", self.ready)
+        if not alive:
+            self.assertEqual(self.launch.call_count, 1, job)
+            self.assertEqual(job["results"]["web"]["outcome"], "unknown")
+            self.assertNotEqual(job["rc"], 0)
+            doc = asm.parse_json_output((root / "test-job/stdout.log").read_text())
+            self.assertEqual([task["action"] for task in doc["tasks"]], ["mureev.confirmed.arm"])
+            return
+        self.assertEqual(self.launch.call_count, 2, job)
+        self.assertEqual(job["results"]["web"]["outcome"], "confirmed", job)
+        self.assertEqual(job["rc"], 0)
 
     def test_receipt_requires_one_matching_job_and_successful_exit(self):
         for state in ("armed", "confirmed", "reverted"):
@@ -371,7 +474,7 @@ class ApprovalOrderTest(unittest.TestCase):
                 units.add(unit)
         self.assertEqual(len(units), 2)
         self.assertEqual(request.call_count, 2)
-        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.launch.call_count, 4)
 
     def test_observer_unavailable_before_arm(self):
         self.server.cfg.observer_socket = ""
@@ -386,6 +489,8 @@ class ApprovalOrderTest(unittest.TestCase):
         endpoint, scope, phase = request.call_args.args
         self.assertEqual(phase, "prepare")
         self.assertEqual(scope["host"], "web")
+        self.assertEqual(self.launch.call_count, 2, self.server._set.call_args)
+        self.assertNotIn("ASM_OBSERVATION", self.launch.call_args_list[0].kwargs["env"])
         self.assertEqual(json.loads(self.launch.call_args.kwargs["env"]["ASM_OBSERVATION"]), [endpoint, scope])
         self.assertIn("require_observer: true", Path(self.launch.call_args.args[0][1]).read_text())
 
@@ -754,15 +859,30 @@ class ApprovalOrderTest(unittest.TestCase):
             saved = self.server._save_job.call_args.args[0]
             self.assertEqual(saved["results"]["web"]["outcome"], "unverified")
 
+    def test_missing_phase_report_keeps_diagnostic(self):
+        self.server._save_job = Mock()
+        jd = Path(self.server.cfg.jobs, "test-job")
+        (jd / "stderr.log").write_text("missing report")
+        for verifying in (False, True):
+            self.server._load_job.return_value = {"targets": ["web"], "observer_plan": "bound"}
+            (jd / ("confirm.log" if verifying else "stdout.log")).write_text("")
+            asm.Server._finish(self.server, "test-job", Mock(returncode=1), observed_tasks=[], verifying=verifying)
+            self.assertEqual(self.server._save_job.call_args.args[0]["error"], "missing report")
+
     def test_confirmation_requires_matching_observer_plan(self):
         self.server._save_job = Mock()
         self.server._load_job.return_value = {"targets": ["web"], "observer_plan": "bound"}
-        for receipt, expected in ((None, "unverified"), ("other", "unverified"), ("bound", "confirmed")):
-            entry = dict(status="changed", confirmed=True, id="test-job", observer_plan=receipt)
+        for receipt, rc, state, expected in ((None, 0, "confirmed", "unverified"),
+                                             ("other", 0, "confirmed", "unverified"),
+                                             ("bound", 1, "confirmed", "unverified"),
+                                             ("bound", 0, "reverted", "unverified"),
+                                             ("bound", 0, "confirmed", "confirmed")):
+            entry = dict(status="changed", confirmed=True, id="test-job", state=state, observer_plan=receipt)
             task = dict(action="mureev.confirmed.confirm", hosts={"web": entry})
-            log = Path(self.server.cfg.jobs) / "test-job" / "stdout.log"
+            log = Path(self.server.cfg.jobs) / "test-job" / "confirm.log"
             log.write_text("ASM_JSON:" + json.dumps(dict(tasks=[task])))
-            asm.Server._finish(self.server, "test-job", Mock(returncode=0))
+            asm.Server._finish(self.server, "test-job", Mock(returncode=rc),
+                               observed_tasks=self.change_doc("test-job")["tasks"], verifying=True)
             saved = self.server._save_job.call_args.args[0]
             self.assertEqual(saved["results"]["web"]["outcome"], expected)
 

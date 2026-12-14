@@ -144,6 +144,12 @@ class ActionModule(ActionBase):
             return result
 
         r = self._module('mureev.confirmed.confirm', {'id': st.get('id'), 'state_dir': sd}, task_vars)
+        if args.get('require_observer') and r.get('state') == 'confirmed' and (
+                r.get('failed') or r.get('reverted') or r.get('confirmed', True) is not True
+                or not want or r.get('id') != want):
+            result.update(failed=True, confirmed=False, state='confirmed',
+                          msg='host reported confirmation without a matching receipt')
+            return result
         if r.get('failed') or r.get('state') != 'confirmed':
             result.update(failed=True, confirmed=False, msg='NOT CONFIRMED: %s' %
                           (r.get('msg') or 'the host did not confirm the armed job'))

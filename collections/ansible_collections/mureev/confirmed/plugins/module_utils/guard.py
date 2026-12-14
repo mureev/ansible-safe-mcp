@@ -92,7 +92,8 @@ schedule() {
   elif [ "$(backend)" = systemd ]; then
     systemctl stop "$UNIT.timer" "$UNIT.service" 2>/dev/null
     systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null
-    systemd-run --quiet --unit="$UNIT" --on-active="$secs" \
+    # Avoid inheriting a coalescing interval longer than the rollback window.
+    systemd-run --quiet --unit="$UNIT" --timer-property=AccuracySec=1s --on-active="$secs" \
       --description="ansible-confirmed: revert an unconfirmed change" /bin/sh "$D/guard.sh" revert timeout "$timer_id" 9>&- || return 1
     systemctl is-active --quiet "$UNIT.timer"
   else

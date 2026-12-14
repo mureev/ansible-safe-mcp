@@ -45,6 +45,23 @@ now() {
 
 
 class GuardTransitions(unittest.TestCase):
+    def test_systemd_schedule_sets_explicit_timer_accuracy(self):
+        body = guard.GUARD_SH.split("\nschedule() {", 1)[1].split("\n}", 1)[0]
+        script = """
+backend() { echo systemd; }
+systemctl() { return 0; }
+fake_run() { printf '%s\\n' "$@"; return "$RESULT"; }
+UNIT=sample
+schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 example"
+        for code in (0, 1):
+            result = subprocess.run(["sh", "-c", script], env=dict(os.environ, RESULT=str(code)),
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, code, result.stderr)
+            args = result.stdout.splitlines()
+            self.assertIn("--timer-property=AccuracySec=1s", args)
+            self.assertIn("--on-active=30", args)
+            self.assertEqual(args[-3:], ["revert", "timeout", "example"])
+
     def test_plist_without_loaded_daemon_is_not_a_timer(self):
         body = guard.GUARD_SH.split("timer_alive() {", 1)[1].split("\n}", 1)[0]
         script = 'PLIST="$1"; backend() { echo launchd; }; launchctl() { return "$2_status"; }; timer_alive() {' + body

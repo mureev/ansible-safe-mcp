@@ -24,6 +24,10 @@ Under the exclusive lock, each observed apply checks retained job IDs before its
 remote dry run. Missing or unreadable records, active or interrupted jobs and unknown
 statuses stop admission across targets, including jobs outside the recent list.
 No PID or age assumption clears a record. This check also includes plan and check jobs.
+A completed apply needs exactly one confirmed result per requested target. Mixed,
+missing or extra outcomes require review, including a reported rollback. A failed
+apply needs the explicit pre-dispatch marker written by this version. Old failures
+without that marker require review even when the displayed text suggests no change.
 Wait for current work to finish. For abandoned jobs follow the reconciliation steps
 below. Preserve the job directory until emergency revert and status are no longer
 needed. Only then may the administrator archive that directory outside the jobs

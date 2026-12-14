@@ -1051,7 +1051,7 @@ class ApprovalOrderTest(unittest.TestCase):
         for index in range(16):
             directory = jobs / f"2222000{index:x}"
             directory.mkdir()
-            (directory / "job.json").write_text(json.dumps(dict(id=directory.name, status="done", started=index+2)))
+            (directory / "job.json").write_text(json.dumps(dict(id=directory.name, type="plan", targets=[], status="done", started=index+2)))
         with patch.object(asm.observer, "request", return_value=False) as request:
             for status in ("running", "interrupted", "preparing", "planning", "awaiting-approval", "unknown"):
                 body = json.dumps(dict(id=prior.name, status=status, started=1, targets=["other"]))
@@ -1072,15 +1072,44 @@ class ApprovalOrderTest(unittest.TestCase):
             self.run_flow()
             self.server._plan.assert_not_called()
             completed = prior / "saved.json"
-            completed.write_text(json.dumps(dict(id=prior.name, status="done")))
+            confirmed = {"outcome": "confirmed"}
+            completed.write_text(json.dumps(dict(id=prior.name, status="done", targets=["web"],
+                                                 results={"web": confirmed})))
             record.symlink_to(completed)
             self.run_flow()
             self.server._plan.assert_not_called()
             record.unlink()
-            for status in ("declined", "failed"):
-                record.write_text(json.dumps(dict(id=prior.name, status=status)))
+            for fields in (dict(status="declined"), dict(status="failed", dispatched=False, results={})):
+                record.write_text(json.dumps(dict(id=prior.name, **fields)))
                 asm.require_quiescent_history(jobs, "test-job")
             record.write_text(completed.read_text())
+            self.run_flow()
+            self.server._plan.assert_called_once()
+            request.assert_called_once()
+            self.launch.assert_not_called()
+
+    def test_done_is_not_a_complete_target_outcome(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        prior = Path(self.server.cfg.jobs) / "11110000"
+        prior.mkdir()
+        record = prior / "job.json"
+        confirmed = {"outcome": "confirmed"}
+        both = {"first": confirmed, "second": confirmed}
+        complete = dict(id=prior.name, status="done", targets=["first", "second"], results=both)
+        with patch.object(asm.observer, "request", return_value=False) as request:
+            for outcome in ("unknown", "armed", "unverified", "not-confirmed", "revert-failed", "reverted-now"):
+                record.write_text(json.dumps(dict(complete, results=dict(both, second={"outcome": outcome}))))
+                self.run_flow()
+                self.server._plan.assert_not_called()
+            for edit in (dict(results={}), dict(results={"first": confirmed}), dict(results=dict(both, extra=confirmed)),
+                         dict(targets=["first", "second", "second"]), dict(status="failed", results={}),
+                         dict(status="failed", results={}, dispatched=0), dict(type="other"),
+                         dict(type="plan"), dict(type="check"), dict(dispatched=False), dict(status="declined")):
+                record.write_text(json.dumps(dict(complete, **edit)))
+                self.run_flow()
+                self.server._plan.assert_not_called()
+            request.assert_not_called()
+            record.write_text(json.dumps(complete))
             self.run_flow()
             self.server._plan.assert_called_once()
             request.assert_called_once()
@@ -1112,6 +1141,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertEqual(failure["status"], "failed")
         self.assertIn("before guarded execution", failure["detail"])
         self.assertIn("dry run failed", failure["error"])
+        self.assertTrue(asm.resolved_record(failure))
 
     def test_changed_playbook_stops_before_dry_run(self):
         with patch.object(asm, "version_hash", return_value="different"):

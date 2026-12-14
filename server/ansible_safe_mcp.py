@@ -1621,6 +1621,29 @@ def require_controller(cfg):
         raise ToolError(MISSING_OBSERVER)
 
 
+def confirmed_targets(targets, results):
+    return (isinstance(targets, list) and bool(targets) and all(isinstance(t, str) and t for t in targets)
+            and len(targets) == len(set(targets)) and isinstance(results, dict) and set(targets) == set(results)
+            and all(isinstance(row, dict) and row.get('outcome') == 'confirmed' for row in results.values()))
+
+
+def resolved_record(record):
+    kind = record.get('type', 'apply')
+    status = record.get('status')
+    if kind in ('plan', 'check'):
+        return (status in ('done', 'failed') and record.get('targets') == []
+                and 'results' not in record and 'dispatched' not in record)
+    if kind != 'apply':
+        return False
+    if status == 'declined':
+        return 'results' not in record and 'dispatched' not in record
+    if status == 'failed':
+        # A legacy failure alone does not distinguish an exception after dispatch.
+        return record.get('dispatched') is False and record.get('results') == {}
+    return (status == 'done' and 'dispatched' not in record
+            and confirmed_targets(record.get('targets'), record.get('results')))
+
+
 def require_quiescent_history(jobs, current):
     """Check all retained job records under the exclusive admission lock, without updating them."""
     def unique_fields(pairs):
@@ -1645,7 +1668,7 @@ def require_quiescent_history(jobs, current):
                 raise ValueError()
         except (OSError, ValueError, RecursionError):
             raise ToolError('cannot verify prior job %s, preserve its records for administrator review' % name) from None
-        if record.get('status') not in ('done', 'declined', 'failed'):
+        if not resolved_record(record):
             raise ToolError('unresolved prior job %s, check workers and recovery before administrator review' % name)
 
 
@@ -1688,8 +1711,7 @@ class HostLocks:
                 os.close(fd)
 
     def settle(self, job_id, targets, results):
-        if not self.pending or not targets or set(results) != set(targets) or any(
-                result.get('outcome') != 'confirmed' for result in results.values()):
+        if not self.pending or not confirmed_targets(targets, results):
             return
         for path in self.pending:
             with open(path) as src:
@@ -3219,7 +3241,7 @@ class Server:
                           detail=UNKNOWN_APPLY + ' ' + error)
             else:
                 self._set(job_id, status='failed', finished=time.time(), error=error,
-                          detail='Stopped before guarded execution. ' + error, results={})
+                          detail='Stopped before guarded execution. ' + error, results={}, dispatched=False)
         finally:
             locks = self.host_locks.pop(job_id, None)
             if locks is not None:

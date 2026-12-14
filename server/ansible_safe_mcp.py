@@ -2591,6 +2591,9 @@ class Server:
                                 'Write them as ansible.builtin.raw commands.' % (
                                     {'macos': 'macOS', 'synology': 'Synology'}.get(kind, 'Windows'),
                                     ', '.join(map(str, other[:8]))))
+        if kind == 'routeros' and getattr(self.cfg, 'observer_socket', None) is not None:
+            if any(re.search(r'\bmake-static\b', c, re.I) for _, c in routeros_commands(path)):
+                raise ToolError('Safe Mode may leave a static lease behind. Separate lease conversion and verify its inverse.')
         if kind == 'windows' and any('{{' in c or '{%' in c for _, c in routeros_commands(path)):
             raise ToolError('Windows playbooks run their raw commands as written (no templating): remove {{ }}')
         return window
@@ -3311,6 +3314,12 @@ class Server:
                                                                     for h, r in sorted(results.items()))))
 
     def _run_routeros(self, job_id, path, vf, targets, checks, window, observation=None):
+        def export(ok, text):
+            if not ok or re.search(r'(?im)^\s*#\s*error\b', text):
+                return None
+            normalized = routeros.normalize_export(text)
+            return normalized if any(line.startswith('/') for line in normalized.splitlines()) else None
+
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
 
@@ -3326,8 +3335,12 @@ class Server:
             lk, ck = hv.get('asm_look_key'), hv.get('asm_change_key')
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
             ok, before = routeros.run_command(hv, lu, kh, '/export terse', key=lk, timeout=120)
-            before = routeros.normalize_export(before) if ok else None
-            note('%s: export before %s' % (host, 'ok' if ok else 'FAILED'))
+            before = export(ok, before)
+            if before is None:
+                r.update(outcome='not-armed', detail='no usable baseline export before Safe Mode')
+                note('%s: export before FAILED' % host)
+                continue
+            note('%s: export before ok' % host)
             sess = routeros.SafeModeSession(routeros.ssh_base(hv, cu, kh, ck, tty=True))
             try:
                 sess.open()
@@ -3336,23 +3349,36 @@ class Server:
                 note('%s: %s' % (host, r['detail']))
                 continue
             note('%s: Safe Mode held' % host)
+            expires = time.monotonic() + window
             deadline = time.time() + window
             r['deadline'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(deadline))
             stop = threading.Event()
 
-            def watchdog(sess=sess, stop=stop, host=host):
-                while not stop.wait(1):
-                    if time.time() >= deadline and sess.state == 'safe':
-                        note('%s: window over: Ctrl+D' % host)
-                        sess.revert()
-                        return
-            threading.Thread(target=watchdog, daemon=True).start()
+            console = threading.Lock()
+
+            def watchdog(sess=sess, stop=stop, host=host, expires=expires, console=console):
+                if not stop.wait(max(0, expires - time.monotonic())):
+                    with console:
+                        if sess.state == 'safe':
+                            sess.revert()
+                            note('%s: window over: Ctrl+D' % host)
+
+            timer = threading.Thread(target=watchdog, daemon=True)
+            timer.start()
+
+            def take_session():
+                # If the deadline won, wait for its undo before touching the console.
+                stop.set()
+                timer.join()
             doc, err, rc = run_playbook(self.cfg, path, vf, limit=host, timeout=window)
             failed = None
+            executed = False
             for task in (doc or {}).get('tasks', []):
                 e = task.get('hosts', {}).get(host)
                 if not e:
                     continue
+                if e.get('status') in ('changed', 'ok') and _short(task['action']) in ('raw', 'command'):
+                    executed = True
                 if e.get('status') == 'changed' or (task['action'].endswith('raw') and e.get('status') == 'ok'):
                     r['changed'] += 1
                 out = (e.get('stdout') or '') + (e.get('stderr') or '')
@@ -3361,15 +3387,24 @@ class Server:
                     break
             if doc is None and not failed:
                 failed = 'ansible did not finish: %s' % err[-400:]
-            try:
-                in_safe = sess.probe()
-            except Exception:
-                in_safe = False
+            if not failed and (rc != 0 or not executed):
+                failed = 'incomplete run: nonzero exit or no successful target command'
+            with console:
+                try:
+                    in_safe = sess.probe() if sess.state == 'safe' else None
+                except Exception:
+                    in_safe = None
+            expired = time.monotonic() >= expires
+            if expired or failed or not in_safe or sess.state != 'safe':
+                take_session()
             if sess.state == 'reverted':
                 r.update(outcome='reverted-now', detail='the window ran out before the change finished')
             elif not in_safe and sess.exited:
-                r.update(outcome='lost', detail='the Safe Mode session dropped: the router undoes the change by '
-                                                'itself (at once, or after its TCP timeout of up to ~9 minutes)')
+                r.update(outcome='lost', detail='Safe Mode session dropped. Verify export and runtime before retry.')
+            elif in_safe is None or expired:
+                if sess.state == 'safe':
+                    sess.revert()
+                r.update(outcome='unverified', detail='Safe Mode probe incomplete or expired. Verify rollback.')
             elif not in_safe:
                 r.update(outcome='unprotected', detail='the router left Safe Mode by itself (its history holds 100 '
                                                        'actions): the change is applied and was NOT protected')
@@ -3377,7 +3412,7 @@ class Server:
             elif failed:
                 sess.revert()
                 r.update(outcome='reverted-now', failed_task=failed.split(':', 1)[0],
-                         detail=failed + ' — undone (Ctrl+D)')
+                         detail=failed + ' — undo requested (Ctrl+D)')
             else:
                 fresh_ok, fresh = routeros.run_command(hv, lu, kh, '/system identity print', key=lk, timeout=30)
                 r['checks'] = [{'check': 'ssh', 'ok': fresh_ok, 'detail': 'fresh login as %s' % lu if fresh_ok
@@ -3391,17 +3426,22 @@ class Server:
                     bad = bad or not cok
                 if not bad and observation is not None:
                     bad = not observation_passed(observation, host, job_id, r)
-                if bad:
+                take_session()
+                if sess.state != 'safe':
+                    r.update(outcome='unverified', detail='Safe Mode ended during checks')
+                elif bad:
                     sess.revert()
-                    r.update(outcome='reverted-now', detail='a check failed after the change — undone (Ctrl+D)')
-                elif observation is not None and (time.time() >= deadline or sess.state != 'safe'):
+                    r.update(outcome='reverted-now', detail='a check failed after the change — undo requested (Ctrl+D)')
+                elif time.monotonic() >= expires:
                     sess.revert()
-                    r.update(outcome='not-confirmed', detail='observation exceeded the Safe Mode window')
+                    r.update(outcome='unverified', detail='Safe Mode window ended before commit')
                 else:
                     released = sess.commit()
-                    r.update(outcome='confirmed', released=released)
+                    timely = released and time.monotonic() < expires
+                    r.update(outcome='confirmed' if timely else 'unverified', released=released)
+                    if not timely:
+                        r['detail'] = 'Safe Mode release not acknowledged in time. Check live state before retry.'
             stop.set()
-            note('%s: %s' % (host, r['outcome']))
             restored = False
             if before is not None:
                 # an undo takes the router a moment: after a revert, wait (up to ~12 s) until the export settles
@@ -3409,18 +3449,22 @@ class Server:
                     if attempt:
                         time.sleep(2)
                     ok, after = routeros.run_command(hv, lu, kh, '/export terse', key=lk, timeout=120)
-                    if not ok or routeros.normalize_export(after) == before:
+                    after = export(ok, after)
+                    if after is None or after == before:
                         break
-                if ok and r['outcome'] in ('reverted-now', 'lost') and routeros.normalize_export(after) == before:
+                if r['outcome'] in ('reverted-now', 'lost') and after == before:
                     restored = True
-                    r['export_diff'] = '(identical to before: the router is back where it was)'
-                elif ok:
+                    r['export_diff'] = '(baseline export matched, runtime unverified)'
+                elif after is not None:
                     import difflib as _d
-                    diff = list(_d.unified_diff(before.splitlines(), routeros.normalize_export(after).splitlines(),
+                    diff = list(_d.unified_diff(before.splitlines(), after.splitlines(),
                                                 'before', 'after', lineterm='', n=0))
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
-            if observation is not None and r['outcome'] == 'reverted-now' and not restored:
-                r.update(outcome='not-confirmed', detail='undo requested, original export not verified')
+            if r['outcome'] == 'reverted-now' and not restored:
+                r.update(outcome='unverified', detail='undo requested, original export not verified')
+            if r['outcome'] == 'confirmed' and after is None:
+                r.update(outcome='unverified', detail='change released but no usable final export')
+            note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
@@ -3623,7 +3667,7 @@ class Server:
             'reverted-by-host': 'REVERTED BY THE HOST: the host reports the snapshot was restored',
             'revert-failed': 'RESTORE INCOMPLETE: the snapshot is retained. Retry with job(action="revert")',
             'not-armed': 'NOT ARMED: nothing was changed',
-            'lost': 'SESSION LOST: the router undoes the change by itself',
+            'lost': 'SESSION LOST: verify rollback and runtime before retrying',
             'unprotected': 'APPLIED, NOT PROTECTED: the router left Safe Mode on its own',
             'unverified': 'UNVERIFIED: change may be kept without observer proof. Inspect before retrying',
             'unknown': 'UNKNOWN: see the log',

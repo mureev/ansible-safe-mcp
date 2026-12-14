@@ -15,6 +15,15 @@ leaves the lock in place until the last inherited copy closes. This does not cov
 detached work without those descriptors, pending host timers, later acceptance checks or separate controllers.
 Reconcile those before retrying. Keep emergency revert available.
 
+RouterOS requires a readable terse export with configuration commands before
+Safe Mode, a successful target command and playbook exit, an acknowledged release
+and a readable final export. This also applies without an observer. Inspect the
+actual diff against the intended change. A matching export after undo covers only
+exported configuration. Verify runtime separately. An unverified release may have
+kept changes. Never repeat it blindly. In observer mode a literal `make-static`
+in the command preview stops the run because lease conversion can survive undo.
+This check cannot detect commands constructed at runtime or hidden in imports.
+
 When configured, the server disables hands and limits playbook to list, read and lint.
 Stage and review changes separately, including one-offs, then use apply. Protect the
 reviewed project from other writers. The server does not verify Git publication.

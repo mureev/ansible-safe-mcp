@@ -113,6 +113,94 @@ class ApprovalOrderTest(unittest.TestCase):
                 saved = self.server._save_job.call_args.args[0]
                 self.assertEqual(saved["results"]["web"]["outcome"], "reverted-now")
 
+    def test_observed_router_rejects_literal_lease_conversion(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        path = Path(self.server.cfg.project) / "fixture.yml"
+        path.write_text("- hosts: web\n  tasks:\n    - ansible.builtin.raw: /ip dhcp-server lease make-static 1\n")
+        with self.assertRaisesRegex(asm.ToolError, "static lease"):
+            self.server._run_window({}, path, "routeros")
+        path.write_text("- hosts: web\n  tasks:\n    - ansible.builtin.raw: /ip dhcp-server lease print\n")
+        self.assertEqual(self.server._run_window({}, path, "routeros"), 600)
+
+    def test_router_only_one_console_decision_across_deadline(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        for slow in ("commit", "check", "probe", "probe-error"):
+            session = Mock(state="safe")
+            session.exited = False
+            undone = threading.Event()
+            def probe():
+                if slow == "probe-error":
+                    raise TimeoutError()
+                if slow == "probe":
+                    if undone.wait(0.5):
+                        session.concurrent = True
+                return True
+            session.concurrent = False
+            session.probe.side_effect = probe
+            def undo():
+                session.state = "reverted"
+                undone.set()
+            def commit():
+                if slow == "commit":
+                    self.assertFalse(undone.wait(0.5))
+                return True
+            def command(*args, **kwargs):
+                if args[3] == "/system identity print" and slow == "check":
+                    self.assertTrue(undone.wait(2))
+                return True, "/system identity set name=fixture"
+            session.revert.side_effect = undo
+            session.commit.side_effect = commit
+            self.server._save_job = Mock()
+            with self.subTest(slow=slow), patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", side_effect=command), \
+                    patch.object(asm, "run_playbook", return_value=({"tasks": [
+                        {"action": "raw", "hosts": {"web": {"status": "ok"}}}]}, "", 0)):
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 0.3)
+                outcome = self.server._save_job.call_args.args[0]["results"]["web"]["outcome"]
+                self.assertFalse(session.concurrent)
+                self.assertIn(outcome, ("unverified", "reverted-now") if slow == "probe" else ("unverified",))
+                self.assertEqual(session.commit.call_count, int(slow == "commit"))
+                self.assertEqual(session.revert.call_count, int(slow != "commit"))
+
+    def test_router_evidence_before_and_after_safe_mode(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        baseline = (True, "/system identity set name=fixture")
+        drift = (True, "/system identity set name=other")
+        unavailable = (False, "timeout")
+        partial = (True, baseline[1] + "\n#error exporting /ip (timeout)")
+        done = {"tasks": [{"action": "ansible.builtin.raw", "hosts": {"web": {"status": "changed"}}}]}
+        for before, doc, rc, released, final, outcome in (
+                (unavailable, done, 0, True, baseline, "not-armed"),
+                (partial, done, 0, True, baseline, "not-armed"),
+                (baseline, done, 0, True, partial, "unverified"),
+                (baseline, done, 2, True, partial, "unverified"),
+                ((True, "# metadata only"), done, 0, True, baseline, "not-armed"),
+                (baseline, done, 2, True, baseline, "reverted-now"),
+                (baseline, {"tasks": []}, 0, True, drift, "unverified"),
+                (baseline, done, 2, True, unavailable, "unverified"),
+                (baseline, done, 0, False, drift, "unverified"),
+                (baseline, done, 0, True, unavailable, "unverified"),
+                (baseline, done, 0, True, drift, "confirmed")):
+            session = Mock(state="safe")
+            session.probe.return_value = True
+            session.commit.return_value = released
+            self.server._save_job = Mock()
+            with self.subTest(outcome=outcome, rc=rc), patch.object(asm.time, "sleep"), \
+                    patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", side_effect=[before] + [final]*8
+                                 if rc or not doc["tasks"] else [before, (True, "identity"), final]), \
+                    patch.object(asm, "run_playbook", return_value=(doc, "", rc)) as play:
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 60)
+                self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], outcome)
+                if outcome == "not-armed":
+                    play.assert_not_called()
+                    session.open.assert_not_called()
+                if rc or not doc["tasks"]:
+                    session.commit.assert_not_called()
+                    session.revert.assert_called_once()
+
     def test_router_observer_denial_prevents_commit(self):
         session = Mock(state="safe")
         session.probe.return_value = True
@@ -121,8 +209,9 @@ class ApprovalOrderTest(unittest.TestCase):
         scope = dict(job="test-job", host="web")
         with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
                 patch.object(asm.routeros, "ssh_base", return_value=[]), \
-                patch.object(asm.routeros, "run_command", return_value=(True, "unchanged")), \
-                patch.object(asm, "run_playbook", return_value=({"tasks": []}, "", 0)), \
+                patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=fixture")), \
+                patch.object(asm, "run_playbook", return_value=({"tasks": [
+                    {"action": "raw", "hosts": {"web": {"status": "ok"}}}]}, "", 0)), \
                 patch.object(asm.observer, "request", return_value=False) as request:
             self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 60,
                                       observation=("/example/observer", scope))

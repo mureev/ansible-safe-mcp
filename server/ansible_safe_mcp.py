@@ -2868,6 +2868,8 @@ class Server:
     def t_apply(self, a):
         """Start the guarded job. Chat approval resolves within the originating tool call."""
         require_controller(self.cfg)
+        if getattr(self.cfg, 'observer_socket', None) is not None and not a.get('plan_id'):
+            raise ToolError('observer mode requires plan_id from a reviewed plan')
         try:
             wait = max(0, min(int(a.get('wait_s', 55)), 70))
         except (ValueError, TypeError, OverflowError) as e:
@@ -3058,6 +3060,8 @@ class Server:
                 scope = dict(job=job_id, version=h, host=targets[0], kind=kind,
                              plan=approval_scope.plan_id(h, targets, params, window),
                              run=secrets.token_hex(32))
+                if job.get('reviewed_plan') != scope['plan']:
+                    raise ToolError('observer scope differs from the matched Plan ID')
                 if not observer.request(endpoint, scope, 'prepare'):
                     raise ToolError('independent observation unavailable or refused before arming')
                 observation = (endpoint, scope)
@@ -4417,7 +4421,7 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),
-         'plan_id': S('optional Plan ID from a reviewed plan. Stops before approval if the exact run differs'),
+         'plan_id': S('Plan ID from a reviewed plan. Required in observer mode. Stops before approval if the exact run differs'),
          'approval_limit': S('optional fixed Linux host set approved for sequential applies; limit must select one of them'),
          'why': S('optional reason for the change. Pass it to plan to show it alongside a compact chat card'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},

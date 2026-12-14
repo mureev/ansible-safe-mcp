@@ -38,6 +38,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.approvals = Mock()
         self.server.approvals.approved.return_value = False
         self.server._load_job = Mock(return_value={"kind": "linux", "tags": ["--tags", "web"]})
+        self.server._load_job.return_value["reviewed_plan"] = asm.approval_scope.plan_id("approved", ["web"], {}, 60)
         self.server._set = Mock()
         def finish(*args, **kwargs):
             cmd = self.launch.call_args.args[0]
@@ -480,6 +481,26 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertEqual(len(units), 2)
         self.assertEqual(request.call_count, 2)
         self.assertEqual(self.launch.call_count, 4)
+
+    def test_observer_requires_plan_before_staging_or_approval(self):
+        for endpoint in ("", "/example/observer"):
+            self.server.cfg.observer_socket = endpoint
+            with patch.object(asm, "scratch") as stage:
+                for args in ({}, {"plan_id": ""}, {"plan_id": None}):
+                    with self.assertRaisesRegex(asm.ToolError, "requires plan_id"):
+                        self.server.t_apply(args)
+                stage.assert_not_called()
+        self.server.approvals.approved.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_observer_rechecks_matched_plan_before_prepare(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        self.server._load_job.return_value["reviewed_plan"] = asm.approval_scope.plan_id("approved", ["web"], {}, 61)
+        with patch.object(asm.observer, "request") as request:
+            self.run_flow()
+        self.assertIn("matched Plan ID", self.server._set.call_args.kwargs["error"])
+        request.assert_not_called()
+        self.launch.assert_not_called()
 
     def test_observer_unavailable_before_arm(self):
         self.server.cfg.observer_socket = ""
@@ -975,6 +996,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.jobs_lock = threading.Lock()
         del self.server._load_job, self.server._set
         self.server._save_job(dict(id=jid, kind="linux", tags=["--tags", "web"], targets=["web"],
+                                   reviewed_plan=asm.approval_scope.plan_id("approved", ["web"], {}, 60),
                                    status="preparing", playbook="test.yml"))
         self.server.cfg.observer_socket = "/fixture"
         self.context(patch.object(asm.observer, "request", return_value=True))

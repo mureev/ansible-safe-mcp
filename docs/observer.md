@@ -6,6 +6,11 @@ the usual confirmation flow only in a state directory that has never been enroll
 covers single-target apply, including saved approvals. It does not govern standalone Ansible,
 clients with separate state, or changes made outside MCP.
 
+Pass the reviewed `planId` from `plan` as `plan_id` on every observed apply.
+Omission stops before staging, including for previously approved versions. The server
+recomputes the ID before approval and again before observer preparation. A caller
+can obtain a new plan, so the observer must independently pin the allowed ID.
+
 An observed apply takes an exclusive lock across targets before the guarded run.
 Ordinary applies take a shared lock, so they can still run on distinct hosts while
 no observed run holds it. Conflicts stop before arming. This requires all participating

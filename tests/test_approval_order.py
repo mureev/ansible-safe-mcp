@@ -169,6 +169,57 @@ class ApprovalOrderTest(unittest.TestCase):
             self.assertIn("playbooks/test.yml", self.server.t_playbook({}))
             self.assertIn("Lint:", self.server.t_playbook(dict(action="lint", path="playbooks/test.yml")))
 
+    def test_observed_entry_spelling_and_imports(self):
+        cfg = self.server.cfg
+        cfg.observer_socket = "/example/socket"
+        cfg.rollback_orders = {("web", "playbooks/example.yml"): ("first.service",)}
+        folder = Path(cfg.project, "playbooks")
+        folder.mkdir()
+        (folder / "example.yml").write_text("- hosts: all\n  tasks: []\n")
+        (folder / "wrapper.yml").write_text("- import_playbook: example.yml\n")
+        with patch.object(asm.os.path, "isfile", return_value=True):
+            with self.assertRaisesRegex(asm.ToolError, "exact directory entry"):
+                self.server._prepare({"playbook": "playbooks/Example.yml"})
+        with self.assertRaisesRegex(asm.ToolError, "must run directly"):
+            self.server._prepare({"playbook": "playbooks/wrapper.yml"})
+        self.launch.assert_not_called()
+
+    def test_fixed_rollback_order_is_external_and_exact(self):
+        units = ["second.service", "first.service"]
+        play = "playbooks/example.yml"
+        entry = ["web", play, units]
+        for invalid in ([entry, entry], [["web", play, ["first"]]], [["web", play, ["asm-job-x.service"]]],
+                        [["web", play, units * 2]], {}, None):
+            with self.assertRaises(asm.ToolError):
+                asm.rollback_orders(json.dumps(invalid))
+        cfg = SimpleNamespace(observer_socket="/example/socket", rollback_orders=asm.rollback_orders(json.dumps([entry])))
+        check = asm.check_observed_services
+        check(cfg, ["web"], play, {"web": {"services": units[:1]}}, units)
+        for host, path in (("web", "playbooks/Example.yml"), ("Web", play)):
+            other = SimpleNamespace(observer_socket="/example/socket", rollback_orders={(host, path): tuple(units)})
+            with self.assertRaisesRegex(asm.ToolError, "spelling"):
+                check(other, ["web"], play, {}, [])
+        for host, path, inferred, requested in (
+                ("web", play, [], []), ("web", play, [], ["@job"]), ("web", play, [], units[::-1]),
+                ("web", play, units[1:], units), ("web", play, ["first"], units),
+                ("web", play, ["old.service"], units), ("other", play, [], units),
+                ("web", "playbooks/another.yml", [], units)):
+            with self.assertRaises(asm.ToolError):
+                check(cfg, [host], path, {host: {"services": inferred}}, requested)
+
+    def test_unapproved_restart_stops_before_observer_and_arm(self):
+        self.server.cfg.observer_socket = "/example/socket"
+        self.server._plan.side_effect = None
+        with patch.object(asm.observer, "request") as request:
+            for inferred, supplied in ((["old.service"], []), ([], ["old"]), ([], ["old.service"])):
+                self.server._plan.return_value = {"web": {"services": inferred}}
+                self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                        ["ssh"], [], supplied, "approved", self.inventory,
+                                        "Publish a config", self.ready)
+                self.assertIn("rollback services differ", self.server._set.call_args.kwargs["error"])
+                request.assert_not_called()
+                self.launch.assert_not_called()
+
     def test_job_rollback_contract(self):
         path = Path(self.server.cfg.project, "job.yml")
         path.write_text("- hosts: all\n  vars: {asm_job_rollback: true}\n")

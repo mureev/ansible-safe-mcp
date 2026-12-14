@@ -68,3 +68,24 @@ per-run preimage and idempotent reload action before changing the external state
 available throughout recovery. The guard skips missing units and try-reload-or-restart may
 skip inactive units. This feature isolates names only. Test early abort, actual compensation,
 replay and loss of power independently before relying on recovery.
+
+## Fixed Linux rollback services
+
+In observer mode the server rejects fixed rollback units by default. When a service
+must be reloaded, the administrator can set `ASM_ROLLBACK_ORDERS` in the protected
+server launch environment. Use a JSON list of inventory name, project-relative playbook
+and ordered service names, for example
+
+```json
+[["web","playbooks/example.yml",["second.service","first.service"]]]
+```
+
+For that pair the complete list is required in both plan and apply, in that order.
+The server checks the explicit list and the effective list after adding services
+inferred by the dry run. A mismatch stops the run before observer preparation or
+arming. A configured order also excludes `@job` for that pair. Other pairs may use
+no services or the isolated per-run mechanism above. Restart the server after changing
+the policy. Use the exact playbook filename. Run configured playbooks directly, without importing them.
+Check each inventory alias separately. The policy compares names only.
+It cannot validate the loaded unit, its reload command or the recovery data. Review
+those separately and keep the launcher outside the agent's write access.

@@ -111,6 +111,7 @@ class Config:
             'ASM_STATE', os.path.join(home, '.local', 'state', 'ansible-safe-mcp'))))
         self.collections = os.environ.get('ASM_COLLECTIONS', os.path.join(ROOT, 'collections'))
         self.observer_socket = os.environ.get('ASM_OBSERVER_SOCKET')
+        self.rollback_orders = rollback_orders(os.environ.get('ASM_ROLLBACK_ORDERS', '[]'))
         self.approver = os.environ.get('ASM_APPROVER', '')
         self.chat_approvals = os.environ.get('ASM_CHAT_APPROVALS') == '1'
         self.chat_policy = os.path.join(home, '.config', 'claude-mcp', 'ansible-safe-mcp', 'chat-policy.json')
@@ -740,6 +741,10 @@ def playbook_path(cfg, rel):
         raise ToolError('a playbook is a .yml file directly in playbooks/ or oneoffs/')
     if not os.path.isfile(path):
         raise ToolError('no such playbook: %s' % norm)
+    if getattr(cfg, 'observer_socket', None) is not None:
+        directory, filename = os.path.split(path)
+        if filename not in os.listdir(directory) or os.path.islink(path) or os.path.islink(directory):
+            raise ToolError('observed playbook must use the exact directory entry without links')
     return path, norm
 
 
@@ -765,6 +770,51 @@ def validate_rollback_mode(path, imports, services, observed, kinds, tags):
         raise ToolError('@job requires asm_job_rollback in the play')
     if isinstance(services, list) and any(str(s).startswith('asm-job-') for s in services):
         raise ToolError('asm-job- service names are reserved')
+
+
+def rollback_orders(raw):
+    """Fixed Linux rollback services approved by the launcher, outside the project."""
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        raise ToolError('invalid ASM_ROLLBACK_ORDERS') from None
+    orders = {}
+    if not isinstance(entries, list):
+        raise ToolError('expected a list in ASM_ROLLBACK_ORDERS')
+    for entry in entries:
+        if not isinstance(entry, list) or len(entry) != 3:
+            raise ToolError('expected host, playbook and units in ASM_ROLLBACK_ORDERS')
+        host, play, units = entry
+        if (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', host)
+                or not isinstance(play, str) or not re.fullmatch(r'(?:playbooks|oneoffs)/[A-Za-z0-9._-]+[.]ya?ml', play)
+                or (host, play) in orders or not isinstance(units, list) or not units
+                or not all(isinstance(s, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9@._-]*[.]service', s)
+                           and len(s) <= 120 and not s.startswith('asm-job-') for s in units)
+                or len(set(units)) != len(units)):
+            raise ToolError('invalid or duplicate ASM_ROLLBACK_ORDERS entry')
+        orders[host, play] = tuple(units)
+    return orders
+
+
+def check_observed_services(cfg, targets, rel, plan, services):
+    if getattr(cfg, 'observer_socket', None) is None:
+        return
+    if len(targets) != 1:
+        raise ToolError('independent observation requires exactly one target')
+    host = targets[0]
+    orders = getattr(cfg, 'rollback_orders', {})
+    for name, path in orders:
+        if ((name.casefold(), path.casefold()) == (host.casefold(), rel.casefold())
+                and (name, path) != (host, rel)):
+            raise ToolError('observed host or playbook spelling differs from rollback policy')
+    required = orders.get((host, rel), ())
+    if services == ['@job'] and not required:
+        return  # validate_planned_services already excluded all inferred units
+    inferred = plan.get(host, {}).get('services', [])
+    # The explicit list is covered by approval. Inferred units are prepended
+    # when building the snapshot and must not extend or reorder that list.
+    if tuple(services) != required or tuple(dict.fromkeys(inferred + services)) != required:
+        raise ToolError('rollback services differ from the observed host and playbook policy')
 
 
 def validate_planned_services(plan, services):
@@ -2433,6 +2483,10 @@ class Server:
             raise ToolError('Lint refuses the project, so nothing runs:\n' + lint.format_findings(findings))
         check_inventory(self.cfg)
         imports = imported_playbooks(self.cfg.project, rel)
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            protected = {name.casefold() for _, name in getattr(self.cfg, 'rollback_orders', {})}
+            if any(name.casefold() in protected for name, _ in imports):
+                raise ToolError('a playbook with a fixed rollback order must run directly')
         limit = a.get('limit') or ''
         if limit and (not isinstance(limit, str) or not PATTERN_RE.fullmatch(limit)
                       or re.search(r'localhost|127\.|::1', limit)):
@@ -2644,7 +2698,9 @@ class Server:
                  'windows': windows_plan_text}[kind](path, targets))
             return Report(text, summary)
         plan = self._plan(path, limit, params, tag_args)
-        validate_planned_services(plan, hash_options["approval_options"]["services"])
+        services = hash_options["approval_options"]["services"]
+        validate_planned_services(plan, services)
+        check_observed_services(self.cfg, targets, rel, plan, services)
         approved = self.approvals.approved(h, rel, approval_targets)
         self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
                                                          if tag_args else ''), version=h[:12])
@@ -2838,6 +2894,7 @@ class Server:
                 self._set(job_id, status='planning', asked=asked)
                 plan = self._plan(path, ':'.join(targets), params, tags, require_success=True)
                 validate_planned_services(plan, extra_services)
+                check_observed_services(self.cfg, targets, rel, plan, extra_services)
                 self._set(job_id, plan=plan_text(plan)[:6000])
                 verify_version()
             if not chat_approved and self._apply_needs_fresh_chat(review):

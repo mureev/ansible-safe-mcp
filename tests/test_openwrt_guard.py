@@ -133,11 +133,43 @@ class OpenWrtGuardTest(unittest.TestCase):
         self.assertEqual(config.read_text(), original)
         self.assertIn("reverted", (self.guard_dir / "last").read_text())
 
+    def test_existing_snapshot_cannot_be_replaced_even_without_a_marker(self):
+        snapshot = self.guard_dir / "snapshot.tgz"
+        snapshot.write_bytes(b"previous-job")
+        listing = self.guard_dir / "config.list"
+        listing.write_bytes(b"previous-list")
+        script = """
+        set -e
+        cd "$R/tmp/asm-guard"
+        ln snapshot.tgz snapshot.tgz.new.$$
+        ln config.list config.list.new.$$
+        exec sh ./guard.sh arm 60 fixture
+        """
+        contender = subprocess.run(["sh", "-c", script], env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(contender.returncode, 3, contender.stderr)
+        self.assertEqual(snapshot.read_bytes(), b"previous-job")
+        self.assertEqual(listing.read_bytes(), b"previous-list")
+        self.assertFalse(list(self.guard_dir.glob("stage.*")))
+        self.assertFalse((self.guard_dir / "armed").exists())
+        self.assertFalse((self.guard_dir / "timer.pid").exists())
+
+    def test_orphan_listing_prevents_publishing_a_new_snapshot(self):
+        listing = self.guard_dir / "config.list"
+        listing.write_bytes(b"previous-list")
+        self.addCleanup(self.stop_timer)
+        contender = self.arm()
+        out = contender.communicate(timeout=10)[0]
+        self.assertEqual(contender.returncode, 3, out)
+        self.assertEqual(listing.read_bytes(), b"previous-list")
+        self.assertFalse((self.guard_dir / "snapshot.tgz").exists())
+        self.assertFalse((self.guard_dir / "armed").exists())
+
     def test_two_arms_do_not_build_snapshots_over_each_other(self):
         self.addCleanup(self.stop_timer)
         first, second = self.arm(), self.arm()
         out = first.communicate(timeout=30)[0] + second.communicate(timeout=30)[0]
         self.assertEqual(out.count("state=armed"), 1, out)
+        self.assertEqual(sorted([first.returncode, second.returncode]), [0, 3], out)
         self.assertTrue("already armed" in out or "another arm is already in progress" in out, out)
         with tarfile.open(self.guard_dir / "snapshot.tgz", "r:gz") as snapshot:
             names = snapshot.getnames()

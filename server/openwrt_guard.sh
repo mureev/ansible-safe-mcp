@@ -10,6 +10,7 @@ R=${R:-}
 G="$R/tmp/asm-guard"
 GUARDED="etc/config etc/dropbear etc/crontabs etc/rc.local etc/firewall.user etc/hosts etc/ethers etc/sysupgrade.conf etc/passwd etc/shadow etc/group etc/nftables.d"
 umask 077
+stage=""
 
 say() { echo "asm-guard: $*"; }
 digest() {
@@ -35,7 +36,7 @@ lock_release() {
   # Only the owner removes the lock and its own staging files. A trap that runs after a successful
   # arm must not remove a later arm's state.
   [ "$(lock_owner)" = "$$" ] || return 0
-  rm -f "$G/snapshot.tgz.new.$$" "$G/config.list.new.$$" "$G/armed.new.$$"
+  if [ -n "$stage" ]; then rm -rf "$stage"; fi
   rm -rf "$G/arm.lock"
 }
 lock_claim() {
@@ -80,27 +81,38 @@ arm() {
   trap lock_release 0
   trap 'lock_release; exit 3' 1 2 15
   if [ -e "$G/armed" ] || [ -e "$G/reverting" ]; then say "already armed; confirm or revert that change first"; return 3; fi
+  for item in snapshot.tgz config.list; do
+    if [ -e "$G/$item" ] || [ -L "$G/$item" ]; then
+      say "another arm is already in progress or recovery files remain; inspect before retry"
+      return 3
+    fi
+  done
+  stage=$(mktemp -d "$G/stage.XXXXXX") || return 5
+  present=""
+  for p in $GUARDED; do [ -e "$R/$p" ] && present="$present $p"; done
+  # Stage privately. Never replace another job's snapshot, even after a lock failure.
+  # shellcheck disable=SC2086
+  tar -C "$R/" -czf "$stage/snapshot.tgz" $present || {
+    rm -f "$stage/snapshot.tgz"; say "snapshot failed"; return 4;
+  }
+  tar -tzf "$stage/snapshot.tgz" > "$stage/config.list" || return 5
+  grep -q '^etc/config/' "$stage/config.list" || return 5
+  deadline=$(( $(date +%s) + secs ))
+  sum=$(digest "$stage/snapshot.tgz") || return 5
+  echo "$deadline $job ${sum%% *}" > "$stage/armed" || return 5
+  chmod 644 "$stage/armed" || return 5
+  for item in snapshot.tgz config.list; do
+    if [ -e "$G/$item" ] || ! ln "$stage/$item" "$G/$item" 2>/dev/null; then
+      say "another arm is already in progress or recovery files remain; inspect before retry"
+      return 3
+    fi
+  done
   if [ "$0" != "$G/guard.sh" ]; then
-    cp "$0" "$G/guard.sh.new.$$" && mv "$G/guard.sh.new.$$" "$G/guard.sh" || return 5
+    cp "$0" "$stage/guard.sh" && mv "$stage/guard.sh" "$G/guard.sh" || return 5
   fi
   # Allow the separate status account to traverse to the script and public markers only.
   chmod 711 "$G" && chmod 644 "$G/guard.sh" || return 5
-  present=""
-  for p in $GUARDED; do [ -e "$R/$p" ] && present="$present $p"; done
-  # Build beside the live names and switch them in with rename: a revert never reads half a snapshot.
-  # shellcheck disable=SC2086
-  tar -C "$R/" -czf "$G/snapshot.tgz.new.$$" $present || {
-    rm -f "$G/snapshot.tgz.new.$$"; say "snapshot failed"; return 4;
-  }
-  tar -tzf "$G/snapshot.tgz.new.$$" > "$G/config.list.new.$$" || return 5
-  grep -q '^etc/config/' "$G/config.list.new.$$" || return 5
-  deadline=$(( $(date +%s) + secs ))
-  sum=$(digest "$G/snapshot.tgz.new.$$") || return 5
-  echo "$deadline $job ${sum%% *}" > "$G/armed.new.$$" || return 5
-  chmod 644 "$G/armed.new.$$" || return 5
-  mv "$G/snapshot.tgz.new.$$" "$G/snapshot.tgz" || return 5
-  mv "$G/config.list.new.$$" "$G/config.list" || return 5
-  ln "$G/armed.new.$$" "$G/armed" || return 5
+  ln "$stage/armed" "$G/armed" || { say "already armed or marker publication failed"; return 5; }
   # Keep the lock until the script exits, after the timer is registered: a cancel from another
   # route must not take the lock in the gap, delete armed, and let this arm start a timer anyway.
   # The EXIT trap releases it.
@@ -149,10 +161,11 @@ revert() {
   read -r deadline job hash < "$marker" && [ -n "$job" ] && [ "$job" = "$2" ] || return 3
   if [ "$marker" = "$G/armed" ]; then mv "$marker" "$G/reverting" || return 5; fi
   stop_timer
+  stage=$(mktemp -d "$G/stage.XXXXXX") || return 6
   sum=$(digest "$G/snapshot.tgz") || return 6
   [ -n "$hash" ] && [ "${sum%% *}" = "$hash" ] || return 6
-  tar -tzf "$G/snapshot.tgz" > "$G/config.list.new.$$" || return 6
-  cmp "$G/config.list.new.$$" "$G/config.list" >/dev/null || return 6
+  tar -tzf "$G/snapshot.tgz" > "$stage/config.list" || return 6
+  cmp "$stage/config.list" "$G/config.list" >/dev/null || return 6
   grep -q '^etc/config/' "$G/config.list" || return 6
   # config files the change created go; everything in the snapshot comes back
   for f in "$R"/etc/config/*; do
@@ -184,6 +197,8 @@ status() {
     say "ARMED: reverts in $(( d - $(date +%s) ))s (deadline $d), timer running: $alive"
   elif [ -e "$G/reverting" ]; then
     say "reverting now"
+  elif [ -e "$G/snapshot.tgz" ] || [ -e "$G/config.list" ]; then
+    say "recovery files remain; inspect before retry"
   else
     say "not armed"
   fi

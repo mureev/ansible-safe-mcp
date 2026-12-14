@@ -11,9 +11,24 @@ Ordinary applies take a shared lock, so they can still run on distinct hosts whi
 no observed run holds it. Conflicts stop before arming. This requires all participating
 servers to run the updated code with the same protected state directory. The guarded
 ansible-playbook process inherits the lock descriptors. Closing the server's copy
-leaves the lock in place until the last inherited copy closes. This does not cover
-detached work without those descriptors, pending host timers, later acceptance checks or separate controllers.
-Reconcile those before retrying. Keep emergency revert available.
+leaves the lock in place until the last inherited copy closes.
+
+The first exclusive admission creates `locks/pending` under the state directory.
+Reconcile all older work before enrollment. Keep this directory even when empty.
+All updated clients sharing it record the job ID before dispatch, including ordinary
+clients after enrollment. Observed jobs block every target. Ordinary jobs block the
+same inventory name, pinned key aliases and any observed run. A normal successful
+confirmation of every target clears the records. Even a launch error, a reported
+rollback, or loss of the controller can leave a hold. There is no expiry or MCP
+override. Job status and emergency revert remain available.
+
+For manual reconciliation, stop new dispatch across clients. Check for surviving
+workers, match the exact job to host guard and recovery evidence, verify the intended
+or restored service independently and record the disposition. Only then may the
+administrator archive the pending files for that exact ID outside the pending
+directory. Preserve damaged records for investigation. Never clear the directory.
+This assumes protected persistent state. Older clients, separate state directories,
+other writers and failures after confirmation require separate controls.
 
 RouterOS requires a readable terse export with configuration commands before
 Safe Mode, a successful target command and playbook exit, an acknowledged release

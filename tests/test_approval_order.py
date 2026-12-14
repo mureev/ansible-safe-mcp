@@ -39,7 +39,10 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.approvals.approved.return_value = False
         self.server._load_job = Mock(return_value={"kind": "linux", "tags": ["--tags", "web"]})
         self.server._set = Mock()
-        self.server._finish = Mock()
+        def finish(*args, **kwargs):
+            cmd = self.launch.call_args.args[0]
+            return {cmd[cmd.index("--limit") + 1]: {"outcome": "confirmed"}}
+        self.server._finish = Mock(side_effect=finish)
         self.order = []
         self.ready = threading.Event()
         self.server._approve = Mock(side_effect=self.approve)
@@ -177,6 +180,8 @@ class ApprovalOrderTest(unittest.TestCase):
             self.server._apply_flow("test-job", str(play), "playbooks/test.yml", {}, ["web"], 60,
                                     ["ssh"], [], [], "approved", self.inventory,
                                     "Publish a config", self.ready)
+        pending = list((root / "locks/pending").iterdir())
+        self.assertEqual(len(pending), 0 if alive else 1)
         if not alive:
             self.assertEqual(self.launch.call_count, 1, job)
             self.assertEqual(job["results"]["web"]["outcome"], "unknown")
@@ -971,10 +976,15 @@ class ApprovalOrderTest(unittest.TestCase):
         del self.server._load_job, self.server._set
         self.server._save_job(dict(id=jid, kind="linux", tags=["--tags", "web"], targets=["web"],
                                    status="preparing", playbook="test.yml"))
+        enrolled = asm.HostLocks(SimpleNamespace(state=self.server.cfg.state, observer_socket="/fixture"))
+        enrolled.acquire(["web"])
+        enrolled.release()
         self.server._finish.side_effect = OSError("lost report")
         self.server._apply_flow(jid, "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
                                 ["ssh"], [], [], "approved", self.inventory, "Publish a config", self.ready)
         self.assertIn("run", self.order)
+        with self.assertRaisesRegex(asm.ToolError, "unresolved change " + jid):
+            asm.HostLocks(self.server.cfg).acquire(["web"])
         reader = asm.Server.__new__(asm.Server)
         reader.cfg = self.server.cfg
         for status in ("interrupted", "failed"):
@@ -988,6 +998,25 @@ class ApprovalOrderTest(unittest.TestCase):
                 self.assertIn("lost report", message)
                 self.assertNotIn("did not run", message)
             self.assertNotIn("outcomes", report.structured)
+
+    def test_pending_parent_sync_failure_stops_dispatch_and_holds_retries(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        real_sync = os.fsync
+        parent = Path(self.server.cfg.state, "locks")
+
+        def sync(fd):
+            if os.path.samestat(os.fstat(fd), parent.stat()):
+                raise OSError("parent sync failed")
+            real_sync(fd)
+
+        with patch.object(asm.observer, "request", return_value=True), patch.object(os, "fsync", side_effect=sync):
+            self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("parent sync failed", self.server._set.call_args.kwargs["error"])
+        self.server.cfg.observer_socket = None
+        self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("unresolved change", self.server._set.call_args.kwargs["error"])
 
     def test_failed_launch_precedes_dispatch(self):
         self.launch.side_effect = FileNotFoundError("missing runner")

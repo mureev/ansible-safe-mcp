@@ -1597,6 +1597,36 @@ class HostLocks:
         self.cfg = cfg
         self.dir = os.path.join(cfg.state, 'locks')
         self.fds = []
+        self.pending_dir = os.path.join(self.dir, 'pending')
+        self.pending = []
+
+    def reserve(self, job_id):
+        """Persist before dispatch. A dead worker releases flock but cannot clear these records."""
+        if not self.pending:
+            return
+        for path in self.pending:
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as out:
+                out.write(job_id + '\n')
+                out.flush()
+                os.fsync(out.fileno())
+        # Include the directory entries for pending/ and locks/ on first use.
+        for directory in (self.pending_dir, self.dir, self.cfg.state):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def settle(self, job_id, targets, results):
+        if not self.pending or not targets or set(results) != set(targets) or any(
+                result.get('outcome') != 'confirmed' for result in results.values()):
+            return
+        for path in self.pending:
+            with open(path) as src:
+                if src.read() != job_id + '\n':
+                    raise ToolError('pending change record differs; reconcile before retry')
+        for path in self.pending:
+            os.unlink(path)
 
     @staticmethod
     def _host_tag(address, port):
@@ -1689,6 +1719,35 @@ class HostLocks:
                 self.fds.append(fd)
                 os.ftruncate(fd, 0)
                 os.write(fd, (host + '\n').encode())
+            # The exclusive gate protects the global check. Shared holders own all
+            # their identity locks before inspecting their own pending records.
+            global_name = 'observed'
+            # First exclusive admission enrolls this state directory. Ordinary
+            # clients sharing it must still participate after configuration changes.
+            self.pending = []
+            if mode == fcntl.LOCK_EX:
+                os.makedirs(self.pending_dir, mode=0o700, exist_ok=True)
+            try:
+                existing = set(os.listdir(self.pending_dir))
+            except FileNotFoundError:
+                if mode == fcntl.LOCK_SH:
+                    return
+                raise
+            if mode == fcntl.LOCK_EX:
+                names = [global_name]
+                conflicts = sorted(existing)
+            else:
+                names = sorted({hashlib.sha256(key.lower().encode()).hexdigest() for key in owners})
+                conflicts = [name for name in [global_name] + names if name in existing]
+            if conflicts:
+                path = os.path.join(self.pending_dir, conflicts[0])
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+                    prior = src.read(64).strip()
+                if not re.fullmatch('[0-9a-f]{8,16}', prior):
+                    prior = 'unknown'
+                raise ToolError('unresolved change %s; verify workers, guard, service and recovery before '
+                                'administrator reconciliation' % (prior or 'unknown'))
+            self.pending = [os.path.join(self.pending_dir, name) for name in names]
         except Exception:
             self.release()
             raise
@@ -2977,16 +3036,18 @@ class Server:
             vf = os.path.join(jd, 'vars.yml')
             if plan is None:
                 write_vars(vf, 'change', params)
+                locks.reserve(job_id)
                 dispatched = True
                 if kind == 'openwrt':
-                    self._run_openwrt(job_id, path, vf, targets, checks, window, observation=observation)
+                    results = self._run_openwrt(job_id, path, vf, targets, checks, window, observation=observation)
                 elif kind == 'windows':
-                    self._run_windows(job_id, path, targets, checks, window, extra_paths, observation=observation)
+                    results = self._run_windows(job_id, path, targets, checks, window, extra_paths, observation=observation)
                 elif kind in POSIX_SSH:
-                    self._run_macos(job_id, path, vf, targets, checks, window, extra_paths, extra_services,
-                                    GUARD_DIR[kind], observation=observation)
+                    results = self._run_macos(job_id, path, vf, targets, checks, window, extra_paths, extra_services,
+                                              GUARD_DIR[kind], observation=observation)
                 else:
-                    self._run_routeros(job_id, path, vf, targets, checks, window, observation=observation)
+                    results = self._run_routeros(job_id, path, vf, targets, checks, window, observation=observation)
+                locks.settle(job_id, targets, results)
                 return
             snap = {t: {'paths': sorted(set(plan.get(t, {}).get('paths', set())) | set(extra_paths)),
                         'services': list(dict.fromkeys(plan.get(t, {}).get('services', []) + extra_services)),
@@ -3050,13 +3111,16 @@ class Server:
                 self._load_job(job_id).get('tags') or [])
             env = ansible_env(self.cfg, progress)
             with open(os.path.join(jd, 'stdout.log'), 'w') as stdout, open(os.path.join(jd, 'stderr.log'), 'w') as stderr:
+                locks.reserve(job_id)
                 proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=env,
                                         pass_fds=tuple(locks.fds),
                                         stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
                 dispatched = True
             # The server still owns the job while it reads the result and handles a failed apply.
             if not observation:
-                self._finish(job_id, proc)
+                results = self._finish(job_id, proc)
+                if proc.returncode == 0:
+                    locks.settle(job_id, targets, results)
                 return
             proc.wait()
             with open(os.path.join(jd, 'stdout.log')) as f:
@@ -3076,7 +3140,9 @@ class Server:
             with open(os.path.join(jd, 'confirm.log'), 'x') as stdout, open(os.path.join(jd, 'stderr.log'), 'a') as stderr:
                 verifier = subprocess.Popen(cmd, cwd=jd, env=env, pass_fds=tuple(locks.fds),
                                             stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
-            self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True)
+            results = self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True)
+            if verifier.returncode == 0:
+                locks.settle(job_id, targets, results)
         except Exception as e:
             error = '%s: %s' % (type(e).__name__, e)
             if dispatched:
@@ -3206,6 +3272,7 @@ class Server:
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _run_windows(self, job_id, path, targets, checks, window, paths, observation=None):
         """Windows: a snapshot of the listed paths and a one-time SYSTEM scheduled task that restores it."""
@@ -3292,6 +3359,7 @@ class Server:
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _run_openwrt(self, job_id, path, vf, targets, checks, window, observation=None):
         """OpenWrt: the guard is a snapshot + timer on the device (openwrt_guard.sh, sent at arm time)."""
@@ -3396,6 +3464,7 @@ class Server:
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _run_routeros(self, job_id, path, vf, targets, checks, window, observation=None):
         def export(ok, text):
@@ -3554,6 +3623,7 @@ class Server:
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _save_job(self, job):
         jd = os.path.join(self.cfg.jobs, job['id'])
@@ -3710,6 +3780,7 @@ class Server:
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _job_text(self, job):
         job_id = job['id']

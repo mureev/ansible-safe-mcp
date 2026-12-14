@@ -27,6 +27,49 @@ class HostLockTest(unittest.TestCase):
         with self.assertRaisesRegex(asm.ToolError, "already running on web"):
             second.acquire(["web"])
 
+    def test_observed_crash_blocks_even_ordinary_clients_until_reconciliation(self):
+        import subprocess
+        probe = """
+import os, sys
+from types import SimpleNamespace
+import ansible_safe_mcp as asm
+locks = asm.HostLocks(SimpleNamespace(state=sys.argv[1], observer_socket="/fixture"))
+locks.acquire(["web"])
+locks.reserve("abcde123")
+os._exit(42)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", probe, self.tmp.name],
+                                cwd=Path(asm.__file__).parent, timeout=15)
+        self.assertEqual(result.returncode, 42)
+        for endpoint in (None, "/fixture"):
+            contender = asm.HostLocks(SimpleNamespace(state=self.tmp.name, observer_socket=endpoint))
+            with self.assertRaisesRegex(asm.ToolError, "unresolved change abcde123"):
+                contender.acquire(["database"])
+            self.assertFalse(contender.fds)
+
+    def test_unsettled_alias_blocks_observation_and_same_device(self):
+        cfg = self.alias_cfg()
+        enrolled = asm.HostLocks(SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"))
+        enrolled.acquire(["web"])
+        enrolled.release()
+        held = asm.HostLocks(cfg)
+        held.acquire(["direct", "other"])
+        try:
+            held.reserve("abcde123")
+            for outcomes in ({}, {"direct": "confirmed"}, {"direct": "confirmed", "other": "reverted-now"}):
+                held.settle("abcde123", ["direct", "other"],
+                            {host: {"outcome": value} for host, value in outcomes.items()})
+                self.assertTrue(all(Path(path).exists() for path in held.pending))
+        finally:
+            held.release()
+        for client, host in ((cfg, "tunnel"), (cfg, "other"),
+                             (SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"), "database")):
+            with self.assertRaisesRegex(asm.ToolError, "unresolved change abcde123"):
+                asm.HostLocks(client).acquire([host])
+        unrelated = asm.HostLocks(cfg)
+        unrelated.acquire(["database"])
+        unrelated.release()
+
     def test_release_lets_the_next_client_in(self):
         first = asm.HostLocks(self.cfg)
         first.acquire(["web"])

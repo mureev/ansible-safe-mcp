@@ -2903,7 +2903,8 @@ class Server:
         inventory = hosts_of(load_inventory(self.cfg))
         target_inventory = {host: inventory[host] for host in targets}
         h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
-        if 'plan_id' in a and a['plan_id'] != approval_scope.plan_id(h, targets, params, window):
+        reviewed_plan = a.get('plan_id')
+        if 'plan_id' in a and reviewed_plan != approval_scope.plan_id(h, targets, params, window):
             raise ToolError('the run does not match the reviewed Plan ID; get a fresh plan before applying')
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
         chat_approved = False
@@ -2933,6 +2934,8 @@ class Server:
         job = {'id': job_id, 'playbook': rel, 'targets': targets, 'version': h, 'params': params, 'window': window,
                'started': time.time(), 'status': 'preparing', 'asked': False, 'kind': kind, 'pid': os.getpid(),
                'tags': tag_args}
+        if reviewed_plan:
+            job['reviewed_plan'] = reviewed_plan
         if chat_approved:
             job['approval'] = 'chat'
         self._save_job(job)
@@ -4244,7 +4247,11 @@ def job_summary(job):
         summary['windowSeconds'] = job['window']
     if results := job.get('results'):
         summary['outcomes'] = {host: result['outcome'] for host, result in sorted(results.items())}
-    summary.update(job.get('plan_summary') or {})
+    if summary['kind'] == 'apply':
+        if job.get('reviewed_plan'):
+            summary['planId'] = job['reviewed_plan']
+    else:
+        summary.update(job.get('plan_summary') or {})
     reason = job.get('detail') or job.get('error')
     if job['status'] == 'declined':
         reason = approval_stop(job.get('error') or '')

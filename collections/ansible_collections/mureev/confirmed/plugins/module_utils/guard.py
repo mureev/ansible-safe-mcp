@@ -124,7 +124,7 @@ unschedule() {
 
 timer_alive() {
   if [ "$(backend)" = launchd ]; then
-    { launchctl print "system/$LABEL" >/dev/null 2>&1 || [ -e "$PLIST" ]; } && echo yes || echo no
+    launchctl print "system/$LABEL" >/dev/null 2>&1 && echo yes || echo no
   elif [ "$(backend)" = systemd ]; then systemctl is-active --quiet "$UNIT.timer" && echo yes || echo no
   elif [ -s "$D/timer.pid" ] && [ -d "/proc/$(cat "$D/timer.pid")" ]; then echo yes
   else echo no; fi

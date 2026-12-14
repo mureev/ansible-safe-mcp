@@ -85,13 +85,24 @@ class ApprovalOrderTest(unittest.TestCase):
                                 ["ssh"], [], [], "approved", self.inventory,
                                 "Publish a config", self.ready)
 
+    def test_receipt_requires_one_matching_job_and_successful_exit(self):
+        for state in ("armed", "confirmed", "reverted"):
+            good = f"state={state}\nid=job\n"
+            if state == "armed":
+                self.assertFalse(asm.guard_receipt(0, good+"timer_alive=no", "job", state))
+                good += "timer_alive=yes\n"
+            self.assertTrue(asm.guard_receipt(0, good, "job", state))
+            for rc, text in ((1, good), (0, good + "error=bad"), (0, good + "id=job"),
+                             (0, "state=idle\n" + good), (0, good.replace("job", "old")), (0, "state=" + state)):
+                self.assertFalse(asm.guard_receipt(rc, text, "job", state))
+
     def test_other_platforms_revert_on_observer_denial(self):
         self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
         self.server._save_job = Mock()
         scope = dict(job="test-job", host="web")
-        arm = (0, "state=armed")
+        arm = (0, "state=armed\nid=test-job\ntimer_alive=yes")
         success = (0, "")
-        reverted = (0, "state=reverted")
+        reverted = (0, "state=reverted\nid=test-job")
         for kind in ("windows", "openwrt", "macos", "synology"):
             with self.subTest(kind=kind), patch.object(asm, "routeros_commands", return_value=[]), \
                     patch.object(asm, "collection_guard_sh", return_value=""), \
@@ -100,8 +111,9 @@ class ApprovalOrderTest(unittest.TestCase):
                     patch.object(asm.observer, "request", return_value=False) as request:
                 observation = ("/example/observer", scope)
                 if kind == "windows":
-                    win.side_effect = [success, success, arm, success, reverted]
+                    win.side_effect = [success, (0, "guard installed"), arm, success, reverted]
                     self.server._run_windows("test-job", "test.yml", ["web"], [], 60, [], observation=observation)
+                    self.assertIn("-Id 'test-job'", win.call_args.args[3])
                 elif kind == "openwrt":
                     ssh.side_effect = [success, (0, "armed: test"), success, reverted, success]
                     self.server._run_openwrt("test-job", "test.yml", "vars", ["web"], [], 60, observation=observation)

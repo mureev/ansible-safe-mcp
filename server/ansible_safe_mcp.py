@@ -1246,6 +1246,17 @@ def routeros_kv(text):
     return out
 
 
+def guard_receipt(rc, text, job_id, expected):
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition('=')
+        if not sep or key in fields or key == 'error':
+            return False
+        fields[key] = value
+    return (rc == 0 and fields.get('id') == job_id and fields.get('state') == expected
+            and (expected != 'armed' or fields.get('timer_alive') == 'yes'))
+
+
 def macos_plan_text(path, targets, timer='a launchd daemon'):
     cmds = routeros_commands(path)
     lines = ['%s: under the guard (snapshot of the paths you list + %s that restores them at the '
@@ -3073,8 +3084,8 @@ class Server:
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
             rc, out = routeros.ssh_exec(hv, cu, kh, 'sudo -n /bin/sh -s', key=ck, timeout=90, stdin=arm_script + '\n')
             data = routeros_kv(out)
-            if rc != 0 or data.get('state') != 'armed':
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' % (
+            if not guard_receipt(rc, out, job_id, 'armed'):
+                r.update(outcome='unverified', detail='guard arm not verified, no change commands sent: %s' % (
                     data.get('error') or out.strip()[-300:]))
                 note('%s: %s' % (host, r['detail']))
                 continue
@@ -3093,7 +3104,7 @@ class Server:
                 return routeros.ssh_exec(hv, cu, kh, '%s %s' % (G, action), key=ck, timeout=60)
             if failed:
                 rc, out = guard_cmd('revert failed %s' % job_id)
-                r.update(outcome='reverted-now' if routeros_kv(out).get('state') == 'reverted' else 'not-confirmed',
+                r.update(outcome='reverted-now' if guard_receipt(rc, out, job_id, 'reverted') else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
                 rc, fresh = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=30)
@@ -3110,13 +3121,13 @@ class Server:
                     bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = guard_cmd('revert check-failed %s' % job_id)
-                    ok = routeros_kv(out).get('state') == 'reverted'
+                    ok = guard_receipt(rc, out, job_id, 'reverted')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
                              detail='a check failed after the change' + ('' if ok else '; launchd reverts at the '
                                                                                          'deadline'))
                 else:
                     rc, out = guard_cmd('confirm %s' % job_id)
-                    if routeros_kv(out).get('state') == 'confirmed':
+                    if guard_receipt(rc, out, job_id, 'confirmed'):
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
@@ -3153,13 +3164,13 @@ class Server:
                 return windows.win_exec(hv, user, kh, script, key=key, timeout=timeout)
             rc, before = ex(look_regs, lu, lk, 60)
             rc, out = ex(windows.install_guard_script())
-            if rc != 0:
+            if rc != 0 or out.strip() != 'guard installed':
                 r.update(outcome='not-armed', detail='could not install the guard: %s' % out[-300:])
                 continue
             rc, out = ex(windows.guard_call('arm', Id=job_id, Seconds=window, PathsB64=paths_b64))
             data = routeros_kv(out)
-            if rc != 0 or data.get('state') != 'armed':
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' % (
+            if not guard_receipt(rc, out, job_id, 'armed'):
+                r.update(outcome='unverified', detail='guard arm not verified, no change commands sent: %s' % (
                     data.get('error') or out.strip()[-300:]))
                 note('%s: %s' % (host, r['detail']))
                 continue
@@ -3173,8 +3184,8 @@ class Server:
                     break
                 r['changed'] += 1
             if failed:
-                rc, out = ex(windows.guard_call('revert', Why='failed'))
-                r.update(outcome='reverted-now' if routeros_kv(out).get('state') == 'reverted' else 'not-confirmed',
+                rc, out = ex(windows.guard_call('revert', Id=job_id, Why='failed'))
+                r.update(outcome='reverted-now' if guard_receipt(rc, out, job_id, 'reverted') else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
                 rc, fresh = ex('whoami', lu, lk, 60)
@@ -3190,14 +3201,14 @@ class Server:
                 if not bad and observation is not None:
                     bad = not observation_passed(observation, host, job_id, r)
                 if bad:
-                    rc, out = ex(windows.guard_call('revert', Why='check-failed'))
-                    ok = routeros_kv(out).get('state') == 'reverted'
+                    rc, out = ex(windows.guard_call('revert', Id=job_id, Why='check-failed'))
+                    ok = guard_receipt(rc, out, job_id, 'reverted')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
                              detail='a check failed after the change' + ('' if ok else '; the scheduled task reverts '
                                                                                          'at the deadline'))
                 else:
                     rc, out = ex(windows.guard_call('confirm', Id=job_id))
-                    if routeros_kv(out).get('state') == 'confirmed':
+                    if guard_receipt(rc, out, job_id, 'confirmed'):
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])

@@ -45,6 +45,14 @@ now() {
 
 
 class GuardTransitions(unittest.TestCase):
+    def test_plist_without_loaded_daemon_is_not_a_timer(self):
+        body = guard.GUARD_SH.split("timer_alive() {", 1)[1].split("\n}", 1)[0]
+        script = 'PLIST="$1"; backend() { echo launchd; }; launchctl() { return "$2_status"; }; timer_alive() {' + body
+        for status, expected in ((1, "no"), (0, "yes")):
+            result = subprocess.check_output(["sh", "-c", script.replace('"$2_status"', str(status)) +
+                                              "\n}\ntimer_alive", "fixture", str(self.script)], text=True)
+            self.assertEqual(result.strip(), expected)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

@@ -24,6 +24,17 @@ kept changes. Never repeat it blindly. In observer mode a literal `make-static`
 in the command preview stops the run because lease conversion can survive undo.
 This check cannot detect commands constructed at runtime or hidden in imports.
 
+The Windows, macOS and Synology controller requires a matching job ID, successful
+exit and unambiguous guard response, including timer liveness at arm. On Windows,
+finish any older guard before upgrading all clients. Use the exact job ID for
+confirm and revert. The scheduled action carries that ID and claims rollback under
+the same mutex as confirmation. Retry an incomplete restoration only with its
+original ID after checking the retained snapshot. HKCU and HKCR cannot be used
+for guarded registry paths because the timeout task runs as SYSTEM.
+Check Task Scheduler, snapshot permissions and
+actual recovery on a disposable Windows machine before relying on this change.
+The Linux PowerShell fixture simulates scheduler and ACL calls.
+
 When configured, the server disables hands and limits playbook to list, read and lint.
 Stage and review changes separately, including one-offs, then use apply. Protect the
 reviewed project from other writers. The server does not verify Git publication.

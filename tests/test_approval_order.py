@@ -63,6 +63,8 @@ class ApprovalOrderTest(unittest.TestCase):
         return {}
 
     def start(self, cmd, **kwargs):
+        self.assertTrue(kwargs["pass_fds"])
+        self.assertEqual(kwargs["pass_fds"], tuple(next(iter(self.server.host_locks.values())).fds))
         self.order.append("run")
         wrapper = Path(cmd[1]).read_text()
         self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))

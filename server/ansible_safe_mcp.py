@@ -1543,7 +1543,8 @@ class HostLocks:
     host or over a reverse tunnel under two names. Every name is locked, so an unreachable alias still
     serializes through its name, and every pinned SSH host key is locked too, so aliases that present
     the same device share one lock. Clients share this state directory, so a file lock is the only
-    thing that sees all of them; the kernel drops it if the process dies.
+    thing that sees all of them. The guarded playbook inherits the descriptors
+    so losing the server cannot release them while the playbook is running.
     """
 
     def __init__(self, cfg):
@@ -1648,10 +1649,7 @@ class HostLocks:
 
     def release(self):
         for fd in self.fds:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            # LOCK_UN would also unlock a surviving worker's duplicate.
             try:
                 os.close(fd)
             except OSError:
@@ -2998,6 +2996,7 @@ class Server:
                 env['ASM_OBSERVATION'] = json.dumps(observation)
             with open(os.path.join(jd, 'stdout.log'), 'w') as stdout, open(os.path.join(jd, 'stderr.log'), 'w') as stderr:
                 proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=env,
+                                        pass_fds=tuple(locks.fds),
                                         stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
             # The server still owns the job while it reads the result and handles a failed apply.
             self._finish(job_id, proc)

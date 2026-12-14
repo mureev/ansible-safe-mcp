@@ -35,6 +35,28 @@ class HostLockTest(unittest.TestCase):
         second.acquire(["web"])
         second.release()
 
+    def test_worker_outlives_controller_lock_handles(self):
+        import subprocess
+        observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
+        for cfg, target in ((observed, "database"), (self.cfg, "web")):
+            held = asm.HostLocks(cfg)
+            held.acquire(["web"])
+            self.addCleanup(held.release)
+            with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                                  stdin=subprocess.PIPE, start_new_session=True,
+                                  pass_fds=tuple(held.fds)) as worker:
+                try:
+                    held.release()
+                    contender = asm.HostLocks(self.cfg)
+                    self.addCleanup(contender.release)
+                    with self.assertRaises(asm.ToolError):
+                        contender.acquire([target])
+                finally:
+                    worker.communicate(b"x", timeout=10)
+            self.assertEqual(worker.returncode, 0)
+            contender.acquire([target])
+            contender.release()
+
     def test_observation_excludes_other_targets_across_processes(self):
         import subprocess
         observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")

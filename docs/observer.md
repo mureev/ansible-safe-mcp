@@ -9,9 +9,10 @@ other clients without the setting, or changes made outside MCP.
 An observed apply takes an exclusive lock across targets before the guarded run.
 Ordinary applies take a shared lock, so they can still run on distinct hosts while
 no observed run holds it. Conflicts stop before arming. This requires all participating
-servers to run the updated code with the same protected state directory. The lock
-ends when the server finishes handling the result or dies. It cannot cover a surviving
-worker, a pending host timer, later acceptance checks or separate controllers.
+servers to run the updated code with the same protected state directory. The guarded
+ansible-playbook process inherits the lock descriptors. Closing the server's copy
+leaves the lock in place until the last inherited copy closes. This does not cover
+detached work without those descriptors, pending host timers, later acceptance checks or separate controllers.
 Reconcile those before retrying. Keep emergency revert available.
 
 When configured, the server disables hands and limits playbook to list, read and lint.

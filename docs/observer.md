@@ -6,6 +6,14 @@ the usual confirmation flow. Empty, unreachable or refusing endpoints stop obser
 covers single-target apply, including saved approvals. It does not govern standalone Ansible,
 other clients without the setting, or changes made outside MCP.
 
+An observed apply takes an exclusive lock across targets before the guarded run.
+Ordinary applies take a shared lock, so they can still run on distinct hosts while
+no observed run holds it. Conflicts stop before arming. This requires all participating
+servers to run the updated code with the same protected state directory. The lock
+ends when the server finishes handling the result or dies. It cannot cover a surviving
+worker, a pending host timer, later acceptance checks or separate controllers.
+Reconcile those before retrying. Keep emergency revert available.
+
 When configured, the server disables hands and limits playbook to list, read and lint.
 Stage and review changes separately, including one-offs, then use apply. Protect the
 reviewed project from other writers. The server does not verify Git publication.

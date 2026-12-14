@@ -35,6 +35,34 @@ class HostLockTest(unittest.TestCase):
         second.acquire(["web"])
         second.release()
 
+    def test_observation_excludes_other_targets_across_processes(self):
+        import subprocess
+        observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
+        for first, second in ((observed, observed), (observed, self.cfg), (self.cfg, observed)):
+            held = asm.HostLocks(first)
+            held.acquire(["web"])
+            try:
+                probe = """
+import sys
+from types import SimpleNamespace
+import ansible_safe_mcp as asm
+locks = asm.HostLocks(SimpleNamespace(state=sys.argv[1], observer_socket=sys.argv[2] or None))
+try:
+    locks.acquire(["database"])
+except asm.ToolError as error:
+    if "independent observation" in str(error) and not locks.fds:
+        sys.exit(0)
+sys.exit(1)
+"""
+                subprocess.run([sys.executable, "-B", "-c", probe, self.tmp.name,
+                                getattr(second, "observer_socket", "")],
+                               cwd=Path(asm.__file__).parent, check=True, timeout=15)
+            finally:
+                held.release()
+            next_run = asm.HostLocks(second)
+            next_run.acquire(["database"])
+            next_run.release()
+
     def test_different_hosts_run_in_parallel(self):
         first = asm.HostLocks(self.cfg)
         first.acquire(["web"])

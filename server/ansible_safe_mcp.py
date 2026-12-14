@@ -1610,6 +1610,15 @@ class HostLocks:
                 owners.setdefault(lock_id, host)  # one run holds a shared key once
         order = sorted(owners.items())
         try:
+            # An observer may depend on another target (DNS, ingress, storage).
+            # Coordinate even with ordinary clients using this state directory.
+            mode = fcntl.LOCK_EX if getattr(self.cfg, 'observer_socket', None) is not None else fcntl.LOCK_SH
+            gate = os.open(os.path.join(self.dir, '.admission'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            self.fds.append(gate)
+            try:
+                fcntl.flock(gate, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ToolError('another change conflicts with independent observation; retry after checking its outcome')
             for lock_id, host in order:
                 path = os.path.join(self.dir, lock_id + '.lock')
                 fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -1630,9 +1639,9 @@ class HostLocks:
                         raise ToolError('another change is already running on %s; wait for it to finish or be '
                                         'reverted, then submit a new run' % where)
                     raise ToolError('could not lock %s for a change: %s' % (host, e))
+                self.fds.append(fd)
                 os.ftruncate(fd, 0)
                 os.write(fd, (host + '\n').encode())
-                self.fds.append(fd)
         except Exception:
             self.release()
             raise

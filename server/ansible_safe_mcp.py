@@ -1582,6 +1582,45 @@ the lint guard refuses them because they run on the user's Mac. Never put secret
 CONFIRMED, the host will put itself back at the deadline: say so plainly, then look again after it."""
 
 
+MISSING_OBSERVER = 'observer mode required by shared state; use the configured controller'
+
+
+def pending_jobs(cfg):
+    """None means never enrolled. Damaged records are holds, never job instructions."""
+    path = os.path.join(cfg.state, 'locks', 'pending')
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(mode):
+        return ['unknown']
+    jobs = set()
+    for name in os.listdir(path):
+        prior = 'unknown'
+        if name == 'observed' or re.fullmatch('[0-9a-f]{64}', name):
+            try:
+                fd = os.open(os.path.join(path, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, 'rb') as src:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        data = src.read(18)
+                        if re.fullmatch(rb'[0-9a-f]{8,16}\n', data):
+                            prior = data[:-1].decode('ascii')
+            except OSError:
+                pass
+        jobs.add(prior)
+    return sorted(jobs)
+
+
+def observation_required(cfg):
+    return getattr(cfg, 'observer_socket', None) is not None or (
+        hasattr(cfg, 'state') and pending_jobs(cfg) is not None)
+
+
+def require_controller(cfg):
+    if getattr(cfg, 'observer_socket', None) is None and observation_required(cfg):
+        raise ToolError(MISSING_OBSERVER)
+
+
 class HostLocks:
     """One change per physical host across clients: an exclusive lock held for the whole guarded run.
 
@@ -1609,8 +1648,11 @@ class HostLocks:
                 out.write(job_id + '\n')
                 out.flush()
                 os.fsync(out.fileno())
-        # Include the directory entries for pending/ and locks/ on first use.
-        for directory in (self.pending_dir, self.dir, self.cfg.state):
+        self._sync_dirs(self.pending_dir)
+
+    @staticmethod
+    def _sync_dirs(*directories):
+        for directory in directories:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -1719,35 +1761,23 @@ class HostLocks:
                 self.fds.append(fd)
                 os.ftruncate(fd, 0)
                 os.write(fd, (host + '\n').encode())
-            # The exclusive gate protects the global check. Shared holders own all
-            # their identity locks before inspecting their own pending records.
-            global_name = 'observed'
-            # First exclusive admission enrolls this state directory. Ordinary
-            # clients sharing it must still participate after configuration changes.
+            # Recheck after taking the cross-client gate. An older client may
+            # have started its approval before the first observed admission.
             self.pending = []
             if mode == fcntl.LOCK_EX:
                 os.makedirs(self.pending_dir, mode=0o700, exist_ok=True)
-            try:
-                existing = set(os.listdir(self.pending_dir))
-            except FileNotFoundError:
-                if mode == fcntl.LOCK_SH:
-                    return
-                raise
-            if mode == fcntl.LOCK_EX:
-                names = [global_name]
-                conflicts = sorted(existing)
-            else:
-                names = sorted({hashlib.sha256(key.lower().encode()).hexdigest() for key in owners})
-                conflicts = [name for name in [global_name] + names if name in existing]
-            if conflicts:
-                path = os.path.join(self.pending_dir, conflicts[0])
-                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
-                    prior = src.read(64).strip()
-                if not re.fullmatch('[0-9a-f]{8,16}', prior):
-                    prior = 'unknown'
+            holds = pending_jobs(self.cfg)
+            if holds:
                 raise ToolError('unresolved change %s; verify workers, guard, service and recovery before '
-                                'administrator reconciliation' % (prior or 'unknown'))
-            self.pending = [os.path.join(self.pending_dir, name) for name in names]
+                                'administrator reconciliation' % holds[0])
+            if mode == fcntl.LOCK_EX:
+                if holds is None:
+                    raise ToolError('missing observer state')
+                # Enrollment survives even when prepare refuses before reserve().
+                self._sync_dirs(self.pending_dir, self.dir, self.cfg.state)
+                self.pending = [os.path.join(self.pending_dir, 'observed')]
+            elif holds is not None:
+                raise ToolError(MISSING_OBSERVER)
         except Exception:
             self.release()
             raise
@@ -1782,13 +1812,13 @@ class Server:
     # ---- tool: hosts
     def t_hosts(self, a):
         action = a.get('action', 'list')
-        if getattr(self.cfg, 'observer_socket', None) is not None and action not in ('list', 'test'):
+        if observation_required(self.cfg) and action not in ('list', 'test'):
             raise ToolError('observer mode allows only hosts list and test; inventory changes require the owner')
         inv = load_inventory(self.cfg)
         hs = hosts_of(inv)
         if action == 'list':
             if not hs:
-                if getattr(self.cfg, 'observer_socket', None) is not None:
+                if observation_required(self.cfg):
                     return 'No hosts yet. Ask the owner to provision the inventory.'
                 return 'No hosts yet. Add one with hosts(action="add", name, address, look_user, change_user).'
             rows = []
@@ -2134,7 +2164,7 @@ class Server:
 
     # ---- tool: look
     def t_look(self, a):
-        if getattr(self.cfg, 'observer_socket', None) is not None and ('command' in a or 'check' in a):
+        if observation_required(self.cfg) and ('command' in a or 'check' in a):
             raise ToolError('observer mode allows only built-in reads; omit command and check')
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
@@ -2477,7 +2507,7 @@ class Server:
     def t_playbook(self, a):
         action = a.get('action', 'list')
         cfg = self.cfg
-        if getattr(cfg, 'observer_socket', None) is not None and action not in ('list', 'read', 'lint'):
+        if observation_required(cfg) and action not in ('list', 'read', 'lint'):
             raise ToolError('observer mode: project edits require separate review outside this server')
         if action == 'list':
             out = []
@@ -2740,6 +2770,7 @@ class Server:
     def t_plan(self, a):
         """A full converge plan can outlast the desktop bridge's ~80 s per call, so it runs in a thread: the answer
         comes back if it is done within wait_s, otherwise a job id to follow with job(status)."""
+        require_controller(self.cfg)
         return self._background('plan', str(a.get('playbook', '')), lambda: self._stage_plan(a), a,
                                 'The plan is still running (a full converge can take minutes)')
 
@@ -2836,6 +2867,7 @@ class Server:
     # ---- tool: apply
     def t_apply(self, a):
         """Start the guarded job. Chat approval resolves within the originating tool call."""
+        require_controller(self.cfg)
         try:
             wait = max(0, min(int(a.get('wait_s', 55)), 70))
         except (ValueError, TypeError, OverflowError) as e:
@@ -3861,7 +3893,7 @@ class Server:
     # ---- tool: hands
     def t_hands(self, a):
         """A one-off change: the steps become a playbook in oneoffs/, then run like apply (asks, guarded)."""
-        if getattr(self.cfg, 'observer_socket', None) is not None:
+        if observation_required(self.cfg):
             raise ToolError('observer mode: hands is disabled. Apply a separately reviewed playbook.')
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
@@ -4141,9 +4173,13 @@ try {
         return '\n\n'.join(out)
 
     def t_status(self, a):
+        holds = pending_jobs(self.cfg)
         observer_mode = getattr(self.cfg, 'observer_socket', None) is not None
+        policy = ('required (availability untested)' if observer_mode else
+                  'required (controller not configured)' if holds is not None else 'off')
         lines = ['ansible-safe-mcp %s' % VERSION, 'project: %s' % self.cfg.project,
-                 'independent observation: ' + ('required (availability untested)' if observer_mode else 'off'),
+                 'independent observation: ' + policy,
+                 'pending changes: ' + ('not enrolled' if holds is None else ', '.join(holds) or 'none recorded'),
                  'hosts: %d, approved playbook versions: %d, approved check versions: %d' % (
                      len(hosts_of(load_inventory(self.cfg))), self.approvals.count() - self.approvals.count('checks/'),
                      self.approvals.count('checks/'))]
@@ -4166,7 +4202,8 @@ try {
             lines.append('\nSafety net on the hosts:\n' + self.t_look({'hosts': a['hosts'], 'read': 'guard'}))
         lines.append('\nRecent activity:')
         lines.extend('  ' + x for x in self.audit.tail(10))
-        return '\n'.join(lines)
+        return Report('\n'.join(lines), {'observerConfigured': observer_mode, 'enrolled': holds is not None,
+                                        'pendingJobs': holds or []})
 
 
 def parse_window(v):
@@ -4423,10 +4460,14 @@ TOOLS = [
                      'openWorldHint': True}},
     {'name': 'status', 'title': 'Status',
      'description': 'The server\'s own state: version, project folder, hosts, approvals, lint, running jobs, '
-                    'backups and recent activity from the audit log; with hosts=, the safety net on those hosts '
+                    'pending changes, backups and recent audit activity; with hosts=, the safety net on those hosts '
                     '(an armed change, the last revert). Changes nothing; start here when unsure.',
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern whose guard state to read. Default: none')}},
+     'outputSchema': {'type': 'object', 'properties': {
+         'observerConfigured': {'type': 'boolean'}, 'enrolled': {'type': 'boolean'},
+         'pendingJobs': {'type': 'array', 'items': STR}},
+         'required': ['observerConfigured', 'enrolled', 'pendingJobs']},
      'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}},
     {'name': 'approval_probe', 'title': 'Test chat approval',
      'description': 'Test a native approval card in the current client. Ask only when the user requests the '

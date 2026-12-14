@@ -976,9 +976,8 @@ class ApprovalOrderTest(unittest.TestCase):
         del self.server._load_job, self.server._set
         self.server._save_job(dict(id=jid, kind="linux", tags=["--tags", "web"], targets=["web"],
                                    status="preparing", playbook="test.yml"))
-        enrolled = asm.HostLocks(SimpleNamespace(state=self.server.cfg.state, observer_socket="/fixture"))
-        enrolled.acquire(["web"])
-        enrolled.release()
+        self.server.cfg.observer_socket = "/fixture"
+        self.context(patch.object(asm.observer, "request", return_value=True))
         self.server._finish.side_effect = OSError("lost report")
         self.server._apply_flow(jid, "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
                                 ["ssh"], [], [], "approved", self.inventory, "Publish a config", self.ready)
@@ -1009,14 +1008,26 @@ class ApprovalOrderTest(unittest.TestCase):
                 raise OSError("parent sync failed")
             real_sync(fd)
 
-        with patch.object(asm.observer, "request", return_value=True), patch.object(os, "fsync", side_effect=sync):
+        with patch.object(asm.observer, "request", return_value=True) as request, patch.object(
+                os, "fsync", side_effect=sync):
             self.run_flow()
+        request.assert_not_called()
+        self.server._plan.assert_not_called()
         self.launch.assert_not_called()
         self.assertIn("parent sync failed", self.server._set.call_args.kwargs["error"])
         self.server.cfg.observer_socket = None
         self.run_flow()
         self.launch.assert_not_called()
-        self.assertIn("unresolved change", self.server._set.call_args.kwargs["error"])
+        self.assertIn("observer mode required", self.server._set.call_args.kwargs["error"])
+
+    def test_pending_record_sync_failure_keeps_hold(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        with patch.object(asm.observer, "request", return_value=True), patch.object(
+                asm.HostLocks, "_sync_dirs", side_effect=[None, OSError("record sync failed")]):
+            self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("record sync failed", self.server._set.call_args.kwargs["error"])
+        self.assertEqual(asm.pending_jobs(self.server.cfg), ["unknown"])
 
     def test_failed_launch_precedes_dispatch(self):
         self.launch.side_effect = FileNotFoundError("missing runner")
@@ -1109,6 +1120,27 @@ class JobHistoryTest(unittest.TestCase):
         self.assertEqual(len(ids), 15)
         self.assertEqual(ids[:2], ["010100010000", "01010001ffff"])
         self.assertEqual(ids, [line.split()[0] for line in result.splitlines()])
+
+    def test_enrollment_survives_missing_config_and_reports_orphans(self):
+        status = self.server.t_status({})
+        self.assertFalse(status.structured["enrolled"])
+        pending = Path(self.server.cfg.state, "locks", "pending")
+        pending.mkdir(parents=True)
+        for handler, args in ((self.server.t_apply, {}), (self.server.t_plan, {}), (self.server.t_hands, {}),
+                              (self.server.t_playbook, {"action": "write"}), (self.server.t_hosts, {"action": "add"}),
+                              (self.server.t_look, {"command": "true"}), (self.server.t_look, {"check": "custom"})):
+            with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                handler(args)
+        (pending / "observed").write_text("abcd1234\n")
+        (pending / ("a" * 64)).write_bytes(b"bad data\xff")
+        status = self.server.t_status({})
+        self.assertEqual(status.structured, dict(enrolled=True, observerConfigured=False,
+                                                pendingJobs=["abcd1234", "unknown"]))
+        self.assertIn("required (controller not configured)", status)
+        self.assertIn("pending changes: abcd1234, unknown", status)
+        self.assertNotIn("bad data", status)
+        self.assertIn("running jobs: none", status)
+        self.assertTrue(self.server.t_job({}).structured["jobs"])
 
     def test_status_finds_active_jobs_behind_completed_runs(self):
         self.record("01010000abcd", 99, "running")

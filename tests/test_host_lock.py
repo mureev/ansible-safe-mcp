@@ -50,9 +50,7 @@ os._exit(42)
     def test_unsettled_alias_blocks_observation_and_same_device(self):
         cfg = self.alias_cfg()
         enrolled = asm.HostLocks(SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"))
-        enrolled.acquire(["web"])
-        enrolled.release()
-        held = asm.HostLocks(cfg)
+        held = enrolled
         held.acquire(["direct", "other"])
         try:
             held.reserve("abcde123")
@@ -66,9 +64,24 @@ os._exit(42)
                              (SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"), "database")):
             with self.assertRaisesRegex(asm.ToolError, "unresolved change abcde123"):
                 asm.HostLocks(client).acquire([host])
-        unrelated = asm.HostLocks(cfg)
-        unrelated.acquire(["database"])
-        unrelated.release()
+        with self.assertRaisesRegex(asm.ToolError, "unresolved change"):
+            asm.HostLocks(cfg).acquire(["database"])
+
+    def test_confirmed_job_does_not_restore_unobserved_admission(self):
+        observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
+        ordinary = asm.HostLocks(self.cfg)
+        held = asm.HostLocks(observed)
+        held.acquire(["web"])
+        try:
+            held.reserve("abcde123")
+            held.settle("abcde123", ["web"], {"web": {"outcome": "confirmed"}})
+        finally:
+            held.release()
+        self.assertEqual(asm.pending_jobs(self.cfg), [])
+        with self.assertRaisesRegex(asm.ToolError, "observer mode required"):
+            ordinary.acquire(["database"])
+        held.acquire(["web"])
+        held.release()
 
     def test_release_lets_the_next_client_in(self):
         first = asm.HostLocks(self.cfg)
@@ -81,7 +94,7 @@ os._exit(42)
     def test_worker_outlives_controller_lock_handles(self):
         import subprocess
         observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
-        for cfg, target in ((observed, "database"), (self.cfg, "web")):
+        for cfg, target in ((self.cfg, "web"), (observed, "database")):
             held = asm.HostLocks(cfg)
             held.acquire(["web"])
             self.addCleanup(held.release)
@@ -97,13 +110,17 @@ os._exit(42)
                 finally:
                     worker.communicate(b"x", timeout=10)
             self.assertEqual(worker.returncode, 0)
-            contender.acquire([target])
-            contender.release()
+            if cfg is observed:
+                with self.assertRaisesRegex(asm.ToolError, "observer mode required"):
+                    contender.acquire([target])
+            else:
+                contender.acquire([target])
+                contender.release()
 
     def test_observation_excludes_other_targets_across_processes(self):
         import subprocess
         observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
-        for first, second in ((observed, observed), (observed, self.cfg), (self.cfg, observed)):
+        for first, second in ((self.cfg, observed), (observed, observed), (observed, self.cfg)):
             held = asm.HostLocks(first)
             held.acquire(["web"])
             try:
@@ -124,7 +141,7 @@ sys.exit(1)
                                cwd=Path(asm.__file__).parent, check=True, timeout=15)
             finally:
                 held.release()
-            next_run = asm.HostLocks(second)
+            next_run = asm.HostLocks(observed)
             next_run.acquire(["database"])
             next_run.release()
 

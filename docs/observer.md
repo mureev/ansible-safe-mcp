@@ -2,9 +2,9 @@
 
 An administrator can set `ASM_OBSERVER_SOCKET` in the MCP server launch environment to the absolute
 path of a trusted Unix stream socket. Configure every client and restart the servers. Unset preserves
-the usual confirmation flow. Empty, unreachable or refusing endpoints stop observed jobs. This option
+the usual confirmation flow only in a state directory that has never been enrolled. Empty, unreachable or refusing endpoints stop observed jobs. This option
 covers single-target apply, including saved approvals. It does not govern standalone Ansible,
-other clients without the setting, or changes made outside MCP.
+clients with separate state, or changes made outside MCP.
 
 An observed apply takes an exclusive lock across targets before the guarded run.
 Ordinary applies take a shared lock, so they can still run on distinct hosts while
@@ -15,9 +15,12 @@ leaves the lock in place until the last inherited copy closes.
 
 The first exclusive admission creates `locks/pending` under the state directory.
 Reconcile all older work before enrollment. Keep this directory even when empty.
-All updated clients sharing it record the job ID before dispatch, including ordinary
-clients after enrollment. Observed jobs block every target. Ordinary jobs block the
-same inventory name, pinned key aliases and any observed run. A normal successful
+After enrollment, updated clients without an observer cannot apply, plan, run hands,
+edit project or inventory, or run custom look commands and checks. This includes
+previously started clients on their next request. Stop all existing work before
+enrollment. The controller checks again under the admission lock before guarded
+execution. Observed jobs record the ID before dispatch and block every target.
+Old pending records also hold all targets. A normal successful
 confirmation of every target clears the records. Even a launch error, a reported
 rollback, or loss of the controller can leave a hold. There is no expiry or MCP
 override. Job status and emergency revert remain available.
@@ -64,7 +67,9 @@ The server restricts look to shipped reads and hosts to list and test.
 It rejects commands and project check scripts before host selection or approval, including
 previously approved scripts. Check the required readings before enabling this mode. Preserve
 an independent owner recovery path. The status tool reports whether observation is required,
-without probing the socket. Review the installed reads, trusted plan code, backup access and
+without probing the socket. Read `enrolled`, `observerConfigured` and `pendingJobs`
+together. Pending IDs are independent of job history and include active work.
+An unknown record needs investigation. An empty list grants no authority to retry. Review the installed reads, trusted plan code, backup access and
 credential isolation separately. These restrictions do not isolate the controller process.
 
 The owner supplies the observer. Protect the launcher, installed server, collection, socket directory,

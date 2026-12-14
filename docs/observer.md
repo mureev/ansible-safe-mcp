@@ -20,6 +20,15 @@ leaves the lock in place until the last inherited copy closes.
 
 The first exclusive admission creates `locks/pending` under the state directory.
 Reconcile all older work before enrollment. Keep this directory even when empty.
+Under the exclusive lock, each observed apply checks retained job IDs before its
+remote dry run. Missing or unreadable records, active or interrupted jobs and unknown
+statuses stop admission across targets, including jobs outside the recent list.
+No PID or age assumption clears a record. This check also includes plan and check jobs.
+Wait for current work to finish. For abandoned jobs follow the reconciliation steps
+below. Preserve the job directory until emergency revert and status are no longer
+needed. Only then may the administrator archive that directory outside the jobs
+tree. Keep the disposition and original evidence. Terminal status alone cannot
+establish service health, worker exit or successful rollback.
 After enrollment, updated clients without an observer cannot apply, plan, run hands,
 edit project or inventory, or run custom look commands and checks. This includes
 previously started clients on their next request. Stop all existing work before

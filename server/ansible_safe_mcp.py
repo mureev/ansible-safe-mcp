@@ -1621,6 +1621,34 @@ def require_controller(cfg):
         raise ToolError(MISSING_OBSERVER)
 
 
+def require_quiescent_history(jobs, current):
+    """Check all retained job records under the exclusive admission lock, without updating them."""
+    def unique_fields(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError()
+        return record
+
+    for name in sorted(os.listdir(jobs)):
+        if name == current or not re.fullmatch(r'[0-9a-f]{8,16}', name):
+            continue
+        try:
+            directory = os.path.join(jobs, name)
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                raise ValueError()
+            fd = os.open(os.path.join(directory, 'job.json'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError()
+                record = json.load(stream, object_pairs_hook=unique_fields)
+            if not isinstance(record, dict) or record.get('id') != name:
+                raise ValueError()
+        except (OSError, ValueError, RecursionError):
+            raise ToolError('cannot verify prior job %s, preserve its records for administrator review' % name) from None
+        if record.get('status') not in ('done', 'declined', 'failed'):
+            raise ToolError('unresolved prior job %s, check workers and recovery before administrator review' % name)
+
+
 class HostLocks:
     """One change per physical host across clients: an exclusive lock held for the whole guarded run.
 
@@ -3028,6 +3056,8 @@ class Server:
             locks = HostLocks(self.cfg)
             locks.acquire(targets)
             self.host_locks[job_id] = locks
+            if getattr(self.cfg, 'observer_socket', None) is not None:
+                require_quiescent_history(self.cfg.jobs, job_id)
 
             def verify_version():
                 findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))

@@ -1042,6 +1042,50 @@ class ApprovalOrderTest(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertIn("observer mode required", self.server._set.call_args.kwargs["error"])
 
+    def test_observed_dispatch_needs_resolved_prior_writers(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        jobs = Path(self.server.cfg.jobs)
+        prior = jobs / "11110000"
+        prior.mkdir()
+        record = prior / "job.json"
+        for index in range(16):
+            directory = jobs / f"2222000{index:x}"
+            directory.mkdir()
+            (directory / "job.json").write_text(json.dumps(dict(id=directory.name, status="done", started=index+2)))
+        with patch.object(asm.observer, "request", return_value=False) as request:
+            for status in ("running", "interrupted", "preparing", "planning", "awaiting-approval", "unknown"):
+                body = json.dumps(dict(id=prior.name, status=status, started=1, targets=["other"]))
+                record.write_text(body)
+                self.run_flow()
+                self.server._plan.assert_not_called()
+                request.assert_not_called()
+                self.launch.assert_not_called()
+                self.assertIn("prior job", self.server._set.call_args.kwargs["error"])
+                self.assertEqual(record.read_text(), body)
+                self.assertFalse(self.server.host_locks)
+            for damaged in ("{", '{"id":"11110000","status":"running","status":"done"}',
+                            '{"id":"11110001","status":"done"}'):
+                record.write_text(damaged)
+                self.run_flow()
+                self.server._plan.assert_not_called()
+            record.unlink()
+            self.run_flow()
+            self.server._plan.assert_not_called()
+            completed = prior / "saved.json"
+            completed.write_text(json.dumps(dict(id=prior.name, status="done")))
+            record.symlink_to(completed)
+            self.run_flow()
+            self.server._plan.assert_not_called()
+            record.unlink()
+            for status in ("declined", "failed"):
+                record.write_text(json.dumps(dict(id=prior.name, status=status)))
+                asm.require_quiescent_history(jobs, "test-job")
+            record.write_text(completed.read_text())
+            self.run_flow()
+            self.server._plan.assert_called_once()
+            request.assert_called_once()
+            self.launch.assert_not_called()
+
     def test_pending_record_sync_failure_keeps_hold(self):
         self.server.cfg.observer_socket = "/example/observer"
         with patch.object(asm.observer, "request", return_value=True), patch.object(

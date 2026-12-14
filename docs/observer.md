@@ -35,6 +35,12 @@ Check Task Scheduler, snapshot permissions and
 actual recovery on a disposable Windows machine before relying on this change.
 The Linux PowerShell fixture simulates scheduler and ACL calls.
 
+OpenWrt requires the same job ID for arm, cancel and revert. Finish older guards
+before upgrading any client. A failed reload retains the snapshot and reverting
+marker. Inspect them before retrying with the original ID. The controller checks
+UCI before and after the operation. Matching UCI does not establish runtime or
+non-UCI restoration. The timer and snapshot are in RAM and cannot survive reboot.
+
 When configured, the server disables hands and limits playbook to list, read and lint.
 Stage and review changes separately, including one-offs, then use apply. Protect the
 reviewed project from other writers. The server does not verify Git publication.

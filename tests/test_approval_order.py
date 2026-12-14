@@ -115,7 +115,10 @@ class ApprovalOrderTest(unittest.TestCase):
                     self.server._run_windows("test-job", "test.yml", ["web"], [], 60, [], observation=observation)
                     self.assertIn("-Id 'test-job'", win.call_args.args[3])
                 elif kind == "openwrt":
-                    ssh.side_effect = [success, (0, "armed: test"), success, reverted, success]
+                    config = (0, "network.lan=interface")
+                    ssh.side_effect = [config, arm, success, reverted, config]
+                    asm.run_playbook.return_value = ({"tasks": [
+                        {"action": "raw", "hosts": {"web": {"status": "changed"}}}]}, "", 0)
                     self.server._run_openwrt("test-job", "test.yml", "vars", ["web"], [], 60, observation=observation)
                 else:
                     ssh.side_effect = [arm, success, reverted]

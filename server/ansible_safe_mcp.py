@@ -1246,6 +1246,17 @@ def routeros_kv(text):
     return out
 
 
+OPENWRT_INSTALL = """umask 077
+d="$R/tmp/asm-guard"
+mkdir "$d" 2>/dev/null || {
+  [ ! -L "$d" ] && [ -d "$d" ] && [ "$(stat -c %%u "$d")" = "$(id -u)" ] || exit 5
+  case "$(stat -c %%a "$d")" in 7[0145][0145]) ;; *) exit 5;; esac
+}
+p=$(mktemp "$d/installer.XXXXXX") || exit 5
+trap 'rm -f "$p"' 0
+cat > "$p" && sh "$p" arm %d %s"""
+
+
 def guard_receipt(rc, text, job_id, expected):
     fields = {}
     for line in text.splitlines():
@@ -1481,7 +1492,7 @@ READS = {
         'disk': 'df -h; echo; du -sh /overlay/upper 2>/dev/null',
         'updates': '(opkg list-upgradable 2>/dev/null || apk list --upgradable 2>/dev/null) | head -50',
         'logs': 'logread | tail -n 200',
-        'guard': 'sh "$R"/tmp/asm-guard/guard.sh status 2>/dev/null || echo "asm-guard: not armed"',
+        'guard': 'sh "$R"/tmp/asm-guard/guard.sh status 2>/dev/null || { echo "asm-guard: UNKNOWN"; exit 1; }',
     },
     'synology': {
         'overview': 'hostname; cat /etc.defaults/VERSION 2>/dev/null | grep -E "productversion|buildnumber"; uptime; '
@@ -3243,16 +3254,16 @@ class Server:
             lu, cu = hv['asm_look_user'], hv['asm_change_user']
             lk, ck = hv.get('asm_look_key'), hv.get('asm_change_key')
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
-            rc, before = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null | sort', key=lk, timeout=60)
-            before = before if rc == 0 else None
+            rc, before = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null', key=lk, timeout=60)
+            if rc != 0 or not before.strip():
+                r.update(outcome='not-armed', detail='no UCI baseline')
+                continue
             rc, out = routeros.ssh_exec(
                 hv, cu, kh,
-                'mkdir -p "$R/tmp/asm-guard" && cat > "$R/tmp/asm-guard/guard.sh.new.$$" '
-                '&& mv "$R/tmp/asm-guard/guard.sh.new.$$" "$R/tmp/asm-guard/guard.sh" && %s arm %d'
-                % (G.replace('/tmp', '"$R"/tmp'), window),
+                OPENWRT_INSTALL % (window, shlex.quote(job_id)),
                 key=ck, timeout=60, stdin=guard)
-            if rc != 0 or 'armed:' not in out:
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' %
+            if not guard_receipt(rc, out, job_id, 'armed'):
+                r.update(outcome='unverified', detail='guard arm not verified, no change commands sent: %s' %
                          out.strip()[-300:])
                 note('%s: %s' % (host, r['detail']))
                 continue
@@ -3275,13 +3286,15 @@ class Server:
                     break
             if doc is None and not failed:
                 failed = 'ansible did not finish: %s' % err[-400:]
+            if not failed and (prc != 0 or not r['changed']):
+                failed = 'incomplete run: nonzero exit or no successful command'
             gx = G.replace('/tmp', '"$R"/tmp')
 
             def guard_cmd(action):
-                return routeros.ssh_exec(hv, cu, kh, '%s %s' % (gx, action), key=ck, timeout=60)
+                return routeros.ssh_exec(hv, cu, kh, '%s %s %s' % (gx, action, shlex.quote(job_id)), key=ck, timeout=60)
             if failed:
                 rc, out = guard_cmd('revert failed')
-                r.update(outcome='reverted-now' if 'reverted' in out else 'not-confirmed',
+                r.update(outcome='reverted-now' if guard_receipt(rc, out, job_id, 'reverted') else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
                 rc, fresh = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=30)
@@ -3298,26 +3311,28 @@ class Server:
                     bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = guard_cmd('revert check-failed')
-                    if 'reverted' in out:
+                    if guard_receipt(rc, out, job_id, 'reverted'):
                         r.update(outcome='reverted-now', detail='a check failed after the change')
                     else:
-                        r.update(outcome='not-confirmed', detail='a check failed and the device could not be reached '
-                                                                 'to revert now; it reverts at its deadline')
+                        r.update(outcome='unverified', detail='check failed and restoration was not verified. '
+                                                             'Inspect the device and snapshot before retry.')
                 else:
                     rc, out = guard_cmd('cancel')
-                    if 'cancelled' in out:
+                    if guard_receipt(rc, out, job_id, 'confirmed'):
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not cancel the guard: %s' % out.strip()[-200:])
-            note('%s: %s' % (host, r['outcome']))
-            if before is not None:
+            if r['outcome'] in ('confirmed', 'reverted-now'):
                 time.sleep(2 if r['outcome'] == 'reverted-now' else 0)
-                rc, after = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null | sort', key=lk, timeout=60)
+                rc, after = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null', key=lk, timeout=60)
+                if rc != 0 or not after.strip() or (r['outcome'] == 'reverted-now' and before != after):
+                    r.update(outcome='unverified', detail='UCI evidence incomplete or rollback differs')
                 if rc == 0:
                     import difflib as _d
                     diff = list(_d.unified_diff(before.splitlines(), after.splitlines(), 'before', 'after',
                                                 lineterm='', n=0))
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
+            note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)

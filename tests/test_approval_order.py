@@ -964,11 +964,48 @@ class ApprovalOrderTest(unittest.TestCase):
                 self.assertEqual(plan["paths"], {"/etc/systemd/system/example.timer"})
                 self.assertEqual(plan["services"], ["example.timer"])
 
+    def test_saved_apply_failure_after_dispatch_and_legacy_record(self):
+        jid = "abcd1234"
+        (Path(self.server.cfg.jobs) / jid).mkdir()
+        self.server.jobs_lock = threading.Lock()
+        del self.server._load_job, self.server._set
+        self.server._save_job(dict(id=jid, kind="linux", tags=["--tags", "web"], targets=["web"],
+                                   status="preparing", playbook="test.yml"))
+        self.server._finish.side_effect = OSError("lost report")
+        self.server._apply_flow(jid, "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                ["ssh"], [], [], "approved", self.inventory, "Publish a config", self.ready)
+        self.assertIn("run", self.order)
+        reader = asm.Server.__new__(asm.Server)
+        reader.cfg = self.server.cfg
+        for status in ("interrupted", "failed"):
+            if status == "failed":
+                self.server._save_job(dict(id=jid, status=status, playbook="test.yml",
+                                           targets=["web"], error="lost report"))
+            report = reader.t_job({"id": jid})
+            self.assertEqual(report.structured["status"], status)
+            for message in (str(report), report.structured["reason"]):
+                self.assertIn("before retrying", message)
+                self.assertIn("lost report", message)
+                self.assertNotIn("did not run", message)
+            self.assertNotIn("outcomes", report.structured)
+
+    def test_failed_launch_precedes_dispatch(self):
+        self.launch.side_effect = FileNotFoundError("missing runner")
+        self.run_flow()
+        self.server._finish.assert_not_called()
+        failure = self.server._set.call_args.kwargs
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("before guarded execution", failure["detail"])
+        self.assertIn("missing runner", failure["error"])
+
     def test_failed_dry_run_skips_the_guarded_apply(self):
         self.server._plan.side_effect = asm.ToolError("dry run failed")
         self.run_flow()
         self.launch.assert_not_called()
-        self.assertIn("dry run failed", self.server._set.call_args.kwargs["error"])
+        failure = self.server._set.call_args.kwargs
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("before guarded execution", failure["detail"])
+        self.assertIn("dry run failed", failure["error"])
 
     def test_changed_playbook_stops_before_dry_run(self):
         with patch.object(asm, "version_hash", return_value="different"):

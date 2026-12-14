@@ -2862,6 +2862,7 @@ class Server:
     def _apply_flow(self, job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h,
                     target_inventory, why, ready, approval_targets=None, hash_options=None, directory=None,
                     chat_approved=False):
+        dispatched = False
         try:
             approval_targets = targets if approval_targets is None else approval_targets
             hash_options = hash_options or {}
@@ -2976,6 +2977,7 @@ class Server:
             vf = os.path.join(jd, 'vars.yml')
             if plan is None:
                 write_vars(vf, 'change', params)
+                dispatched = True
                 if kind == 'openwrt':
                     self._run_openwrt(job_id, path, vf, targets, checks, window, observation=observation)
                 elif kind == 'windows':
@@ -3051,6 +3053,7 @@ class Server:
                 proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=env,
                                         pass_fds=tuple(locks.fds),
                                         stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
+                dispatched = True
             # The server still owns the job while it reads the result and handles a failed apply.
             if not observation:
                 self._finish(job_id, proc)
@@ -3075,7 +3078,13 @@ class Server:
                                             stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
             self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True)
         except Exception as e:
-            self._set(job_id, status='failed', error='%s: %s' % (type(e).__name__, e))
+            error = '%s: %s' % (type(e).__name__, e)
+            if dispatched:
+                self._set(job_id, status='interrupted', finished=time.time(), error=error,
+                          detail=UNKNOWN_APPLY + ' ' + error)
+            else:
+                self._set(job_id, status='failed', finished=time.time(), error=error,
+                          detail='Stopped before guarded execution. ' + error, results={})
         finally:
             locks = self.host_locks.pop(job_id, None)
             if locks is not None:
@@ -3724,10 +3733,10 @@ class Server:
             return 'Job %s: %s (version %s) did not run: %s. Nothing changed.' % (
                 job_id, job['playbook'], v, approval_stop(job.get('error') or ''))
         if st == 'failed':
-            return 'Job %s: %s did not run. %s' % (job_id, job['playbook'], job.get('error', ''))
+            return 'Job %s: %s failed. %s' % (job_id, job['playbook'], job_summary(job).get('reason', ''))
         if st == 'interrupted':
             return 'Job %s: %s on %s: INTERRUPTED: %s' % (job_id, job['playbook'], ', '.join(job['targets']),
-                                                         job.get('detail', ''))
+                                                         job_summary(job).get('reason', UNKNOWN_APPLY))
         if job.get('approval') == 'temporary owner grant':
             head = 'Approved by a temporary owner grant (version %s). ' % v
         elif job.get('approval') == 'chat':
@@ -4113,6 +4122,10 @@ def plan_outcome(host_plan):
     return 'changes' if host_plan['changes'] else 'no-changes'
 
 
+UNKNOWN_APPLY = ('Host changes may have run. Verify guard state, actual service behavior and any rollback '
+                 'before retrying.')
+
+
 def job_summary(job):
     """Publish the same status from the live job and the saved record, including older records."""
     summary = {'jobId': job['id'], 'kind': job.get('type', 'apply'), 'status': job['status'],
@@ -4127,6 +4140,8 @@ def job_summary(job):
     reason = job.get('detail') or job.get('error')
     if job['status'] == 'declined':
         reason = approval_stop(job.get('error') or '')
+    elif job['status'] == 'failed' and summary['kind'] == 'apply' and not job.get('detail'):
+        reason = UNKNOWN_APPLY + ' ' + (reason or '')  # older records did not distinguish dispatch
     elif not reason and job['status'] == 'failed' and job.get('text'):
         reason = job['text']  # older Plan and check jobs stored failures only as text
     if reason:
@@ -4323,7 +4338,7 @@ TOOLS = [
     {'name': 'job', 'title': 'Jobs',
      'description': 'Follow an apply or a long plan: status (optionally waiting wait_s), list the recent jobs, '
                     'extend a confirmation window, or revert (undo the change now, while its window is open). '
-                    'A job whose server stopped shows as interrupted: the host\'s own timer still restores it.',
+                    'A job whose server stopped shows as interrupted: verify the host outcome before retrying.',
      'inputSchema': {'type': 'object', 'properties': {
          'id': S('the job id an apply or plan returned'),
          'action': S('status (default), list, extend or revert', enum=['status', 'list', 'extend', 'revert']),

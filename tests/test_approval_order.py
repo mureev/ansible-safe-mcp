@@ -363,6 +363,30 @@ class ApprovalOrderTest(unittest.TestCase):
                     self.server, "_look_ansible", return_value={"web": "healthy"}):
                 self.assertIn("healthy", self.server.t_look(dict(hosts="web", read="overview")))
 
+    def test_observer_docker_lifecycle(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        with patch.object(self.server, "_resolve", return_value=["web"]), patch.object(
+                self.server, "_look_ansible", return_value={"web": "sample"}) as look:
+            self.server.t_look(dict(hosts="web", read="docker_lifecycle"))
+            self.assertEqual(look.call_args.args[2], [("linux", asm.DOCKER_LIFECYCLE)])
+        fixture = """
+        sudo() {
+            case "$3" in
+                ps) echo "$id" ;;
+                inspect) echo sample; id=changed; return "$inspect_rc" ;;
+                *) return 1 ;;
+            esac
+        }
+        date() { echo boundary; }
+        """
+        for initial, rc, success in (("changed", 0, True), ("old", 0, False),
+                                     ("changed", 1, False), ("", 0, False)):
+            proc = self.real_popen(["sh", "-c", fixture + asm.DOCKER_LIFECYCLE],
+                                   env=dict(id=initial, inspect_rc=str(rc)), stdout=-1, text=True)
+            out, _ = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode == 0, success)
+            self.assertEqual(out.splitlines().count("boundary"), 2 if success else 1)
+
     def test_observer_preserves_reviewed_inputs(self):
         project = Path(self.server.cfg.project)
         play = project / "playbooks" / "test.yml"

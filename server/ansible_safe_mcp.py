@@ -1496,6 +1496,16 @@ def parse_routeros_check(script):
 
 # ------------------------------------------------------------------------------------------------ the server
 
+# Bound the snapshot with host timestamps. A changing inventory or failed
+# inspection must leave no closing timestamp. Do not emit labels or environment.
+DOCKER_LIFECYCLE = (
+    'set -e; date +%s%N; ids=$(sudo -n docker ps -aq --no-trunc); test -n "$ids"; '
+    'sudo -n docker inspect --type container --format ' + shlex.quote(
+        '{{.Name}} {{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}} '
+        '{{with index .State "Health"}}{{.Status}}{{else}}none{{end}}') +
+    ' -- $ids; after=$(sudo -n docker ps -aq --no-trunc); test "$ids" = "$after"; date +%s%N'
+)
+
 READS = {
     'linux': {
         'overview': 'hostname; uptime; echo; df -h -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | '
@@ -1503,6 +1513,7 @@ READS = {
                     ' | head -20',
         'services': 'systemctl list-units --type=service --state=running --no-legend --no-pager | head -150; '
                     'echo "--- failed:"; systemctl --failed --no-legend --no-pager',
+        'docker_lifecycle': DOCKER_LIFECYCLE,
         'containers': 'sudo -n docker ps -a --format json 2>/dev/null || docker ps -a --format json',
         'disk': 'df -h -x tmpfs -x devtmpfs -x overlay -x squashfs; echo; '
                 'du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -15',
@@ -4396,9 +4407,9 @@ TOOLS = [
                     + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern, e.g. web-1, home or web:&prod'),
-         'read': S('overview, services, containers, logs (with unit/container/since/grep/lines), disk, updates, '
+         'read': S('overview, services, containers, docker_lifecycle (Linux), logs (with unit/container/since/grep/lines), disk, updates, '
                    'interfaces, guard (is a change armed; was one reverted) or python',
-                   enum=['overview', 'services', 'containers', 'logs', 'disk', 'updates', 'interfaces', 'guard',
+                   enum=['overview', 'services', 'containers', 'docker_lifecycle', 'logs', 'disk', 'updates', 'interfaces', 'guard',
                          'python']),
          'command': S('a read-only shell command (PowerShell on Windows, RouterOS CLI on routers), run as the look '
                       'account'),

@@ -81,6 +81,14 @@ When configured, the server disables hands and limits playbook to list, read and
 Stage and review changes separately, including one-offs, then use apply. Protect the
 reviewed project from other writers. The server does not verify Git publication.
 
+On Linux, use `look read=docker_lifecycle` for a fixed Docker snapshot with
+full container and image IDs, name, state, start time, restart count and health.
+It requires noninteractive sudo for Docker ps and inspect and GNU date.
+Require both nanosecond timestamp lines and the entire expected inventory.
+An empty or changing ID list, a command failure or truncated output makes
+the snapshot unusable. Compare snapshots across the operation. Matching
+processes alone cannot establish consumer health.
+
 The server restricts look to shipped reads and hosts to list and test.
 It rejects commands and project check scripts before host selection or approval, including
 previously approved scripts. Check the required readings before enabling this mode. Preserve

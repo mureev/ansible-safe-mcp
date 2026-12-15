@@ -18,6 +18,20 @@ import ansible_safe_mcp as asm
 import guarded_ssh
 
 
+class PendingGuardRead(unittest.TestCase):
+    def test_interrupted_transition_is_not_idle(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            for kind in ("macos", "synology"):
+                command = "D=" + shlex.quote(root) + ";" + asm.READS[kind]["guard"].split(";", 1)[1]
+                for marker in ("extending.123", "reverting", "confirming"):
+                    path = Path(root) / marker
+                    path.write_text("example 100\n")
+                    result = subprocess.check_output(["sh", "-c", command], text=True)
+                    self.assertEqual(result.strip(), "state=" + marker.split(".")[0])
+                    path.unlink()
+
+
 class ApprovalOrderTest(unittest.TestCase):
     def context(self, manager):
         value = manager.__enter__()

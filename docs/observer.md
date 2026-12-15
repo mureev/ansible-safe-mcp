@@ -21,6 +21,15 @@ servers to run the updated code with the same protected state directory. The gua
 ansible-playbook process inherits the lock descriptors. Closing the server's copy
 leaves the lock in place until the last inherited copy closes.
 
+The POSIX guard checks expiry before confirming or extending and again after
+potentially slow timer cancellation or writer shutdown. If an extension stops
+on a detached or launchd backend, check for `state=extending`. Treat the timer
+as unverified. Stop other writers, verify the job and request rollback by its
+original ID. A live extension process or a reused process ID can prevent
+recovery. Do not remove the marker or start another change. Verify the actual
+service after restore. A host without boot integration cannot guarantee
+automatic recovery of an interrupted timer replacement.
+
 The first exclusive admission creates `locks/pending` under the state directory.
 Reconcile all older work before enrollment. Keep this directory even when empty.
 Under the exclusive lock, each observed apply checks retained job IDs before its

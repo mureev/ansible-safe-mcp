@@ -1528,6 +1528,11 @@ def docker_snapshot(*, history=False):
 DOCKER_LIFECYCLE = docker_snapshot()
 DOCKER_HEALTH = docker_snapshot(history=True)
 
+POSIX_PENDING = ('elif [ -e "$D/reverting" ]; then echo state=reverting; '
+                 'elif [ -e "$D/confirming" ]; then echo state=confirming; '
+                 'else state=idle; for marker in "$D"/extending.*; do '
+                 '[ ! -f "$marker" ] || state=extending; done; echo "state=$state"; fi; ')
+
 READS = {
     'linux': {
         'overview': 'hostname; uptime; echo; df -h -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | '
@@ -1561,7 +1566,7 @@ READS = {
         'updates': 'cat /etc.defaults/VERSION 2>/dev/null; echo "(DSM updates: Control Panel > Update & Restore)"',
         'interfaces': 'ip -br addr 2>/dev/null || ifconfig; echo; ip route 2>/dev/null | head -15',
         'logs': '{ sudo -n journalctl --no-pager -n 200 -p warning 2>/dev/null || tail -n 200 /var/log/messages; }',
-        'guard': 'D=/var/lib/ansible-confirmed; if [ -e $D/armed ]; then echo "state=armed"; else echo state=idle; fi; '
+        'guard': 'D=/var/lib/ansible-confirmed; if [ -e $D/armed ]; then echo "state=armed"; ' + POSIX_PENDING +
                  '[ -e $D/last ] && echo "last=$(sudo -n cat $D/last 2>/dev/null || cat $D/last 2>/dev/null)"; true',
     },
     'macos': {
@@ -1573,7 +1578,7 @@ READS = {
         'interfaces': 'ifconfig | grep -E "^[a-z]|inet "; echo; netstat -rn -f inet | head -15',
         'logs': 'log show --last 1h --predicate "messageType == error" --style compact 2>/dev/null | tail -n 200',
         'guard': 'D=/var/db/ansible-confirmed; if [ -e $D/armed ]; then echo "state=armed $(cat $D/armed)"; '
-                 'else echo state=idle; fi; [ -e $D/last ] && echo "last=$(cat $D/last)"; true',
+                 + POSIX_PENDING + '[ -e $D/last ] && echo "last=$(cat $D/last)"; true',
         'python': 'for p in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do [ -x $p ] && '
                   'echo "$p: $($p --version 2>&1 | head -1)"; done; xcode-select -p 2>&1',
     },

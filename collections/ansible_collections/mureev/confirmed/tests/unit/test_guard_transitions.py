@@ -22,7 +22,18 @@ has_systemd() {
 }
 is_darwin() { [ "${FAKE_DARWIN:-}" = yes ]; }
 install_boot_unit() { [ "${FAIL_BOOT_UNIT:-}" != yes ]; }
-systemctl() { return 0; }
+systemctl() {
+  if [ "$1" = show ]; then
+    if [ -e "$D/queried" ] && [ "${LATE_EDIT:-}" = yes ]; then
+      echo "Id=other.service"; echo "NeedDaemonReload=yes"; return 0
+    fi
+    : > "$D/queried"
+    printf '%s\n' "${MANAGER-Id=fixture.service
+NeedDaemonReload=no}"
+    return "${SHOW_RC:-0}"
+  fi
+  return 0
+}
 schedule() {
   if [ "${FAIL_SCHEDULE:-}" = yes ]; then return 1; fi
   printf '%s %s\n' "$1" "$2" >> "$D/schedules"
@@ -110,6 +121,31 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         while not (self.state / name).exists():
             self.assertLess(time.monotonic(), deadline, "timed out waiting for " + name)
             time.sleep(0.02)
+
+    def test_arm_requires_clean_manager_before_snapshot_and_boot_setup(self):
+        clean = "Id=fixture.service\nNeedDaemonReload=no"
+        for index, value in enumerate(("", "Id=incomplete", clean + "\n\n" + clean,
+                                      clean + "\n\nId=other.service\nNeedDaemonReload=yes",
+                                      "NeedDaemonReload=no\nId=fixture.service")):
+            request = self.request("fixture" + str(index))
+            result = self.run_guard("arm", "current", 120, request, MANAGER=value,
+                                    SHOW_RC="1" if index == 4 else "0")
+            self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+            self.assertFalse(request.exists())
+            self.assertFalse((self.state / "snap").exists())
+            self.assertFalse((self.state / "armed").exists())
+        (self.state / "queried").unlink()
+        result = self.run_guard("arm", "current", 120, self.request("late"), LATE_EDIT="yes")
+        self.assertEqual(result.returncode, 5)
+        self.assertFalse((self.state / "schedules").exists())
+        self.assertFalse((self.state / "armed").exists())
+
+    def test_pending_manager_edits_do_not_block_recovery(self):
+        result = self.run_guard("arm", "current", 120, self.request("fixture"),
+                                MANAGER="NeedDaemonReload=no\nId=other.timer\n\nId=fixture.service\nNeedDaemonReload=no")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.run_guard("revert", "timeout", "current", SHOW_RC="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_two_concurrent_arms_preserve_the_first_snapshot(self):
         first = self.run_guard("arm", "first", 120, self.request("first"),

@@ -170,6 +170,26 @@ stop_writers() {
   [ ! -d "$worker_group" ] || grep -qx 'populated 0' "$worker_group/cgroup.events"
 }
 
+# Boot recovery setup and rollback reload the whole manager. Do not pick up
+# another operator's pending unit edits while preparing a new change.
+manager_clean() {
+  (
+    export LC_ALL=C
+    units=$(systemctl show --no-pager --all --property=Id,NeedDaemonReload '*') || exit 1
+    printf '%s\n' "$units" | awk '
+      BEGIN { RS=""; FS="\n" }
+      {
+        if (NF != 2) exit 1
+        if ($1 == "NeedDaemonReload=no") id=$2
+        else if ($2 == "NeedDaemonReload=no") id=$1
+        else exit 1
+        if (id !~ /^Id=.+/ || seen[id]++) exit 1
+      }
+      END { if (!NR) exit 1 }
+    '
+  )
+}
+
 install_boot_unit() {
   boot_unit=/etc/systemd/system/ansible-confirmed-boot.service
   boot_tmp=$(mktemp "$boot_unit.XXXXXX") || return 1
@@ -227,6 +247,10 @@ arm() {
     echo "error=another change is armed or completing here ($(cat "$D/armed" "$D/reverting" "$D/confirming" 2>/dev/null)); resolve it first"
     rm -rf "$req"; return 3
   fi
+  if has_systemd && ! manager_clean; then
+    echo "error=pending or unreadable systemd unit changes, nothing armed"
+    rm -rf "$req"; return 5
+  fi
   rm -rf "${D:?}/snap"; mkdir -p "${D:?}/snap"
   mv "$req" "$D/snap/req" || { echo "error=request missing"; return 2; }
   : > "$D/snap/present"; : > "$D/snap/absent"
@@ -266,7 +290,7 @@ arm() {
   if is_darwin; then echo launchd > "$D/backend"
   elif has_systemd; then echo systemd > "$D/backend"; else echo detached > "$D/backend"; fi
   chmod 644 "$D/backend"
-  if [ "$(backend)" = systemd ] && ! install_boot_unit; then
+  if [ "$(backend)" = systemd ] && ! { manager_clean && install_boot_unit; }; then
     rm -rf "${D:?}/snap"
     echo "error=could not enable boot recovery, nothing armed"; return 5
   fi

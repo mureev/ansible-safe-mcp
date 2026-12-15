@@ -156,6 +156,19 @@ A failed prepare stops before arming. A failed verify follows the ordinary faile
 Verify the actual rollback and external effects separately. Host confirmation alone does not establish
 safe retirement of the old service or recovery of persistent data.
 
+## Pending unit changes
+
+On systemd hosts the POSIX guard checks loaded units before taking a new
+snapshot and again before installing boot recovery. A manager reload can
+pick up unrelated edits. A pending reload, incomplete records or an unreadable
+manager stops arming. Reconcile the pending edits with their owner before
+retrying. Do not reload the manager just to clear the check.
+
+This applies with or without an observer. The checks cannot detect every
+unloaded file or prevent concurrent edits after sampling. Coordinate other
+writers through the entire change window. A pending edit never blocks an
+already armed rollback, which may itself reload unrelated changes.
+
 ## Per-run rollback service on Linux with systemd
 
 For a reviewed play that compensates an external write, declare literal

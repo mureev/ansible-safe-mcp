@@ -369,6 +369,13 @@ class ApprovalOrderTest(unittest.TestCase):
                 self.server, "_look_ansible", return_value={"web": "sample"}) as look:
             self.server.t_look(dict(hosts="web", read="docker_lifecycle"))
             self.assertEqual(look.call_args.args[2], [("linux", asm.DOCKER_LIFECYCLE)])
+            self.server.t_look(dict(hosts="web", read="docker_health"))
+            self.assertEqual(look.call_args.args[2], [("linux", asm.DOCKER_HEALTH)])
+        for field in (".FailingStreak", ".End", ".ExitCode", '"Interval"', '"Timeout"'):
+            self.assertIn(field, asm.DOCKER_HEALTH)
+            self.assertNotIn(field, asm.DOCKER_LIFECYCLE)
+        for field in (".Output", ".Test", ".Env", ".Labels", ".Args"):
+            self.assertNotIn(field, asm.DOCKER_HEALTH)
         fixture = """
         sudo() {
             case "$3" in
@@ -379,13 +386,14 @@ class ApprovalOrderTest(unittest.TestCase):
         }
         date() { echo boundary; }
         """
-        for initial, rc, success in (("changed", 0, True), ("old", 0, False),
-                                     ("changed", 1, False), ("", 0, False)):
-            proc = self.real_popen(["sh", "-c", fixture + asm.DOCKER_LIFECYCLE],
-                                   env=dict(id=initial, inspect_rc=str(rc)), stdout=-1, text=True)
-            out, _ = proc.communicate(timeout=5)
-            self.assertEqual(proc.returncode == 0, success)
-            self.assertEqual(out.splitlines().count("boundary"), 2 if success else 1)
+        for command in (asm.DOCKER_LIFECYCLE, asm.DOCKER_HEALTH):
+            for initial, rc, success in (("changed", 0, True), ("old", 0, False),
+                                         ("changed", 1, False), ("", 0, False)):
+                proc = self.real_popen(["sh", "-c", fixture + command],
+                                       env=dict(id=initial, inspect_rc=str(rc)), stdout=-1, text=True)
+                out, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode == 0, success)
+                self.assertEqual(out.splitlines().count("boundary"), 2 if success else 1)
 
     def test_observer_preserves_reviewed_inputs(self):
         project = Path(self.server.cfg.project)

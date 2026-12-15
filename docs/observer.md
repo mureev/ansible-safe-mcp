@@ -89,6 +89,16 @@ An empty or changing ID list, a command failure or truncated output makes
 the snapshot unusable. Compare snapshots across the operation. Matching
 processes alone cannot establish consumer health.
 
+Use `look read=docker_health` for the same Linux snapshot with the recent
+results of running container health checks. After the health status comes
+the failing streak, configured interval and timeout in nanoseconds (zero for
+omitted durations), then one `end_timestamp=exit_code` per retained check.
+A dash replaces these fields for stopped containers and those without
+checks. Probe output and commands are excluded. Compare overlapping samples
+and reject incomplete responses. Retained history can miss events and
+does not establish that a new check ran after a change. Neither read issues
+an observer decision or releases a guard.
+
 The server restricts look to shipped reads and hosts to list and test.
 It rejects commands and project check scripts before host selection or approval, including
 previously approved scripts. Check the required readings before enabling this mode. Preserve

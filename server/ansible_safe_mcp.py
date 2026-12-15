@@ -1511,13 +1511,22 @@ def parse_routeros_check(script):
 
 # Bound the snapshot with host timestamps. A changing inventory or failed
 # inspection must leave no closing timestamp. Do not emit labels or environment.
-DOCKER_LIFECYCLE = (
-    'set -e; date +%s%N; ids=$(sudo -n docker ps -aq --no-trunc); test -n "$ids"; '
-    'sudo -n docker inspect --type container --format ' + shlex.quote(
-        '{{.Name}} {{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}} '
-        '{{with index .State "Health"}}{{.Status}}{{else}}none{{end}}') +
-    ' -- $ids; after=$(sudo -n docker ps -aq --no-trunc); test "$ids" = "$after"; date +%s%N'
-)
+def docker_snapshot(*, history=False):
+    fields = ('{{.Name}} {{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}} '
+              '{{with index .State "Health"}}{{.Status}}{{else}}none{{end}}')
+    if history:
+        # Never include the health command, probe output or other container configuration.
+        fields += (' {{if eq .State.Status "running"}}{{with index .State "Health"}}'
+                   '{{.FailingStreak}} {{or (index $.Config.Healthcheck "Interval") 0}} '
+                   '{{or (index $.Config.Healthcheck "Timeout") 0}}'
+                   '{{range .Log}} {{.End}}={{.ExitCode}}{{end}}{{else}}-{{end}}{{else}}-{{end}}')
+    return ('set -e; date +%s%N; ids=$(sudo -n docker ps -aq --no-trunc); test -n "$ids"; '
+            'sudo -n docker inspect --type container --format ' + shlex.quote(fields) +
+            ' -- $ids; after=$(sudo -n docker ps -aq --no-trunc); test "$ids" = "$after"; date +%s%N')
+
+
+DOCKER_LIFECYCLE = docker_snapshot()
+DOCKER_HEALTH = docker_snapshot(history=True)
 
 READS = {
     'linux': {
@@ -1527,6 +1536,7 @@ READS = {
         'services': 'systemctl list-units --type=service --state=running --no-legend --no-pager | head -150; '
                     'echo "--- failed:"; systemctl --failed --no-legend --no-pager',
         'docker_lifecycle': DOCKER_LIFECYCLE,
+        'docker_health': DOCKER_HEALTH,
         'containers': 'sudo -n docker ps -a --format json 2>/dev/null || docker ps -a --format json',
         'disk': 'df -h -x tmpfs -x devtmpfs -x overlay -x squashfs; echo; '
                 'du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -15',
@@ -4446,9 +4456,9 @@ TOOLS = [
                     + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern, e.g. web-1, home or web:&prod'),
-         'read': S('overview, services, containers, docker_lifecycle (Linux), logs (with unit/container/since/grep/lines), disk, updates, '
+         'read': S('overview, services, containers, docker_lifecycle and docker_health (Linux), logs (with unit/container/since/grep/lines), disk, updates, '
                    'interfaces, guard (is a change armed; was one reverted) or python',
-                   enum=['overview', 'services', 'containers', 'docker_lifecycle', 'logs', 'disk', 'updates', 'interfaces', 'guard',
+                   enum=['overview', 'services', 'containers', 'docker_lifecycle', 'docker_health', 'logs', 'disk', 'updates', 'interfaces', 'guard',
                          'python']),
          'command': S('a read-only shell command (PowerShell on Windows, RouterOS CLI on routers), run as the look '
                       'account'),

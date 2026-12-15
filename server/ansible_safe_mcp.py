@@ -1668,8 +1668,8 @@ def resolved_record(record):
             and confirmed_targets(record.get('targets'), record.get('results')))
 
 
-def require_quiescent_history(jobs, current):
-    """Check all retained job records under the exclusive admission lock, without updating them."""
+def retained_records(jobs, current=None):
+    """Read the same records for status and admission without changing them."""
     def unique_fields(pairs):
         record = dict(pairs)
         if len(record) != len(pairs):
@@ -1691,6 +1691,14 @@ def require_quiescent_history(jobs, current):
             if not isinstance(record, dict) or record.get('id') != name:
                 raise ValueError()
         except (OSError, ValueError, RecursionError):
+            record = None
+        yield name, record
+
+
+def require_quiescent_history(jobs, current):
+    # Recheck under the exclusive lock regardless of earlier status reports.
+    for name, record in retained_records(jobs, current):
+        if record is None:
             raise ToolError('cannot verify prior job %s, preserve its records for administrator review' % name) from None
         if not resolved_record(record):
             raise ToolError('unresolved prior job %s, check workers and recovery before administrator review' % name)
@@ -3751,19 +3759,38 @@ class Server:
                 json.dump(job, f, indent=1, default=str)
             os.replace(tmp, os.path.join(jd, 'job.json'))
 
+    @staticmethod
+    def _job_window(job, job_id):
+        if (not isinstance(job, dict) or job.get('id') != job_id
+                or not isinstance(job.get('started', 0), (int, float))
+                or not math.isfinite(job.get('started', 0))
+                or not isinstance(job.get('pid', 0), int)
+                or not isinstance(job.get('status'), str) or not isinstance(job.get('playbook'), str)):
+            raise ValueError('invalid job record')
+        return int(job.get('window') or 600)
+
+    def _displayable_job(self, job, job_id):
+        try:
+            self._job_window(job, job_id)
+            targets = job.get('targets', [])
+            results = job.get('results') or {}
+            if (not isinstance(targets, list) or not all(isinstance(t, str) for t in targets)
+                    or not isinstance(results, dict)
+                    or not all(isinstance(r, dict) and isinstance(r.get('outcome'), str) for r in results.values())
+                    or not isinstance(job.get('plan_summary') or {}, dict)
+                    or any(not isinstance(job.get(k) or '', str) for k in ('detail', 'error', 'text'))):
+                raise ValueError()
+        except (ValueError, TypeError, OverflowError):
+            return False
+        return True
+
     def _load_job(self, job_id):
         if not re.match(r'^[0-9a-f]{8,16}$', job_id or ''):
             raise ToolError('no such job')
         try:
             with open(os.path.join(self.cfg.jobs, job_id, 'job.json')) as f:
                 job = json.load(f)
-            if (not isinstance(job, dict) or job.get('id') != job_id
-                    or not isinstance(job.get('started', 0), (int, float))
-                    or not math.isfinite(job.get('started', 0))
-                    or not isinstance(job.get('pid', 0), int)
-                    or not isinstance(job.get('status'), str) or not isinstance(job.get('playbook'), str)):
-                raise ValueError('invalid job record')
-            window = int(job.get('window') or 600)
+            window = self._job_window(job, job_id)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             raise ToolError('no such job: %s' % job_id)
         # a job runs in a thread of the server that started it; if that server is gone (restarted, the app quit),
@@ -4030,15 +4057,8 @@ class Server:
                 job = self._load_job(jid)
             except ToolError:
                 continue
-            targets = job.get('targets', [])
-            results = job.get('results') or {}
-            if (not isinstance(targets, list) or not all(isinstance(t, str) for t in targets)
-                    or not isinstance(results, dict)
-                    or not all(isinstance(r, dict) and isinstance(r.get('outcome'), str) for r in results.values())
-                    or not isinstance(job.get('plan_summary') or {}, dict)
-                    or any(not isinstance(job.get(k) or '', str) for k in ('detail', 'error', 'text'))):
-                continue
-            yield job
+            if self._displayable_job(job, jid):
+                yield job
 
     def t_job(self, a):
         job_id = a.get('id', '')
@@ -4272,13 +4292,16 @@ try {
         findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
         lines.append('lint: clean' if not findings else 'lint REFUSES %d thing(s):\n%s' % (
             len(findings), lint.format_findings(findings, 10)))
-        running = []
-        for j in self._job_history():
-            jid = j['id']
-            if j['status'] in ('preparing', 'planning', 'awaiting-approval', 'running'):
+        running, blockers = [], []
+        for jid, j in retained_records(self.cfg.jobs):
+            if j is None or not resolved_record(j):
+                blockers.append(jid)
+            if (self._displayable_job(j, jid)
+                    and j['status'] in ('preparing', 'planning', 'awaiting-approval', 'running')):
                 running.append('%s %s%s on %s' % (jid, 'plan of ' if j.get('type') == 'plan' else '', redact.redact(j['playbook']),
                                                   ','.join(j.get('targets') or []) or '-'))
         lines.append('running jobs: ' + ('; '.join(running) if running else 'none'))
+        lines.append('observer history blockers: ' + (', '.join(blockers) or 'none recorded'))
         broot = os.path.join(self.cfg.state, 'backups')
         if os.path.isdir(broot):
             sets = [(h, s) for h in sorted(os.listdir(broot)) for s in sorted(os.listdir(os.path.join(broot, h)))]
@@ -4289,7 +4312,7 @@ try {
         lines.append('\nRecent activity:')
         lines.extend('  ' + x for x in self.audit.tail(10))
         return Report('\n'.join(lines), {'observerConfigured': observer_mode, 'enrolled': holds is not None,
-                                        'pendingJobs': holds or []})
+                                        'pendingJobs': holds or [], 'historyBlockers': blockers})
 
 
 def parse_window(v):
@@ -4556,8 +4579,9 @@ TOOLS = [
          'hosts': S('host, group or pattern whose guard state to read. Default: none')}},
      'outputSchema': {'type': 'object', 'properties': {
          'observerConfigured': {'type': 'boolean'}, 'enrolled': {'type': 'boolean'},
-         'pendingJobs': {'type': 'array', 'items': STR}},
-         'required': ['observerConfigured', 'enrolled', 'pendingJobs']},
+         'pendingJobs': {'type': 'array', 'items': STR},
+         'historyBlockers': {'type': 'array', 'items': STR}},
+         'required': ['observerConfigured', 'enrolled', 'pendingJobs', 'historyBlockers']},
      'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}},
     {'name': 'approval_probe', 'title': 'Test chat approval',
      'description': 'Test a native approval card in the current client. Ask only when the user requests the '

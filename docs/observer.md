@@ -93,8 +93,11 @@ The server restricts look to shipped reads and hosts to list and test.
 It rejects commands and project check scripts before host selection or approval, including
 previously approved scripts. Check the required readings before enabling this mode. Preserve
 an independent owner recovery path. The status tool reports whether observation is required,
-without probing the socket. Read `enrolled`, `observerConfigured` and `pendingJobs`
-together. Pending IDs are independent of job history and include active work.
+without probing the socket. Read `enrolled`, `observerConfigured`, `pendingJobs` and `historyBlockers`
+together. Status checks all retained job IDs without changing their recorded states.
+The running list describes recorded activity, not process liveness. History blockers
+include unreadable records and unresolved outcomes even outside the recent job list.
+Admission checks the records again under lock. A status sample may race other jobs. Pending IDs are independent of job history and include active work.
 An unknown record needs investigation. An empty list grants no authority to retry. Review the installed reads, trusted plan code, backup access and
 credential isolation separately. These restrictions do not isolate the controller process.
 

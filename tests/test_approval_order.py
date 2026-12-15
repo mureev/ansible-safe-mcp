@@ -1275,7 +1275,10 @@ class JobHistoryTest(unittest.TestCase):
         jobs = self.server.t_job({}).structured["jobs"]
         self.assertEqual(len(jobs), 15)
         self.assertEqual(jobs[0]["jobId"], "010100010000")
-        self.assertIn("running jobs: none", self.server.t_status({}))
+        status = self.server.t_status({})
+        self.assertIn("running jobs: none", status)
+        self.assertIn("ffff0000", status.structured["historyBlockers"])
+        self.assertIn("eeee0004", status.structured["historyBlockers"])
 
     def test_recent_jobs_use_start_times_before_limiting_the_list(self):
         result = self.server.t_job({"action": "list"})
@@ -1287,6 +1290,7 @@ class JobHistoryTest(unittest.TestCase):
     def test_enrollment_survives_missing_config_and_reports_orphans(self):
         status = self.server.t_status({})
         self.assertFalse(status.structured["enrolled"])
+        retained = sorted(os.listdir(self.server.cfg.jobs))
         pending = Path(self.server.cfg.state, "locks", "pending")
         pending.mkdir(parents=True)
         for handler, args in ((self.server.t_apply, {}), (self.server.t_plan, {}), (self.server.t_hands, {}),
@@ -1298,12 +1302,35 @@ class JobHistoryTest(unittest.TestCase):
         (pending / ("a" * 64)).write_bytes(b"bad data\xff")
         status = self.server.t_status({})
         self.assertEqual(status.structured, dict(enrolled=True, observerConfigured=False,
-                                                pendingJobs=["abcd1234", "unknown"]))
+                                                pendingJobs=["abcd1234", "unknown"],
+                                                historyBlockers=retained))
         self.assertIn("required (controller not configured)", status)
         self.assertIn("pending changes: abcd1234, unknown", status)
         self.assertNotIn("bad data", status)
         self.assertIn("running jobs: none", status)
         self.assertTrue(self.server.t_job({}).structured["jobs"])
+
+    def test_status_preserves_stale_records_and_reports_admission_blockers(self):
+        jobs = Path(self.server.cfg.jobs)
+        for directory in jobs.iterdir():
+            path = directory / "job.json"
+            row = json.loads(path.read_text())
+            row["results"] = {"sample": {"outcome": "confirmed"}}
+            path.write_text(json.dumps(row))
+        self.assertEqual(self.server.t_status({}).structured["historyBlockers"], [])
+        self.record("01010000abcd", 1, "running")
+        path = jobs / "01010000abcd" / "job.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), pid=12345)))
+        saved = path.read_bytes()
+        self.record("01010000abce", 2, "interrupted")
+        self.record("01010000abcf", 3)
+        (jobs / "01010000abcf" / "job.json").write_text('{"id":"01010000abcf","status":"running","status":"declined"}')
+        status = self.server.t_status({})
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(status.structured["historyBlockers"], ["01010000abcd", "01010000abce", "01010000abcf"])
+        self.assertIn("observer history blockers: 01010000abcd", status)
+        with self.assertRaisesRegex(asm.ToolError, "unresolved prior job 01010000abcd"):
+            asm.require_quiescent_history(jobs, None)
 
     def test_status_finds_active_jobs_behind_completed_runs(self):
         self.record("01010000abcd", 99, "running")

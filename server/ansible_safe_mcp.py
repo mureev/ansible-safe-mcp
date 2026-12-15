@@ -1666,6 +1666,20 @@ def confirmed_targets(targets, results):
             and all(isinstance(row, dict) and row.get('outcome') == 'confirmed' for row in results.values()))
 
 
+def check_settlement(job_id, targets, results, observation, plan):
+    """Keep the hold on a live change unless a new observation follows host confirmation."""
+    if (observation is None and not plan) or not confirmed_targets(targets, results):
+        return
+    if observation is not None:
+        endpoint, scope = observation
+        if (plan and scope.get('plan') == plan and scope.get('job') == job_id
+                and targets == [scope.get('host')] and observer.request(endpoint, scope, 'settle') is True):
+            return
+    for row in results.values():
+        row.update(outcome='unverified', detail='host confirmed, post-confirmation observation missing or refused. '
+                   'Treat as live and reconcile before retrying.')
+
+
 def resolved_record(record):
     kind = record.get('type', 'apply')
     status = record.get('status')
@@ -3322,7 +3336,8 @@ class Server:
             with open(os.path.join(jd, 'confirm.log'), 'x') as stdout, open(os.path.join(jd, 'stderr.log'), 'a') as stderr:
                 verifier = subprocess.Popen(cmd, cwd=jd, env=env, pass_fds=tuple(locks.fds),
                                             stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
-            results = self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True)
+            results = self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True,
+                                   observation=observation)
             if verifier.returncode == 0:
                 locks.settle(job_id, targets, results)
         except Exception as e:
@@ -3448,8 +3463,10 @@ class Server:
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
-            note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
@@ -3530,13 +3547,15 @@ class Server:
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
-            note('%s: %s' % (host, r['outcome']))
             if regs:
                 rc, after = ex(look_regs, lu, lk, 60)
                 import difflib as _d
                 diff = list(_d.unified_diff(before.splitlines(), after.splitlines(), 'before', 'after', lineterm='', n=0))
                 r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
@@ -3640,8 +3659,10 @@ class Server:
                     diff = list(_d.unified_diff(before.splitlines(), after.splitlines(), 'before', 'after',
                                                 lineterm='', n=0))
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
-            note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
@@ -3799,8 +3820,10 @@ class Server:
                 r.update(outcome='unverified', detail='undo requested, original export not verified')
             if r['outcome'] == 'confirmed' and after is None:
                 r.update(outcome='unverified', detail='change released but no usable final export')
-            note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
@@ -3861,7 +3884,7 @@ class Server:
             self._save_job(job)
         return job
 
-    def _finish(self, job_id, proc, *, observed_tasks=None, verifying=False):
+    def _finish(self, job_id, proc, *, observed_tasks=None, verifying=False, observation=None):
         proc.wait()
         jd = os.path.join(self.cfg.jobs, job_id)
         job = self._load_job(job_id)
@@ -3955,8 +3978,8 @@ class Server:
                             '    ansible_ssh_args: %s\n  tasks:\n    - mureev.confirmed.status:\n' %
                             (json.dumps(':'.join(remaining)), json.dumps(ssh_args(self.cfg, fresh=True))))
                 write_vars(vf, 'change')
-                observation, _, _ = run_playbook(self.cfg, pb, vf, timeout=35)
-                for host, entry in ((observation or {}).get('tasks') or [{}])[-1].get('hosts', {}).items():
+                host_report, _, _ = run_playbook(self.cfg, pb, vf, timeout=35)
+                for host, entry in ((host_report or {}).get('tasks') or [{}])[-1].get('hosts', {}).items():
                     last = str(entry.get('last', ''))
                     parts = last.split()
                     kept = 'unverified' if job.get('observer_plan') else 'confirmed'
@@ -3971,6 +3994,7 @@ class Server:
                             results[host].update(outcome='revert-failed', detail=last)
             finally:
                 shutil.rmtree(d, ignore_errors=True)
+        check_settlement(job_id, job['targets'], results, observation, job.get('observer_plan'))
         job['status'] = 'done'
         job['rc'] = proc.returncode
         job['finished'] = time.time()

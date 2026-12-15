@@ -33,7 +33,7 @@ class Observation(unittest.TestCase):
             listener.settimeout(2)
 
             def serve():
-                for variant in ('pass', 'replay', 'extra', 'deny', 'timeout'):
+                for variant in ('pass', 'replay', 'extra', 'deny', 'replay', 'pass', 'timeout'):
                     with listener.accept()[0] as peer:
                         peer.settimeout(2)
                         # Wait for the client's write shutdown before replying and closing.
@@ -54,10 +54,13 @@ class Observation(unittest.TestCase):
             self.assertTrue(observer.request(self.endpoint, self.scope, 'prepare'))
             for _ in range(3):
                 self.assertFalse(observer.request(self.endpoint, self.scope, 'verify'))
+            self.assertFalse(observer.request(self.endpoint, self.scope, 'settle'))
+            self.assertTrue(observer.request(self.endpoint, self.scope, 'settle'))
             self.assertFalse(observer.request(self.endpoint, self.scope, 'verify', timeout=.05))
             worker.join(3)
             self.assertFalse(worker.is_alive())
-            self.assertEqual(len({r['nonce'] for r in requests}), 5)
+            self.assertEqual(len({r['nonce'] for r in requests}), 7)
+            self.assertEqual(requests[5]['phase'], 'settle')
             self.assertEqual(requests[1]['scope'], self.scope)
         self.assertFalse(observer.request(self.endpoint, self.scope, 'verify'))
 

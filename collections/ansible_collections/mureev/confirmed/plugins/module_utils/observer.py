@@ -11,7 +11,7 @@ import time
 
 def request(endpoint, scope, phase, timeout=5):
     """One bounded round trip on an owner-protected local socket. Refuse ambiguous replies."""
-    if not endpoint or not os.path.isabs(endpoint) or phase not in ('prepare', 'verify'):
+    if not endpoint or not os.path.isabs(endpoint) or phase not in ('prepare', 'verify', 'settle'):
         return False
     body = json.dumps(dict(protocol=1, phase=phase, scope=scope, nonce=secrets.token_hex(32)),
                       sort_keys=True, separators=(',', ':')).encode() + b'\n'

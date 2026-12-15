@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Observed applies require a fresh settle response after host confirmation.
+  Update the observer before enabling this mode. Missing replies keep the hold.
+
 - The POSIX guard checks the deadline again after stopping writers or cancelling a timer.
   Expired confirmation and extension requests now attempt rollback even if the timer is late.
 

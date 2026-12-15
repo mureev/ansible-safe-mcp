@@ -50,8 +50,8 @@ edit project or inventory, or run custom look commands and checks. This includes
 previously started clients on their next request. Stop all existing work before
 enrollment. The controller checks again under the admission lock before guarded
 execution. Observed jobs record the ID before dispatch and block every target.
-Old pending records also hold all targets. A normal successful
-confirmation of every target clears the records. Even a launch error, a reported
+Old pending records also hold all targets. Host confirmation and a fresh successful
+settle response are both required before clearing the records. Even a launch error, a reported
 rollback, or loss of the controller can leave a hold. There is no expiry or MCP
 override. Job status and emergency revert remain available.
 
@@ -149,9 +149,9 @@ job directory and authenticate the specific verification worker independently.
 Each request opens a new connection, sends a single JSON line and shuts down the write side.
 Wait for request EOF before replying. Reject trailing data, oversized or incomplete requests.
 
-- `protocol` is the integer 1. `phase` is `prepare` or `verify`.
+- `protocol` is the integer 1. `phase` is `prepare`, `verify` or `settle`.
 - `nonce` is a new random 256-bit hex string per request.
-- `scope` contains `run` (random 256-bit hex for the pair), `job`, `host`, `kind`, `version` and
+- `scope` contains `run` (random 256-bit hex for the operation), `job`, `host`, `kind`, `version` and
   `plan` (the Plan ID binding version, selected targets, parameters and window).
 - For a pass, reply with ASCII `PASS `, lowercase SHA-256 hex of the exact request bytes including
   the final LF, then one LF and EOF. Any other response, disconnect before the complete reply or
@@ -165,6 +165,12 @@ in a request. A missing measurement must fail. Work that exceeds the budget requ
 rollout strategy. No observer daemon or default allow policy is installed by this project.
 
 A failed prepare stops before arming. A failed verify follows the ordinary failed-check path.
+After host confirmation the MCP server sends settle under the admission lock.
+Authenticate the server, require the same verified scope and independently
+check the host receipt and consumer again before replying once. A missing or
+refused reply records an unverified outcome and retains the hold. The change
+may already be live with its timer cancelled. Do not rely on automatic rollback.
+Upgrade two-phase observers before use. They will leave confirmed changes on hold.
 Verify the actual rollback and external effects separately. Host confirmation alone does not establish
 safe retirement of the old service or recovery of persistent data.
 

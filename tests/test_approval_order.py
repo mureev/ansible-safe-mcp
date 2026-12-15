@@ -259,6 +259,59 @@ class ApprovalOrderTest(unittest.TestCase):
                 saved = self.server._save_job.call_args.args[0]
                 self.assertEqual(saved["results"]["web"]["outcome"], "reverted-now")
 
+    def test_platform_settle_denial_holds_admission_and_progress(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        self.server._load_job.return_value["observer_plan"] = "bound"
+        observation = ("/fixture", dict(job="test-job", host="web", plan="bound"))
+        arm = (0, "state=armed\nid=test-job\ntimer_alive=yes")
+        confirmed = (0, "state=confirmed\nid=test-job")
+        success = (0, "")
+        config = (0, "network.lan=interface")
+        done = {"tasks": [{"action": "raw", "hosts": {"web": {"status": "changed"}}}]}
+        progress = Path(self.server.cfg.jobs, "test-job", "progress.log")
+        for kind in ("windows", "openwrt", "macos", "synology", "routeros"):
+            session = Mock(state="safe")
+            session.probe.return_value = session.commit.return_value = True
+            progress.write_text("")
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as state, \
+                    patch.object(asm, "routeros_commands", return_value=[]), \
+                    patch.object(asm, "collection_guard_sh", return_value=""), \
+                    patch.object(asm, "run_playbook", return_value=(done, "", 0)), \
+                    patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=fixture")), \
+                    patch.object(asm.routeros, "ssh_exec") as ssh, patch.object(asm.windows, "win_exec") as win, \
+                    patch.object(asm.observer, "request", side_effect=[True, False]) as request:
+                args = ("test-job", "test.yml", "vars", ["web"], [], 60)
+                if kind == "windows":
+                    win.side_effect = [success, (0, "guard installed"), arm, success, confirmed]
+                    results = self.server._run_windows("test-job", "test.yml", ["web"], [], 60, [], observation=observation)
+                elif kind == "openwrt":
+                    ssh.side_effect = [config, arm, success, confirmed, config]
+                    results = self.server._run_openwrt(*args, observation=observation)
+                elif kind == "routeros":
+                    results = self.server._run_routeros(*args, observation=observation)
+                    session.commit.assert_called_once()
+                    session.revert.assert_not_called()
+                else:
+                    ssh.side_effect = [arm, success, confirmed]
+                    results = self.server._run_macos(*args, [], [], asm.GUARD_DIR[kind], observation=observation)
+                self.assertEqual([c.args[-1] for c in request.call_args_list], ["verify", "settle"])
+                self.assertEqual(results["web"]["outcome"], "unverified")
+                self.assertNotIn("web: confirmed", progress.read_text())
+                self.assertIn("web: unverified", progress.read_text())
+                cfg = SimpleNamespace(state=state, observer_socket="/fixture")
+                lock = asm.HostLocks(cfg)
+                lock.acquire(["web"])
+                try:
+                    lock.reserve("abcde123")
+                    lock.settle("abcde123", ["web"], results)
+                finally:
+                    lock.release()
+                with self.assertRaisesRegex(asm.ToolError, "unresolved change"):
+                    asm.HostLocks(cfg).acquire(["web"])
+
     def test_observed_router_rejects_literal_lease_conversion(self):
         self.server.cfg.observer_socket = "/example/observer"
         path = Path(self.server.cfg.project) / "fixture.yml"
@@ -1032,10 +1085,27 @@ class ApprovalOrderTest(unittest.TestCase):
             task = dict(action="mureev.confirmed.confirm", hosts={"web": entry})
             log = Path(self.server.cfg.jobs) / "test-job" / "confirm.log"
             log.write_text("ASM_JSON:" + json.dumps(dict(tasks=[task])))
-            asm.Server._finish(self.server, "test-job", Mock(returncode=rc),
-                               observed_tasks=self.change_doc("test-job")["tasks"], verifying=True)
+            scope = dict(job="test-job", host="web", plan="bound")
+            with patch.object(asm.observer, "request", return_value=True) as request:
+                asm.Server._finish(self.server, "test-job", Mock(returncode=rc),
+                                   observed_tasks=self.change_doc("test-job")["tasks"], verifying=True,
+                                   observation=("/fixture", scope))
+                if expected == "confirmed":
+                    request.assert_called_once_with("/fixture", scope, "settle")
+                else:
+                    request.assert_not_called()
             saved = self.server._save_job.call_args.args[0]
             self.assertEqual(saved["results"]["web"]["outcome"], expected)
+
+    def test_missing_post_check_keeps_confirmation_unverified(self):
+        scope = dict(job="test-job", host="web", plan="bound")
+        for candidate in (None, scope, dict(scope, job="other"), dict(scope, host="other"), dict(scope, plan="other")):
+            results = {"web": {"outcome": "confirmed"}}
+            with patch.object(asm.observer, "request", return_value=False) as request:
+                asm.check_settlement("test-job", ["web"], results, candidate and ("/fixture", candidate), "bound")
+                self.assertEqual(request.call_count, int(candidate == scope))
+            self.assertEqual(results["web"]["outcome"], "unverified")
+            self.assertFalse(asm.confirmed_targets(["web"], results))
 
     def test_tag_filters_cannot_exclude_the_rollback_guard(self):
         path = Path(self.server.cfg.project, "test.yml")

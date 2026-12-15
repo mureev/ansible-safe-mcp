@@ -39,6 +39,14 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.approvals.approved.return_value = False
         self.server._load_job = Mock(return_value={"kind": "linux", "tags": ["--tags", "web"]})
         self.server._load_job.return_value["reviewed_plan"] = asm.approval_scope.plan_id("approved", ["web"], {}, 60)
+        self.server._load_job.return_value["reviewed_plan_job"] = "abc123456789"
+        self.attempt = Path(project, "abc123456789", "job.json")
+        self.attempt.parent.mkdir()
+        self.plan_record = dict(id=self.attempt.parent.name, checked_exit=True, type="plan", targets=[], status="done",
+                                plan_summary=dict(playbook="playbooks/test.yml", targets=["web"], version="approved",
+                                                  planId=self.server._load_job.return_value["reviewed_plan"],
+                                                  windowSeconds=60, outcomes={"web": "changes"}))
+        self.attempt.write_text(json.dumps(self.plan_record))
         self.server._set = Mock()
         def finish(*args, **kwargs):
             cmd = self.launch.call_args.args[0]
@@ -521,9 +529,37 @@ class ApprovalOrderTest(unittest.TestCase):
                 for args in ({}, {"plan_id": ""}, {"plan_id": None}):
                     with self.assertRaisesRegex(asm.ToolError, "requires plan_id"):
                         self.server.t_apply(args)
+                with self.assertRaisesRegex(asm.ToolError, "requires plan_job_id"):
+                    self.server.t_apply({"plan_id": "a" * 64})
                 stage.assert_not_called()
         self.server.approvals.approved.assert_not_called()
         self.launch.assert_not_called()
+
+    def test_failed_attempt_cannot_borrow_success_from_identical_plan(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        other = self.attempt.parent.with_name("123456789abc")
+        other.mkdir()
+        (other / "job.json").write_text(json.dumps(dict(self.plan_record, id=other.name)))
+        self.plan_record["plan_summary"]["outcomes"]["web"] = "failed"
+        self.attempt.write_text(json.dumps(self.plan_record))
+        self.run_flow()
+        self.assertIn("successful outcomes", self.server._set.call_args.kwargs["error"])
+        self.server._plan.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_preview_requires_exact_retained_attempt(self):
+        def check():
+            asm.require_plan_attempt(self.server.cfg.jobs, self.attempt.parent.name,
+                                     self.plan_record["plan_summary"]["planId"], "playbooks/test.yml",
+                                     ["web"], "routeros", "approved", 60)
+        with self.assertRaises(asm.ToolError):
+            check()
+        del self.plan_record["plan_summary"]["outcomes"]
+        self.attempt.write_text(json.dumps(self.plan_record))
+        check()
+        self.attempt.unlink()
+        with self.assertRaises(asm.ToolError):
+            check()
 
     def test_observer_rechecks_matched_plan_before_prepare(self):
         self.server.cfg.observer_socket = "/example/observer"
@@ -1071,6 +1107,7 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.jobs_lock = threading.Lock()
         del self.server._load_job, self.server._set
         self.server._save_job(dict(id=jid, kind="linux", tags=["--tags", "web"], targets=["web"],
+                                   reviewed_plan_job=self.attempt.parent.name,
                                    reviewed_plan=asm.approval_scope.plan_id("approved", ["web"], {}, 60),
                                    status="preparing", playbook="test.yml"))
         self.server.cfg.observer_socket = "/fixture"
@@ -1238,6 +1275,18 @@ class ApprovalOrderTest(unittest.TestCase):
             self.assertEqual(server._plan("/test.yml", "web", {}), {})
             with self.assertRaisesRegex(asm.ToolError, "nothing was changed"):
                 server._plan("/test.yml", "web", {}, require_success=True)
+
+    def test_observed_plan_requires_process_success_and_complete_results(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        for rc, hosts in [(2, {"web": {"status": "ok"}}), (0, {})]:
+            report = {"tasks": [{"hosts": hosts}]}
+            with patch.object(asm, "run_playbook", return_value=(report, "", rc)):
+                with self.assertRaisesRegex(asm.ToolError, "nothing was changed"):
+                    asm.Server._plan(self.server, "/test.yml", "web", {}, require_success=rc == 0)
+
+    def test_empty_message_preserves_unreachable_status(self):
+        report = {"tasks": [{"hosts": {"web": {"status": "unreachable", "msg": ""}}}]}
+        self.assertEqual(asm.plan_outcome(asm.summarize_plan(report)["web"]), "unreachable")
 
     def test_apply_stops_for_unreachable_host_even_with_zero_exit(self):
         server = asm.Server.__new__(asm.Server)

@@ -6,7 +6,10 @@ the usual confirmation flow only in a state directory that has never been enroll
 covers single-target apply, including saved approvals. It does not govern standalone Ansible,
 clients with separate state, or changes made outside MCP.
 
-Pass the reviewed `planId` from `plan` as `plan_id` on every observed apply.
+Pass `planId` and `jobId` from the same reviewed plan as `plan_id` and `plan_job_id` on every observed apply.
+The controller checks that retained attempt before approval and again under lock. Linux requires successful
+outcomes for every target. Other platforms provide only a preview. The apply record returns `planJobId`.
+This identifies the selected attempt without proving who reviewed it or whether the service works.
 Omission stops before staging, including for previously approved versions. The server
 recomputes the ID before approval and again before observer preparation. A caller
 can obtain a new plan, so the observer must independently pin the allowed ID.

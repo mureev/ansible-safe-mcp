@@ -1151,7 +1151,7 @@ def summarize_plan(doc):
                                      'services': [], 'flags': set()})
             st = e.get('status')
             if st == 'unreachable':
-                s['unreachable'] = e.get('msg', 'unreachable')
+                s['unreachable'] = e.get('msg') or 'unreachable'
             elif st == 'failed':
                 s['failed'].append('%s: %s' % (t['name'], str(e.get('msg', ''))[:300]))
             elif st == 'changed':
@@ -1703,6 +1703,29 @@ def retained_records(jobs, current=None):
         except (OSError, ValueError, RecursionError):
             record = None
         yield name, record
+
+
+def require_plan_attempt(jobs, attempt, plan_id, rel, targets, kind, version, window):
+    """Plan IDs repeat across attempts. Check the selected result before approval and under lock."""
+    if not isinstance(attempt, str) or not re.fullmatch('[0-9a-f]{12}', attempt):
+        raise ToolError('observer mode requires plan_job_id from the reviewed plan')
+    job = next((record for name, record in retained_records(jobs) if name == attempt), None)
+    expected = dict(playbook=rel, targets=targets, version=version, planId=plan_id, windowSeconds=window)
+    summary = job.get('plan_summary') if job else None
+    if (not job or job.get('type') != 'plan' or job.get('status') != 'done' or 'error' in job
+            or not resolved_record(job) or not isinstance(summary, dict)
+            or type(summary.get('windowSeconds')) is not int):
+        raise ToolError('reviewed plan job missing or incomplete')
+    if kind not in SERVER_GUARDED:
+        if job.get('checked_exit') is not True:
+            raise ToolError('reviewed plan job lacks a verified process exit')
+        outcomes = summary.get('outcomes')
+        if (not isinstance(outcomes, dict) or set(outcomes) != set(targets)
+                or any(result not in ('changes', 'no-changes') for result in outcomes.values())):
+            raise ToolError('reviewed plan job lacks successful outcomes for all targets')
+        expected['outcomes'] = outcomes
+    if summary != expected:
+        raise ToolError('reviewed plan job does not match this run')
 
 
 def require_quiescent_history(jobs, current):
@@ -2774,6 +2797,9 @@ class Server:
         if doc is None:
             raise ToolError('the plan could not run: %s' % err[-2500:])
         plan = summarize_plan(doc)
+        if getattr(self.cfg, 'observer_socket', None) is not None and (
+                rc != 0 or (require_success and set(plan) != set(limit.split(':')))):
+            raise ToolError('the dry run failed or omitted a target; nothing was changed.\n\n%s' % plan_text(plan))
         if require_success and (rc != 0 or any(s['unreachable'] or s['failed'] for s in plan.values())):
             raise ToolError('the dry run failed; nothing was changed.\n\n%s' % plan_text(plan))
         return plan
@@ -2895,6 +2921,10 @@ class Server:
                 outcome = {'status': 'done', 'text': str(result)}
                 if isinstance(result, Report):
                     outcome['plan_summary'] = result.structured
+                    if kind == 'plan' and getattr(self.cfg, 'observer_socket', None) is not None:
+                        if 'outcomes' in result.structured:
+                            outcome['checked_exit'] = True
+                        outcome['text'] = 'Plan job: %s\n%s' % (job_id, result)
             except ToolError as e:
                 outcome = {'status': 'failed', 'error': str(e)}
             except Exception as e:  # noqa: BLE001 - reported to the caller, not raised in a thread
@@ -2963,8 +2993,11 @@ class Server:
     def t_apply(self, a):
         """Start the guarded job. Chat approval resolves within the originating tool call."""
         require_controller(self.cfg)
-        if getattr(self.cfg, 'observer_socket', None) is not None and not a.get('plan_id'):
-            raise ToolError('observer mode requires plan_id from a reviewed plan')
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            if not a.get('plan_id'):
+                raise ToolError('observer mode requires plan_id from a reviewed plan')
+            if not a.get('plan_job_id'):
+                raise ToolError('observer mode requires plan_job_id from the reviewed plan')
         try:
             wait = max(0, min(int(a.get('wait_s', 55)), 70))
         except (ValueError, TypeError, OverflowError) as e:
@@ -3004,6 +3037,8 @@ class Server:
         if 'plan_id' in a and reviewed_plan != approval_scope.plan_id(h, targets, params, window):
             raise ToolError('the run does not match the reviewed Plan ID; get a fresh plan before applying')
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            require_plan_attempt(self.cfg.jobs, a.get('plan_job_id'), reviewed_plan, rel, targets, kind, h, window)
         chat_approved = False
         if (getattr(self.cfg, 'ask_in_chat', None) is not None
                 and (self._apply_needs_fresh_chat(review) or
@@ -3033,6 +3068,8 @@ class Server:
                'tags': tag_args}
         if reviewed_plan:
             job['reviewed_plan'] = reviewed_plan
+            if getattr(self.cfg, 'observer_socket', None) is not None:
+                job['reviewed_plan_job'] = a['plan_job_id']
         if chat_approved:
             job['approval'] = 'chat'
         self._save_job(job)
@@ -3125,6 +3162,10 @@ class Server:
             self.host_locks[job_id] = locks
             if getattr(self.cfg, 'observer_socket', None) is not None:
                 require_quiescent_history(self.cfg.jobs, job_id)
+                matched = approval_scope.plan_id(h, targets, params, window)
+                if job.get('reviewed_plan') != matched:
+                    raise ToolError('observer scope differs from the matched Plan ID')
+                require_plan_attempt(self.cfg.jobs, job.get('reviewed_plan_job'), matched, rel, targets, kind, h, window)
 
             def verify_version():
                 findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
@@ -4366,6 +4407,8 @@ def job_summary(job):
     if summary['kind'] == 'apply':
         if job.get('reviewed_plan'):
             summary['planId'] = job['reviewed_plan']
+            if job.get('reviewed_plan_job'):
+                summary['planJobId'] = job['reviewed_plan_job']
     else:
         summary.update(job.get('plan_summary') or {})
     reason = job.get('detail') or job.get('error')
@@ -4409,7 +4452,7 @@ JOB_SUMMARY_SCHEMA = {
     'properties': {
         'jobId': STR, 'kind': {'type': 'string', 'enum': ['apply', 'plan', 'check']}, 'status': STR,
         'playbook': STR, 'targets': {'type': 'array', 'items': STR},
-        'version': STR, 'planId': STR, 'windowSeconds': {'type': 'integer'}, 'reason': STR,
+        'version': STR, 'planId': STR, 'planJobId': STR, 'windowSeconds': {'type': 'integer'}, 'reason': STR,
         'outcomes': {'type': 'object', 'additionalProperties': STR},
         'action': {'type': 'string', 'enum': ['extend', 'revert']},
         'actionOutcomes': {'type': 'object', 'additionalProperties': STR},
@@ -4533,6 +4576,7 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),
+         'plan_job_id': S('Job ID of the reviewed plan attempt. Required in observer mode'),
          'plan_id': S('Plan ID from a reviewed plan. Required in observer mode. Stops before approval if the exact run differs'),
          'approval_limit': S('optional fixed Linux host set approved for sequential applies; limit must select one of them'),
          'why': S('optional reason for the change. Pass it to plan to show it alongside a compact chat card'),

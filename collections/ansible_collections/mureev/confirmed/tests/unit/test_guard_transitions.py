@@ -23,9 +23,25 @@ has_systemd() {
 is_darwin() { [ "${FAKE_DARWIN:-}" = yes ]; }
 install_boot_unit() { [ "${FAIL_BOOT_UNIT:-}" != yes ]; }
 systemctl() {
+  if [ "${PARTIAL:-}" != yes ]; then
+    for anchor in init.scope system.slice -.mount; do
+      case "$1" in
+        list-units) echo "$anchor loaded active active";;
+        show) printf 'Id=%s\nNeedDaemonReload=no\n\n' "$anchor";;
+      esac
+    done
+  fi
+  if [ "$1" = list-units ]; then
+    if [ -e "$D/queried" ] && [ -n "${AFTER_LIST:-}" ]; then
+      echo "$AFTER_LIST"
+    else
+      echo "${LISTING-fixture.service loaded active running}"
+    fi
+    return "${LIST_RC:-0}"
+  fi
   if [ "$1" = show ]; then
     if [ -e "$D/queried" ] && [ "${LATE_EDIT:-}" = yes ]; then
-      echo "Id=other.service"; echo "NeedDaemonReload=yes"; return 0
+      echo "Id=fixture.service"; echo "NeedDaemonReload=yes"; return 0
     fi
     : > "$D/queried"
     printf '%s\n' "${MANAGER-Id=fixture.service
@@ -140,8 +156,26 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         self.assertFalse((self.state / "schedules").exists())
         self.assertFalse((self.state / "armed").exists())
 
+    def test_partial_or_changing_manager_cannot_arm(self):
+        one = "fixture.service loaded active running"
+        two = one + "\nother.timer loaded active waiting"
+        for index, env in enumerate((dict(LISTING=two), dict(AFTER_LIST=two),
+                                     dict(LISTING=two, AFTER_LIST=one),
+                                     dict(AFTER_LIST="replacement.service loaded active running"),
+                                     dict(LISTING=one + "\n" + one), dict(LIST_RC="1"), dict(PARTIAL="yes"),
+                                     dict(MANAGER="Id=fixture.service\nNeedDaemonReload=yes"), dict(LISTING=""))):
+            with self.subTest(env=env):
+                (self.state / "queried").unlink(missing_ok=True)
+                request = self.request("incomplete" + str(index))
+                result = self.run_guard("arm", "current", 120, request, **env)
+                self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+                self.assertFalse(request.exists())
+                self.assertFalse((self.state / "armed").exists())
+                self.assertFalse((self.state / "snap").exists())
+
     def test_pending_manager_edits_do_not_block_recovery(self):
         result = self.run_guard("arm", "current", 120, self.request("fixture"),
+                                LISTING="fixture.service loaded active running\nother.timer loaded active waiting",
                                 MANAGER="NeedDaemonReload=no\nId=other.timer\n\nId=fixture.service\nNeedDaemonReload=no")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.run_guard("revert", "timeout", "current", SHOW_RC="1")

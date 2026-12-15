@@ -175,17 +175,46 @@ stop_writers() {
 manager_clean() {
   (
     export LC_ALL=C
-    units=$(systemctl show --no-pager --all --property=Id,NeedDaemonReload '*') || exit 1
-    printf '%s\n' "$units" | awk '
+    loaded() {
+      systemctl list-units --all --plain --full --no-legend --no-pager 2>&1
+    }
+    before=$(loaded) || exit 1
+    units=$(systemctl show --no-pager --all --property=Id,NeedDaemonReload '*' 2>&1) || exit 1
+    after=$(loaded) || exit 1
+    # Compare identities rather than counts or descriptions. Keep the lists
+    # on stdin so a large manager cannot exceed the argument length limit.
+    printf '%s\n\n%s\n\n%s\n' "$before" "$units" "$after" | awk '
       BEGIN { RS=""; FS="\n" }
-      {
-        if (NF != 2) exit 1
+      function listing(    i, name) {
+        for (i=1; i<=NF; i++) {
+          name=$i
+          sub(/[[:space:]].*$/, "", name)
+          if (name !~ /[.][a-z]+$/ || listed[name]++) exit 1
+        }
+      }
+      NR == 1 { listing(); next }
+      $1 ~ /^Id=/ || $1 ~ /^NeedDaemonReload=/ {
+        if (done || NF != 2) exit 1
         if ($1 == "NeedDaemonReload=no") id=$2
         else if ($2 == "NeedDaemonReload=no") id=$1
         else exit 1
-        if (id !~ /^Id=.+/ || seen[id]++) exit 1
+        if (id !~ /^Id=.+/ || seen[substr(id,4)]++) exit 1
+        next
       }
-      END { if (!NR) exit 1 }
+      {
+        if (done++) exit 1
+        for (name in seen) if (!(name in listed)) exit 1
+        for (name in listed) {
+          if (!(name in seen)) exit 1
+          delete listed[name]
+        }
+        listing()
+      }
+      END {
+        if (!done || !("init.scope" in seen) || !("system.slice" in seen) || !("-.mount" in seen)) exit 1
+        for (name in listed) if (!(name in seen)) exit 1
+        for (name in seen) if (!(name in listed)) exit 1
+      }
     '
   )
 }

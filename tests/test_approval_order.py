@@ -650,6 +650,7 @@ class ApprovalOrderTest(unittest.TestCase):
         endpoint, scope, phase = request.call_args.args
         self.assertEqual(phase, "prepare")
         self.assertEqual(scope["host"], "web")
+        self.assertEqual(scope["planJobId"], "abc123456789")
         self.assertEqual(self.launch.call_count, 2, self.server._set.call_args)
         self.assertNotIn("ASM_OBSERVATION", self.launch.call_args_list[0].kwargs["env"])
         self.assertEqual(json.loads(self.launch.call_args.kwargs["env"]["ASM_OBSERVATION"]), [endpoint, scope])

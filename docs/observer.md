@@ -12,7 +12,8 @@ outcomes for every target. Other platforms provide only a preview. The apply rec
 This identifies the selected attempt without proving who reviewed it or whether the service works.
 Omission stops before staging, including for previously approved versions. The server
 recomputes the ID before approval and again before observer preparation. A caller
-can obtain a new plan, so the observer must independently pin the allowed ID.
+can obtain a new plan with identical inputs. Independently pin both IDs before preparation.
+Reject missing or different attempts in every phase, including after a restart.
 
 An observed apply takes an exclusive lock across targets before the guarded run.
 Ordinary applies take a shared lock, so they can still run on distinct hosts while
@@ -152,7 +153,8 @@ Wait for request EOF before replying. Reject trailing data, oversized or incompl
 - `protocol` is the integer 1. `phase` is `prepare`, `verify` or `settle`.
 - `nonce` is a new random 256-bit hex string per request.
 - `scope` contains `run` (random 256-bit hex for the operation), `job`, `host`, `kind`, `version` and
-  `plan` (the Plan ID binding version, selected targets, parameters and window).
+  `plan` (the Plan ID binding version, selected targets, parameters and window) plus
+  `planJobId` (the 12-character lowercase hexadecimal job ID of the reviewed plan attempt).
 - For a pass, reply with ASCII `PASS `, lowercase SHA-256 hex of the exact request bytes including
   the final LF, then one LF and EOF. Any other response, disconnect before the complete reply or
   timeout (five seconds per phase) fails. Budget for both verification and rollback.

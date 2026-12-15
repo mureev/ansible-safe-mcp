@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Observer requests include `planJobId` so policy can distinguish repeated plans with identical inputs.
+
 - Observed applies require a fresh settle response after host confirmation.
   Update the observer before enabling this mode. Missing replies keep the hold.
 

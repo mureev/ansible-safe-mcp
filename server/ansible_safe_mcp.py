@@ -3216,7 +3216,7 @@ class Server:
                     raise ToolError('independent observation requires exactly one target')
                 scope = dict(job=job_id, version=h, host=targets[0], kind=kind,
                              plan=approval_scope.plan_id(h, targets, params, window),
-                             run=secrets.token_hex(32))
+                             planJobId=job['reviewed_plan_job'], run=secrets.token_hex(32))
                 if job.get('reviewed_plan') != scope['plan']:
                     raise ToolError('observer scope differs from the matched Plan ID')
                 if not observer.request(endpoint, scope, 'prepare'):

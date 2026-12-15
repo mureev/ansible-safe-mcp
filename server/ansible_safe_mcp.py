@@ -3,7 +3,7 @@
 # MIT License (see LICENSE)
 """ansible-safe-mcp: run Ansible from Claude. Every change undoes itself unless it's confirmed.
 
-A local stdio MCP server. Reads run as an unprivileged account; changes run once their playbook version is
+A local stdio MCP server. Reads use the configured look account; changes run once their playbook version is
 approved, under the mureev.confirmed safety net: a revert timer on the host, cancelled only after a fresh
 connection proves the host still works.
 
@@ -47,6 +47,10 @@ import lint  # noqa: E402
 import redact  # noqa: E402
 import routeros  # noqa: E402
 import windows  # noqa: E402
+
+sys.path.insert(0, os.path.join(ROOT, 'collections'))
+from ansible_collections.mureev.confirmed.plugins.module_utils import observer  # noqa: E402
+sys.path.pop(0)
 
 VERSION = '0.5.5'
 PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
@@ -106,6 +110,8 @@ class Config:
         self.state = os.path.abspath(os.path.expanduser(os.environ.get(
             'ASM_STATE', os.path.join(home, '.local', 'state', 'ansible-safe-mcp'))))
         self.collections = os.environ.get('ASM_COLLECTIONS', os.path.join(ROOT, 'collections'))
+        self.observer_socket = os.environ.get('ASM_OBSERVER_SOCKET')
+        self.rollback_orders = rollback_orders(os.environ.get('ASM_ROLLBACK_ORDERS', '[]'))
         self.approver = os.environ.get('ASM_APPROVER', '')
         self.chat_approvals = os.environ.get('ASM_CHAT_APPROVALS') == '1'
         self.chat_policy = os.path.join(home, '.config', 'claude-mcp', 'ansible-safe-mcp', 'chat-policy.json')
@@ -358,6 +364,8 @@ def ansible_env(cfg, progress=None):
         'PYTHONDONTWRITEBYTECODE': '1',
     })
     env.pop('ASM_PROGRESS', None)
+    for name in ('ASM_OBSERVER_SOCKET', 'ASM_OBSERVATION', 'ASM_ROLLBACK_ORDERS'):
+        env.pop(name, None)
     if progress:
         env['ASM_PROGRESS'] = progress
     return env
@@ -403,6 +411,28 @@ def parse_json_output(out):
             except ValueError:
                 return None
     return None
+
+
+def observed_change(doc, job_id, host):
+    """Only a successful armed change with actual target work can reach a fresh verifier."""
+    tasks = (doc or {}).get('tasks', [])
+    if len(tasks) < 2 or tasks[0]['action'] != 'mureev.confirmed.arm':
+        return False
+    arm = tasks[0]['hosts'].get(host, {})
+    if (set(tasks[0]['hosts']) != {host} or arm.get('status') != 'changed' or arm.get('id') != job_id
+            or arm.get('state') != 'armed' or arm.get('armed') is not True or arm.get('timer_alive') is not True):
+        return False
+    work = False
+    for task in tasks[1:]:
+        if task['action'].startswith('mureev.confirmed.') or set(task['hosts']) - {host}:
+            return False
+        if host in task['hosts']:
+            status = task['hosts'][host].get('status')
+            if status not in ('ok', 'changed', 'skipped'):
+                return False
+            if status != 'skipped' and task['action'].split('.')[-1] not in ('gather_facts', 'setup'):
+                work = True
+    return work
 
 
 def run_playbook(cfg, playbook, varsfile, limit=None, check=False, timeout=600, extra=()):
@@ -735,10 +765,87 @@ def playbook_path(cfg, rel):
         raise ToolError('a playbook is a .yml file directly in playbooks/ or oneoffs/')
     if not os.path.isfile(path):
         raise ToolError('no such playbook: %s' % norm)
+    if getattr(cfg, 'observer_socket', None) is not None:
+        directory, filename = os.path.split(path)
+        if filename not in os.listdir(directory) or os.path.islink(path) or os.path.islink(directory):
+            raise ToolError('observed playbook must use the exact directory entry without links')
     return path, norm
 
 
 STAGE_SKIP_DIRS = {'.git', '__pycache__'}
+
+
+def validate_rollback_mode(path, imports, services, observed, kinds, tags):
+    declared = False
+    with open(path, 'rb') as stream:
+        sources = [stream.read(), *(content for _, content in imports)]
+    for data in sources:
+        plays = yaml.load(data, Loader=lint.Loader)
+        for play in plays if isinstance(plays, list) else ():
+            values = play.get('vars') if isinstance(play, dict) else None
+            if isinstance(values, dict) and 'asm_job_rollback' in values:
+                if imports or len(plays) != 1 or values['asm_job_rollback'] is not True:
+                    raise ToolError('asm_job_rollback requires literal true in a single standalone play')
+                declared = True
+    if declared:
+        if not observed or kinds != ['linux'] or tags or services != ['@job']:
+            raise ToolError('asm_job_rollback requires one observed Linux host, no tags and services=["@job"]')
+    elif isinstance(services, list) and '@job' in services:
+        raise ToolError('@job requires asm_job_rollback in the play')
+    if isinstance(services, list) and any(str(s).startswith('asm-job-') for s in services):
+        raise ToolError('asm-job- service names are reserved')
+
+
+def rollback_orders(raw):
+    """Fixed Linux rollback services approved by the launcher, outside the project."""
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        raise ToolError('invalid ASM_ROLLBACK_ORDERS') from None
+    orders = {}
+    if not isinstance(entries, list):
+        raise ToolError('expected a list in ASM_ROLLBACK_ORDERS')
+    for entry in entries:
+        if not isinstance(entry, list) or len(entry) != 3:
+            raise ToolError('expected host, playbook and units in ASM_ROLLBACK_ORDERS')
+        host, play, units = entry
+        if (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', host)
+                or not isinstance(play, str) or not re.fullmatch(r'(?:playbooks|oneoffs)/[A-Za-z0-9._-]+[.]ya?ml', play)
+                or (host, play) in orders or not isinstance(units, list) or not units
+                or not all(isinstance(s, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9@._-]*[.]service', s)
+                           and len(s) <= 120 and not s.startswith('asm-job-') for s in units)
+                or len(set(units)) != len(units)):
+            raise ToolError('invalid or duplicate ASM_ROLLBACK_ORDERS entry')
+        orders[host, play] = tuple(units)
+    return orders
+
+
+def check_observed_services(cfg, targets, rel, plan, services):
+    if getattr(cfg, 'observer_socket', None) is None:
+        return
+    if len(targets) != 1:
+        raise ToolError('independent observation requires exactly one target')
+    host = targets[0]
+    orders = getattr(cfg, 'rollback_orders', {})
+    for name, path in orders:
+        if ((name.casefold(), path.casefold()) == (host.casefold(), rel.casefold())
+                and (name, path) != (host, rel)):
+            raise ToolError('observed host or playbook spelling differs from rollback policy')
+    required = orders.get((host, rel), ())
+    if services == ['@job'] and not required:
+        return  # validate_planned_services already excluded all inferred units
+    inferred = plan.get(host, {}).get('services', [])
+    # The explicit list is covered by approval. Inferred units are prepended
+    # when building the snapshot and must not extend or reorder that list.
+    if tuple(services) != required or tuple(dict.fromkeys(inferred + services)) != required:
+        raise ToolError('rollback services differ from the observed host and playbook policy')
+
+
+def validate_planned_services(plan, services):
+    for result in plan.values():
+        for name in result.get('services', []):
+            if services == ['@job'] or name == '@job' or name.startswith('asm-job-'):
+                raise ToolError('inferred services conflict with job rollback isolation')
 
 
 def imported_playbooks(project, entry):
@@ -1044,7 +1151,7 @@ def summarize_plan(doc):
                                      'services': [], 'flags': set()})
             st = e.get('status')
             if st == 'unreachable':
-                s['unreachable'] = e.get('msg', 'unreachable')
+                s['unreachable'] = e.get('msg') or 'unreachable'
             elif st == 'failed':
                 s['failed'].append('%s: %s' % (t['name'], str(e.get('msg', ''))[:300]))
             elif st == 'changed':
@@ -1161,6 +1268,28 @@ def routeros_kv(text):
         if sep and re.match(r'^[a-z_]+$', k):
             out[k] = v
     return out
+
+
+OPENWRT_INSTALL = """umask 077
+d="$R/tmp/asm-guard"
+mkdir "$d" 2>/dev/null || {
+  [ ! -L "$d" ] && [ -d "$d" ] && [ "$(stat -c %%u "$d")" = "$(id -u)" ] || exit 5
+  case "$(stat -c %%a "$d")" in 7[0145][0145]) ;; *) exit 5;; esac
+}
+p=$(mktemp "$d/installer.XXXXXX") || exit 5
+trap 'rm -f "$p"' 0
+cat > "$p" && sh "$p" arm %d %s"""
+
+
+def guard_receipt(rc, text, job_id, expected):
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition('=')
+        if not sep or key in fields or key == 'error':
+            return False
+        fields[key] = value
+    return (rc == 0 and fields.get('id') == job_id and fields.get('state') == expected
+            and (expected != 'armed' or fields.get('timer_alive') == 'yes'))
 
 
 def macos_plan_text(path, targets, timer='a launchd daemon'):
@@ -1319,6 +1448,19 @@ def check_version(kind, name, script, lib):
     return h.hexdigest()
 
 
+def check_runner(kind):
+    return {'openwrt': 'sh -c "$(cat)"', 'macos': 'sudo -n /bin/bash -c "$(cat)"',
+            'routeros': 'routeros', 'windows': 'windows'}.get(kind, 'sudo -n bash -c "$(cat)"')
+
+
+def check_grant(project, rel, version, hosts, inventory, execution):
+    # The content version is also used by owner policies. Keep that identity
+    # stable and use a separate key for reusable local approvals.
+    records = [approval_scope.digest(project, rel, version, h, inventory[h]) for h in sorted(hosts)]
+    body = json.dumps(['check-targets-v1', execution, records], separators=(',', ':'))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def routeros_string(s):
     s = re.sub(r'[\\"$?]', lambda m: '\\' + m.group(0), str(s))
     return '"%s"' % s.replace('\r\n', '\\n').replace('\n', '\\n').replace('\t', '\\t')
@@ -1367,6 +1509,30 @@ def parse_routeros_check(script):
 
 # ------------------------------------------------------------------------------------------------ the server
 
+# Bound the snapshot with host timestamps. A changing inventory or failed
+# inspection must leave no closing timestamp. Do not emit labels or environment.
+def docker_snapshot(*, history=False):
+    fields = ('{{.Name}} {{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}} '
+              '{{with index .State "Health"}}{{.Status}}{{else}}none{{end}}')
+    if history:
+        # Never include the health command, probe output or other container configuration.
+        fields += (' {{if eq .State.Status "running"}}{{with index .State "Health"}}'
+                   '{{.FailingStreak}} {{or (index $.Config.Healthcheck "Interval") 0}} '
+                   '{{or (index $.Config.Healthcheck "Timeout") 0}}'
+                   '{{range .Log}} {{.End}}={{.ExitCode}}{{end}}{{else}}-{{end}}{{else}}-{{end}}')
+    return ('set -e; date +%s%N; ids=$(sudo -n docker ps -aq --no-trunc); test -n "$ids"; '
+            'sudo -n docker inspect --type container --format ' + shlex.quote(fields) +
+            ' -- $ids; after=$(sudo -n docker ps -aq --no-trunc); test "$ids" = "$after"; date +%s%N')
+
+
+DOCKER_LIFECYCLE = docker_snapshot()
+DOCKER_HEALTH = docker_snapshot(history=True)
+
+POSIX_PENDING = ('elif [ -e "$D/reverting" ]; then echo state=reverting; '
+                 'elif [ -e "$D/confirming" ]; then echo state=confirming; '
+                 'else state=idle; for marker in "$D"/extending.*; do '
+                 '[ ! -f "$marker" ] || state=extending; done; echo "state=$state"; fi; ')
+
 READS = {
     'linux': {
         'overview': 'hostname; uptime; echo; df -h -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | '
@@ -1374,6 +1540,8 @@ READS = {
                     ' | head -20',
         'services': 'systemctl list-units --type=service --state=running --no-legend --no-pager | head -150; '
                     'echo "--- failed:"; systemctl --failed --no-legend --no-pager',
+        'docker_lifecycle': DOCKER_LIFECYCLE,
+        'docker_health': DOCKER_HEALTH,
         'containers': 'sudo -n docker ps -a --format json 2>/dev/null || docker ps -a --format json',
         'disk': 'df -h -x tmpfs -x devtmpfs -x overlay -x squashfs; echo; '
                 'du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -15',
@@ -1387,7 +1555,7 @@ READS = {
         'disk': 'df -h; echo; du -sh /overlay/upper 2>/dev/null',
         'updates': '(opkg list-upgradable 2>/dev/null || apk list --upgradable 2>/dev/null) | head -50',
         'logs': 'logread | tail -n 200',
-        'guard': 'sh "$R"/tmp/asm-guard/guard.sh status 2>/dev/null || echo "asm-guard: not armed"',
+        'guard': 'sh "$R"/tmp/asm-guard/guard.sh status 2>/dev/null || { echo "asm-guard: UNKNOWN"; exit 1; }',
     },
     'synology': {
         'overview': 'hostname; cat /etc.defaults/VERSION 2>/dev/null | grep -E "productversion|buildnumber"; uptime; '
@@ -1398,7 +1566,7 @@ READS = {
         'updates': 'cat /etc.defaults/VERSION 2>/dev/null; echo "(DSM updates: Control Panel > Update & Restore)"',
         'interfaces': 'ip -br addr 2>/dev/null || ifconfig; echo; ip route 2>/dev/null | head -15',
         'logs': '{ sudo -n journalctl --no-pager -n 200 -p warning 2>/dev/null || tail -n 200 /var/log/messages; }',
-        'guard': 'D=/var/lib/ansible-confirmed; if [ -e $D/armed ]; then echo "state=armed"; else echo state=idle; fi; '
+        'guard': 'D=/var/lib/ansible-confirmed; if [ -e $D/armed ]; then echo "state=armed"; ' + POSIX_PENDING +
                  '[ -e $D/last ] && echo "last=$(sudo -n cat $D/last 2>/dev/null || cat $D/last 2>/dev/null)"; true',
     },
     'macos': {
@@ -1410,7 +1578,7 @@ READS = {
         'interfaces': 'ifconfig | grep -E "^[a-z]|inet "; echo; netstat -rn -f inet | head -15',
         'logs': 'log show --last 1h --predicate "messageType == error" --style compact 2>/dev/null | tail -n 200',
         'guard': 'D=/var/db/ansible-confirmed; if [ -e $D/armed ]; then echo "state=armed $(cat $D/armed)"; '
-                 'else echo state=idle; fi; [ -e $D/last ] && echo "last=$(cat $D/last)"; true',
+                 + POSIX_PENDING + '[ -e $D/last ] && echo "last=$(cat $D/last)"; true',
         'python': 'for p in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do [ -x $p ] && '
                   'echo "$p: $($p --version 2>&1 | head -1)"; done; xcode-select -p 2>&1',
     },
@@ -1439,17 +1607,153 @@ READS = {
 }
 INSTRUCTIONS = """ansible-safe-mcp runs Ansible on the user's hosts. Changes undo themselves unless confirmed.
 
-Workflow: hosts (list) -> look (read state; free, unprivileged) -> playbook (write a .yml under playbooks/) ->
+Workflow: hosts (list) -> look (read state with the configured look account) -> playbook (write a .yml under playbooks/) ->
 apply (asks once per playbook version before the remote dry run on Linux, then runs under an on-host revert
 timer and keeps the change only after a fresh connection proves the host works) -> job (follow long runs).
 Use plan for a free, read-only diff when the user wants to see it before approving.
-For a genuine one-off, hands writes the steps as a playbook in oneoffs/ and runs it the same way.
+Observer mode requires separate project review and disables hands and project edits.
+Otherwise hands writes one-off steps as a playbook in oneoffs/ and runs it the same way.
 
 Rules: describe the change and its scope before apply. Declare inputs that change per run as params in the first play's
 vars.asm_params (e.g. asm_params: {client: {type: str, pattern: '^[a-z0-9-]+$'}}) so one approval covers them.
 Playbooks may not use lookups, delegate_to, localhost, connection/user variables, local plugins or check_mode: false:
 the lint guard refuses them because they run on the user's Mac. Never put secrets in playbooks. If apply says NOT
 CONFIRMED, the host will put itself back at the deadline: say so plainly, then look again after it."""
+
+
+MISSING_OBSERVER = 'observer mode required by shared state; use the configured controller'
+
+
+def pending_jobs(cfg):
+    """None means never enrolled. Damaged records are holds, never job instructions."""
+    path = os.path.join(cfg.state, 'locks', 'pending')
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(mode):
+        return ['unknown']
+    jobs = set()
+    for name in os.listdir(path):
+        prior = 'unknown'
+        if name == 'observed' or re.fullmatch('[0-9a-f]{64}', name):
+            try:
+                fd = os.open(os.path.join(path, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, 'rb') as src:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        data = src.read(18)
+                        if re.fullmatch(rb'[0-9a-f]{8,16}\n', data):
+                            prior = data[:-1].decode('ascii')
+            except OSError:
+                pass
+        jobs.add(prior)
+    return sorted(jobs)
+
+
+def observation_required(cfg):
+    return getattr(cfg, 'observer_socket', None) is not None or (
+        hasattr(cfg, 'state') and pending_jobs(cfg) is not None)
+
+
+def require_controller(cfg):
+    if getattr(cfg, 'observer_socket', None) is None and observation_required(cfg):
+        raise ToolError(MISSING_OBSERVER)
+
+
+def confirmed_targets(targets, results):
+    return (isinstance(targets, list) and bool(targets) and all(isinstance(t, str) and t for t in targets)
+            and len(targets) == len(set(targets)) and isinstance(results, dict) and set(targets) == set(results)
+            and all(isinstance(row, dict) and row.get('outcome') == 'confirmed' for row in results.values()))
+
+
+def check_settlement(job_id, targets, results, observation, plan):
+    """Keep the hold on a live change unless a new observation follows host confirmation."""
+    if (observation is None and not plan) or not confirmed_targets(targets, results):
+        return
+    if observation is not None:
+        endpoint, scope = observation
+        if (plan and scope.get('plan') == plan and scope.get('job') == job_id
+                and targets == [scope.get('host')] and observer.request(endpoint, scope, 'settle') is True):
+            return
+    for row in results.values():
+        row.update(outcome='unverified', detail='host confirmed, post-confirmation observation missing or refused. '
+                   'Treat as live and reconcile before retrying.')
+
+
+def resolved_record(record):
+    kind = record.get('type', 'apply')
+    status = record.get('status')
+    if kind in ('plan', 'check'):
+        return (status in ('done', 'failed') and record.get('targets') == []
+                and 'results' not in record and 'dispatched' not in record)
+    if kind != 'apply':
+        return False
+    if status == 'declined':
+        return 'results' not in record and 'dispatched' not in record
+    if status == 'failed':
+        # A legacy failure alone does not distinguish an exception after dispatch.
+        return record.get('dispatched') is False and record.get('results') == {}
+    return (status == 'done' and 'dispatched' not in record
+            and confirmed_targets(record.get('targets'), record.get('results')))
+
+
+def retained_records(jobs, current=None):
+    """Read the same records for status and admission without changing them."""
+    def unique_fields(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError()
+        return record
+
+    for name in sorted(os.listdir(jobs)):
+        if name == current or not re.fullmatch(r'[0-9a-f]{8,16}', name):
+            continue
+        try:
+            directory = os.path.join(jobs, name)
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                raise ValueError()
+            fd = os.open(os.path.join(directory, 'job.json'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError()
+                record = json.load(stream, object_pairs_hook=unique_fields)
+            if not isinstance(record, dict) or record.get('id') != name:
+                raise ValueError()
+        except (OSError, ValueError, RecursionError):
+            record = None
+        yield name, record
+
+
+def require_plan_attempt(jobs, attempt, plan_id, rel, targets, kind, version, window):
+    """Plan IDs repeat across attempts. Check the selected result before approval and under lock."""
+    if not isinstance(attempt, str) or not re.fullmatch('[0-9a-f]{12}', attempt):
+        raise ToolError('observer mode requires plan_job_id from the reviewed plan')
+    job = next((record for name, record in retained_records(jobs) if name == attempt), None)
+    expected = dict(playbook=rel, targets=targets, version=version, planId=plan_id, windowSeconds=window)
+    summary = job.get('plan_summary') if job else None
+    if (not job or job.get('type') != 'plan' or job.get('status') != 'done' or 'error' in job
+            or not resolved_record(job) or not isinstance(summary, dict)
+            or type(summary.get('windowSeconds')) is not int):
+        raise ToolError('reviewed plan job missing or incomplete')
+    if kind not in SERVER_GUARDED:
+        if job.get('checked_exit') is not True:
+            raise ToolError('reviewed plan job lacks a verified process exit')
+        outcomes = summary.get('outcomes')
+        if (not isinstance(outcomes, dict) or set(outcomes) != set(targets)
+                or any(result not in ('changes', 'no-changes') for result in outcomes.values())):
+            raise ToolError('reviewed plan job lacks successful outcomes for all targets')
+        expected['outcomes'] = outcomes
+    if summary != expected:
+        raise ToolError('reviewed plan job does not match this run')
+
+
+def require_quiescent_history(jobs, current):
+    # Recheck under the exclusive lock regardless of earlier status reports.
+    for name, record in retained_records(jobs, current):
+        if record is None:
+            raise ToolError('cannot verify prior job %s, preserve its records for administrator review' % name) from None
+        if not resolved_record(record):
+            raise ToolError('unresolved prior job %s, check workers and recovery before administrator review' % name)
 
 
 class HostLocks:
@@ -1459,13 +1763,46 @@ class HostLocks:
     host or over a reverse tunnel under two names. Every name is locked, so an unreachable alias still
     serializes through its name, and every pinned SSH host key is locked too, so aliases that present
     the same device share one lock. Clients share this state directory, so a file lock is the only
-    thing that sees all of them; the kernel drops it if the process dies.
+    thing that sees all of them. The guarded playbook inherits the descriptors
+    so losing the server cannot release them while the playbook is running.
     """
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.dir = os.path.join(cfg.state, 'locks')
         self.fds = []
+        self.pending_dir = os.path.join(self.dir, 'pending')
+        self.pending = []
+
+    def reserve(self, job_id):
+        """Persist before dispatch. A dead worker releases flock but cannot clear these records."""
+        if not self.pending:
+            return
+        for path in self.pending:
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as out:
+                out.write(job_id + '\n')
+                out.flush()
+                os.fsync(out.fileno())
+        self._sync_dirs(self.pending_dir)
+
+    @staticmethod
+    def _sync_dirs(*directories):
+        for directory in directories:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def settle(self, job_id, targets, results):
+        if not self.pending or not confirmed_targets(targets, results):
+            return
+        for path in self.pending:
+            with open(path) as src:
+                if src.read() != job_id + '\n':
+                    raise ToolError('pending change record differs; reconcile before retry')
+        for path in self.pending:
+            os.unlink(path)
 
     @staticmethod
     def _host_tag(address, port):
@@ -1526,6 +1863,15 @@ class HostLocks:
                 owners.setdefault(lock_id, host)  # one run holds a shared key once
         order = sorted(owners.items())
         try:
+            # An observer may depend on another target (DNS, ingress, storage).
+            # Coordinate even with ordinary clients using this state directory.
+            mode = fcntl.LOCK_EX if getattr(self.cfg, 'observer_socket', None) is not None else fcntl.LOCK_SH
+            gate = os.open(os.path.join(self.dir, '.admission'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            self.fds.append(gate)
+            try:
+                fcntl.flock(gate, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ToolError('another change conflicts with independent observation; retry after checking its outcome')
             for lock_id, host in order:
                 path = os.path.join(self.dir, lock_id + '.lock')
                 fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -1546,24 +1892,45 @@ class HostLocks:
                         raise ToolError('another change is already running on %s; wait for it to finish or be '
                                         'reverted, then submit a new run' % where)
                     raise ToolError('could not lock %s for a change: %s' % (host, e))
+                self.fds.append(fd)
                 os.ftruncate(fd, 0)
                 os.write(fd, (host + '\n').encode())
-                self.fds.append(fd)
+            # Recheck after taking the cross-client gate. An older client may
+            # have started its approval before the first observed admission.
+            self.pending = []
+            if mode == fcntl.LOCK_EX:
+                os.makedirs(self.pending_dir, mode=0o700, exist_ok=True)
+            holds = pending_jobs(self.cfg)
+            if holds:
+                raise ToolError('unresolved change %s; verify workers, guard, service and recovery before '
+                                'administrator reconciliation' % holds[0])
+            if mode == fcntl.LOCK_EX:
+                if holds is None:
+                    raise ToolError('missing observer state')
+                # Enrollment survives even when prepare refuses before reserve().
+                self._sync_dirs(self.pending_dir, self.dir, self.cfg.state)
+                self.pending = [os.path.join(self.pending_dir, 'observed')]
+            elif holds is not None:
+                raise ToolError(MISSING_OBSERVER)
         except Exception:
             self.release()
             raise
 
     def release(self):
         for fd in self.fds:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            # LOCK_UN would also unlock a surviving worker's duplicate.
             try:
                 os.close(fd)
             except OSError:
                 pass
         self.fds = []
+
+
+def observation_passed(observation, host, job_id, result):
+    endpoint, scope = observation
+    ok = scope['host'] == host and scope['job'] == job_id and observer.request(endpoint, scope, 'verify')
+    result['checks'].append({'check': 'independent observer', 'ok': ok})
+    return ok
 
 
 class Server:
@@ -1579,10 +1946,14 @@ class Server:
     # ---- tool: hosts
     def t_hosts(self, a):
         action = a.get('action', 'list')
+        if observation_required(self.cfg) and action not in ('list', 'test'):
+            raise ToolError('observer mode allows only hosts list and test; inventory changes require the owner')
         inv = load_inventory(self.cfg)
         hs = hosts_of(inv)
         if action == 'list':
             if not hs:
+                if observation_required(self.cfg):
+                    return 'No hosts yet. Ask the owner to provision the inventory.'
                 return 'No hosts yet. Add one with hosts(action="add", name, address, look_user, change_user).'
             rows = []
             for n, v in sorted(hs.items()):
@@ -1927,6 +2298,8 @@ class Server:
 
     # ---- tool: look
     def t_look(self, a):
+        if observation_required(self.cfg) and ('command' in a or 'check' in a):
+            raise ToolError('observer mode allows only built-in reads; omit command and check')
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
             raise ToolError('hosts: a host name, group or Ansible pattern from the inventory (not localhost)')
@@ -2100,15 +2473,17 @@ class Server:
             force_chat = bool(fresh and kind == 'linux' and any(
                 approval_scope.digest(self.cfg.project, rel, v, h, hs[h]) in fresh for h in hosts))
             approved_in_chat = False
-            if force_chat or not self.approvals.approved(v, rel, ['*']):
-                who = {'routeros': 'the read-only router account', 'windows': 'the PC\'s administrator account',
-                       'openwrt': 'root'}.get(kind, 'root (sudo)')
-                scope = ('This approval covers this run only; the next check asks again.' if getattr(self.cfg, 'approver', None) else
-                         'Once approved, this version runs on any %s host without asking; editing the script asks '
-                         'again.' % kind)
-                text = ('Run the check %s on %s hosts, as %s?\n\nversion %s\n%s Checks are meant to only read.\n\n%s'
-                        % (rel, kind, who, v[:12], scope, (lib + script)[-1800:]))
-                ok, how = ask(self.cfg, 'Run check %s on %s hosts?' % (name, kind), text,
+            hosts = sorted(hosts)
+            who = {'routeros': 'the router look account', 'windows': 'the Windows look account (administrator)',
+                   'openwrt': 'the device change account (typically root)'}.get(kind, 'root (sudo)')
+            grant = check_grant(self.cfg.project, rel, v, hosts, hs, check_runner(kind))
+            if force_chat or not self.approvals.approved(grant, rel, hosts):
+                scope = ('This approval covers this run only.' if getattr(self.cfg, 'approver', None) else
+                         'Reuse only for this project, version, target set and inventory records.')
+                text = ('Run the check %s as %s on %s?\n\nversion %s, scope %s\n%s '
+                        'Checks are meant to only read.\n\n%s'
+                        % (rel, who, ', '.join(hosts), v[:12], grant[:12], scope, (lib + script)[-1800:]))
+                ok, how = ask(self.cfg, 'Run check %s on %d %s host(s)?' % (name, len(hosts), kind), text,
                               chat_message=check_message(name, ', '.join(hosts), who))
                 asked_in_chat = asked_in_chat or getattr(self.cfg, 'ask_in_chat', None) is not None
                 approved_in_chat = how == 'chat'
@@ -2116,7 +2491,7 @@ class Server:
                     ok, how = False, 'request cancelled'
                 if ok and how not in ('chat', 'approver'):
                     if not add_approval_unless_cancelled(
-                            self.approvals, getattr(self.cfg, 'request_id', None), v, rel, ['*'], how):
+                            self.approvals, getattr(self.cfg, 'request_id', None), grant, rel, hosts, how):
                         ok, how = False, 'request cancelled'
                 result = ('approved once in chat' if how == 'chat' else 'approved for this run' if how == 'approver'
                           else 'approved' if ok else approval_stop(how))
@@ -2133,7 +2508,9 @@ class Server:
         hs, targets, per, runnable, _ = prepared
         if not targets:
             return 'No hosts matched %r (jump hosts are not checked).' % pattern
-        if runnable and getattr(self.cfg, 'ask_in_chat', None) is not None:
+        if runnable:
+            if observation_required(self.cfg):
+                raise ToolError('observer mode allows only built-in reads')
             current = hosts_of(load_inventory(self.cfg))
             if any(current.get(host) != hs[host] for host in runnable):
                 raise ToolError('the check host scope changed after approval; nothing ran')
@@ -2179,8 +2556,7 @@ class Server:
                     rc, body = windows.win_exec(hv, hv['asm_look_user'], kh, (lib + '\n' + script) if lib else script,
                                                 key=hv.get('asm_look_key'), timeout=timeout)
                 else:
-                    runner = {'openwrt': 'sh -c "$(cat)"', 'macos': 'sudo -n /bin/bash -c "$(cat)"'}.get(
-                        kind, 'sudo -n bash -c "$(cat)"')
+                    runner = check_runner(kind)
                     rc, body = routeros.ssh_exec(hv, hv['asm_change_user'], kh, runner, key=hv.get('asm_change_key'),
                                                  timeout=timeout, stdin=(lib + '\n' + script) if lib else script)
             except Exception as e:  # one host's failure must not hide the others
@@ -2268,6 +2644,8 @@ class Server:
     def t_playbook(self, a):
         action = a.get('action', 'list')
         cfg = self.cfg
+        if observation_required(cfg) and action not in ('list', 'read', 'lint'):
+            raise ToolError('observer mode: project edits require separate review outside this server')
         if action == 'list':
             out = []
             for root in ('playbooks', 'oneoffs', 'roles', 'checks'):
@@ -2384,6 +2762,10 @@ class Server:
             raise ToolError('Lint refuses the project, so nothing runs:\n' + lint.format_findings(findings))
         check_inventory(self.cfg)
         imports = imported_playbooks(self.cfg.project, rel)
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            protected = {name.casefold() for _, name in getattr(self.cfg, 'rollback_orders', {})}
+            if any(name.casefold() in protected for name, _ in imports):
+                raise ToolError('a playbook with a fixed rollback order must run directly')
         limit = a.get('limit') or ''
         if limit and (not isinstance(limit, str) or not PATTERN_RE.fullmatch(limit)
                       or re.search(r'localhost|127\.|::1', limit)):
@@ -2421,6 +2803,8 @@ class Server:
             findings.extend(lint.lint_tree(self.cfg.project, ('roles',), fenced=True))
             if findings:
                 raise ToolError('Lint refuses the fenced Linux job:\n' + lint.format_findings(findings))
+        validate_rollback_mode(path, imports, a.get('services'), bool(getattr(self.cfg, 'observer_socket', None)),
+                               [hs[t].get('asm_kind', 'linux') for t in targets], tag_args)
         return path, rel, limit, params, targets, tag_args
 
     def _plan(self, path, limit, params, tag_args=(), *, require_success=False):
@@ -2432,6 +2816,9 @@ class Server:
         if doc is None:
             raise ToolError('the plan could not run: %s' % err[-2500:])
         plan = summarize_plan(doc)
+        if getattr(self.cfg, 'observer_socket', None) is not None and (
+                rc != 0 or (require_success and set(plan) != set(limit.split(':')))):
+            raise ToolError('the dry run failed or omitted a target; nothing was changed.\n\n%s' % plan_text(plan))
         if require_success and (rc != 0 or any(s['unreachable'] or s['failed'] for s in plan.values())):
             raise ToolError('the dry run failed; nothing was changed.\n\n%s' % plan_text(plan))
         return plan
@@ -2479,6 +2866,9 @@ class Server:
                                 'Write them as ansible.builtin.raw commands.' % (
                                     {'macos': 'macOS', 'synology': 'Synology'}.get(kind, 'Windows'),
                                     ', '.join(map(str, other[:8]))))
+        if kind == 'routeros' and getattr(self.cfg, 'observer_socket', None) is not None:
+            if any(re.search(r'\bmake-static\b', c, re.I) for _, c in routeros_commands(path)):
+                raise ToolError('Safe Mode may leave a static lease behind. Separate lease conversion and verify its inverse.')
         if kind == 'windows' and any('{{' in c or '{%' in c for _, c in routeros_commands(path)):
             raise ToolError('Windows playbooks run their raw commands as written (no templating): remove {{ }}')
         return window
@@ -2520,6 +2910,7 @@ class Server:
     def t_plan(self, a):
         """A full converge plan can outlast the desktop bridge's ~80 s per call, so it runs in a thread: the answer
         comes back if it is done within wait_s, otherwise a job id to follow with job(status)."""
+        require_controller(self.cfg)
         return self._background('plan', str(a.get('playbook', '')), lambda: self._stage_plan(a), a,
                                 'The plan is still running (a full converge can take minutes)')
 
@@ -2549,6 +2940,10 @@ class Server:
                 outcome = {'status': 'done', 'text': str(result)}
                 if isinstance(result, Report):
                     outcome['plan_summary'] = result.structured
+                    if kind == 'plan' and getattr(self.cfg, 'observer_socket', None) is not None:
+                        if 'outcomes' in result.structured:
+                            outcome['checked_exit'] = True
+                        outcome['text'] = 'Plan job: %s\n%s' % (job_id, result)
             except ToolError as e:
                 outcome = {'status': 'failed', 'error': str(e)}
             except Exception as e:  # noqa: BLE001 - reported to the caller, not raised in a thread
@@ -2593,6 +2988,9 @@ class Server:
                  'windows': windows_plan_text}[kind](path, targets))
             return Report(text, summary)
         plan = self._plan(path, limit, params, tag_args)
+        services = hash_options["approval_options"]["services"]
+        validate_planned_services(plan, services)
+        check_observed_services(self.cfg, targets, rel, plan, services)
         approved = self.approvals.approved(h, rel, approval_targets)
         self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
                                                          if tag_args else ''), version=h[:12])
@@ -2613,6 +3011,12 @@ class Server:
     # ---- tool: apply
     def t_apply(self, a):
         """Start the guarded job. Chat approval resolves within the originating tool call."""
+        require_controller(self.cfg)
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            if not a.get('plan_id'):
+                raise ToolError('observer mode requires plan_id from a reviewed plan')
+            if not a.get('plan_job_id'):
+                raise ToolError('observer mode requires plan_job_id from the reviewed plan')
         try:
             wait = max(0, min(int(a.get('wait_s', 55)), 70))
         except (ValueError, TypeError, OverflowError) as e:
@@ -2648,9 +3052,12 @@ class Server:
         inventory = hosts_of(load_inventory(self.cfg))
         target_inventory = {host: inventory[host] for host in targets}
         h = version_hash(self.cfg, rel, approval_targets, tag_args, **hash_options)
-        if 'plan_id' in a and a['plan_id'] != approval_scope.plan_id(h, targets, params, window):
+        reviewed_plan = a.get('plan_id')
+        if 'plan_id' in a and reviewed_plan != approval_scope.plan_id(h, targets, params, window):
             raise ToolError('the run does not match the reviewed Plan ID; get a fresh plan before applying')
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
+        if getattr(self.cfg, 'observer_socket', None) is not None:
+            require_plan_attempt(self.cfg.jobs, a.get('plan_job_id'), reviewed_plan, rel, targets, kind, h, window)
         chat_approved = False
         if (getattr(self.cfg, 'ask_in_chat', None) is not None
                 and (self._apply_needs_fresh_chat(review) or
@@ -2678,6 +3085,10 @@ class Server:
         job = {'id': job_id, 'playbook': rel, 'targets': targets, 'version': h, 'params': params, 'window': window,
                'started': time.time(), 'status': 'preparing', 'asked': False, 'kind': kind, 'pid': os.getpid(),
                'tags': tag_args}
+        if reviewed_plan:
+            job['reviewed_plan'] = reviewed_plan
+            if getattr(self.cfg, 'observer_socket', None) is not None:
+                job['reviewed_plan_job'] = a['plan_job_id']
         if chat_approved:
             job['approval'] = 'chat'
         self._save_job(job)
@@ -2698,6 +3109,7 @@ class Server:
     def _apply_flow(self, job_id, path, rel, params, targets, window, checks, extra_paths, extra_services, h,
                     target_inventory, why, ready, approval_targets=None, hash_options=None, directory=None,
                     chat_approved=False):
+        dispatched = False
         try:
             approval_targets = targets if approval_targets is None else approval_targets
             hash_options = hash_options or {}
@@ -2767,6 +3179,12 @@ class Server:
             locks = HostLocks(self.cfg)
             locks.acquire(targets)
             self.host_locks[job_id] = locks
+            if getattr(self.cfg, 'observer_socket', None) is not None:
+                require_quiescent_history(self.cfg.jobs, job_id)
+                matched = approval_scope.plan_id(h, targets, params, window)
+                if job.get('reviewed_plan') != matched:
+                    raise ToolError('observer scope differs from the matched Plan ID')
+                require_plan_attempt(self.cfg.jobs, job.get('reviewed_plan_job'), matched, rel, targets, kind, h, window)
 
             def verify_version():
                 findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
@@ -2785,10 +3203,28 @@ class Server:
             if kind not in SERVER_GUARDED:
                 self._set(job_id, status='planning', asked=asked)
                 plan = self._plan(path, ':'.join(targets), params, tags, require_success=True)
+                validate_planned_services(plan, extra_services)
+                check_observed_services(self.cfg, targets, rel, plan, extra_services)
                 self._set(job_id, plan=plan_text(plan)[:6000])
                 verify_version()
             if not chat_approved and self._apply_needs_fresh_chat(review):
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
+            observation = None
+            endpoint = getattr(self.cfg, 'observer_socket', None)
+            if endpoint is not None:
+                if len(targets) != 1:
+                    raise ToolError('independent observation requires exactly one target')
+                scope = dict(job=job_id, version=h, host=targets[0], kind=kind,
+                             plan=approval_scope.plan_id(h, targets, params, window),
+                             planJobId=job['reviewed_plan_job'], run=secrets.token_hex(32))
+                if job.get('reviewed_plan') != scope['plan']:
+                    raise ToolError('observer scope differs from the matched Plan ID')
+                if not observer.request(endpoint, scope, 'prepare'):
+                    raise ToolError('independent observation unavailable or refused before arming')
+                observation = (endpoint, scope)
+                self._set(job_id, observer_plan=scope['plan'])
+                check_request(self.cfg)
+                verify_version()
             self._set(job_id, status='running', asked=asked)
             self.audit.write('apply', summary='%s on %s (job %s)' % (rel, ','.join(targets), job_id), version=h[:12],
                              asked=asked, how=how or '', params=params)
@@ -2796,19 +3232,27 @@ class Server:
             vf = os.path.join(jd, 'vars.yml')
             if plan is None:
                 write_vars(vf, 'change', params)
+                locks.reserve(job_id)
+                dispatched = True
                 if kind == 'openwrt':
-                    self._run_openwrt(job_id, path, vf, targets, checks, window)
+                    results = self._run_openwrt(job_id, path, vf, targets, checks, window, observation=observation)
                 elif kind == 'windows':
-                    self._run_windows(job_id, path, targets, checks, window, extra_paths)
+                    results = self._run_windows(job_id, path, targets, checks, window, extra_paths, observation=observation)
                 elif kind in POSIX_SSH:
-                    self._run_macos(job_id, path, vf, targets, checks, window, extra_paths, extra_services,
-                                    GUARD_DIR[kind])
+                    results = self._run_macos(job_id, path, vf, targets, checks, window, extra_paths, extra_services,
+                                              GUARD_DIR[kind], observation=observation)
                 else:
-                    self._run_routeros(job_id, path, vf, targets, checks, window)
+                    results = self._run_routeros(job_id, path, vf, targets, checks, window, observation=observation)
+                locks.settle(job_id, targets, results)
                 return
             snap = {t: {'paths': sorted(set(plan.get(t, {}).get('paths', set())) | set(extra_paths)),
                         'services': list(dict.fromkeys(plan.get(t, {}).get('services', []) + extra_services)),
                         'firewall': 'firewall' in plan.get(t, {}).get('flags', set())} for t in targets}
+            if extra_services == ['@job']:
+                if not observation:
+                    raise ToolError('job rollback requires independent observation')
+                unit = 'asm-job-%s.service' % secrets.token_hex(16)
+                snap[targets[0]].update(services=[unit], rollback_unit=unit)
             self._set(job_id, snapshot=snap)
             write_vars(vf, 'change', dict(params, asm_snapshot=snap))
             hosts_pat = ':'.join(targets)
@@ -2820,8 +3264,7 @@ class Server:
             with os.fdopen(os.open(ssh_wrapper, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), 'w') as f:
                 args = (sys.executable, os.path.join(HERE, 'guarded_ssh.py'), ssh_binary, job_id)
                 f.write('#!/bin/sh\nexec %s "$@"\n' % shlex.join(args))
-            with open(wrapper, 'w') as f:
-                f.write('\n'.join([
+            change = [
                     '- name: "safety net: arm"',
                     '  hosts: %s' % json.dumps(hosts_pat),
                     '  gather_facts: false',
@@ -2835,10 +3278,15 @@ class Server:
                     '        services: "{{ asm_snapshot[inventory_hostname].services }}"',
                     '        firewall: "{{ asm_snapshot[inventory_hostname].firewall }}"',
                     '        fence: true',
+                    '      register: asm_guard_receipt' if observation else '',
+                    ('      failed_when: asm_guard_receipt is failed or asm_guard_receipt.timer_alive is not true'
+                     ' or asm_guard_receipt.armed is not true or asm_guard_receipt.state != "armed"'
+                     ' or asm_guard_receipt.id != %s' % json.dumps(job_id)) if observation else '',
                     '- import_playbook: %s' % json.dumps(path),
                     '  vars:',
                     '    ansible_connection: ssh',
-                    '    ansible_ssh_executable: %s' % json.dumps(ssh_wrapper),
+                    '    ansible_ssh_executable: %s' % json.dumps(ssh_wrapper)]
+            confirmation = [
                     '- name: "safety net: confirm"',
                     '  hosts: %s' % json.dumps(hosts_pat),
                     '  gather_facts: false',
@@ -2850,17 +3298,56 @@ class Server:
                     '    - mureev.confirmed.confirm:',
                     '        id: %s' % json.dumps(job_id),
                     '        checks: %s' % yaml_val(checks),
-                    '']))
+                    '        require_observer: true' if observation else '',
+                    '']
+            with open(wrapper, 'w') as f:
+                f.write('\n'.join(change + ([''] if observation else confirmation)))
             progress = os.path.join(jd, 'progress.log')
             cmd = [self.cfg.playbook_bin, wrapper, '-e', '@' + vf, '--limit', hosts_pat] + list(
                 self._load_job(job_id).get('tags') or [])
+            env = ansible_env(self.cfg, progress)
             with open(os.path.join(jd, 'stdout.log'), 'w') as stdout, open(os.path.join(jd, 'stderr.log'), 'w') as stderr:
-                proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=ansible_env(self.cfg, progress),
+                locks.reserve(job_id)
+                proc = subprocess.Popen(cmd, cwd=self.cfg.project, env=env,
+                                        pass_fds=tuple(locks.fds),
                                         stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
+                dispatched = True
             # The server still owns the job while it reads the result and handles a failed apply.
-            self._finish(job_id, proc)
+            if not observation:
+                results = self._finish(job_id, proc)
+                if proc.returncode == 0:
+                    locks.settle(job_id, targets, results)
+                return
+            proc.wait()
+            with open(os.path.join(jd, 'stdout.log')) as f:
+                change_doc = parse_json_output(f.read())
+            if proc.returncode or not observed_change(change_doc, job_id, targets[0]):
+                self._finish(job_id, proc, observed_tasks=(change_doc or {}).get('tasks', []))
+                return
+            verify_version()
+            # New interpreter, one generated action, no user tags or change parameters.
+            final = os.path.join(jd, 'confirm.yml')
+            final_vars = os.path.join(jd, 'confirm-vars.yml')
+            with open(final, 'x') as f:
+                f.write('\n'.join(confirmation))
+            write_vars(final_vars, 'change')
+            cmd = [self.cfg.playbook_bin, final, '-e', '@' + final_vars, '--limit', hosts_pat]
+            env = dict(ansible_env(self.cfg, progress), ASM_OBSERVATION=json.dumps(observation))
+            with open(os.path.join(jd, 'confirm.log'), 'x') as stdout, open(os.path.join(jd, 'stderr.log'), 'a') as stderr:
+                verifier = subprocess.Popen(cmd, cwd=jd, env=env, pass_fds=tuple(locks.fds),
+                                            stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True)
+            results = self._finish(job_id, verifier, observed_tasks=change_doc['tasks'], verifying=True,
+                                   observation=observation)
+            if verifier.returncode == 0:
+                locks.settle(job_id, targets, results)
         except Exception as e:
-            self._set(job_id, status='failed', error='%s: %s' % (type(e).__name__, e))
+            error = '%s: %s' % (type(e).__name__, e)
+            if dispatched:
+                self._set(job_id, status='interrupted', finished=time.time(), error=error,
+                          detail=UNKNOWN_APPLY + ' ' + error)
+            else:
+                self._set(job_id, status='failed', finished=time.time(), error=error,
+                          detail='Stopped before guarded execution. ' + error, results={}, dispatched=False)
         finally:
             locks = self.host_locks.pop(job_id, None)
             if locks is not None:
@@ -2898,7 +3385,7 @@ class Server:
                 return False, True, 'request cancelled'
         return ok, True, how
 
-    def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed'):
+    def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed', observation=None):
         """macOS and Synology: the collection's guard script installed over SSH (launchd or systemd backend); no
         Python needed on the host."""
         jd = os.path.join(self.cfg.jobs, job_id)
@@ -2929,8 +3416,8 @@ class Server:
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
             rc, out = routeros.ssh_exec(hv, cu, kh, 'sudo -n /bin/sh -s', key=ck, timeout=90, stdin=arm_script + '\n')
             data = routeros_kv(out)
-            if rc != 0 or data.get('state') != 'armed':
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' % (
+            if not guard_receipt(rc, out, job_id, 'armed'):
+                r.update(outcome='unverified', detail='guard arm not verified, no change commands sent: %s' % (
                     data.get('error') or out.strip()[-300:]))
                 note('%s: %s' % (host, r['detail']))
                 continue
@@ -2949,7 +3436,7 @@ class Server:
                 return routeros.ssh_exec(hv, cu, kh, '%s %s' % (G, action), key=ck, timeout=60)
             if failed:
                 rc, out = guard_cmd('revert failed %s' % job_id)
-                r.update(outcome='reverted-now' if routeros_kv(out).get('state') == 'reverted' else 'not-confirmed',
+                r.update(outcome='reverted-now' if guard_receipt(rc, out, job_id, 'reverted') else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
                 rc, fresh = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=30)
@@ -2962,26 +3449,31 @@ class Server:
                     crc, cout = routeros.ssh_exec(hv, cu, kh, c, key=ck, timeout=60)
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = guard_cmd('revert check-failed %s' % job_id)
-                    ok = routeros_kv(out).get('state') == 'reverted'
+                    ok = guard_receipt(rc, out, job_id, 'reverted')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
                              detail='a check failed after the change' + ('' if ok else '; launchd reverts at the '
                                                                                          'deadline'))
                 else:
                     rc, out = guard_cmd('confirm %s' % job_id)
-                    if routeros_kv(out).get('state') == 'confirmed':
+                    if guard_receipt(rc, out, job_id, 'confirmed'):
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
-            note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
-    def _run_windows(self, job_id, path, targets, checks, window, paths):
+    def _run_windows(self, job_id, path, targets, checks, window, paths, observation=None):
         """Windows: a snapshot of the listed paths and a one-time SYSTEM scheduled task that restores it."""
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
@@ -3007,13 +3499,13 @@ class Server:
                 return windows.win_exec(hv, user, kh, script, key=key, timeout=timeout)
             rc, before = ex(look_regs, lu, lk, 60)
             rc, out = ex(windows.install_guard_script())
-            if rc != 0:
+            if rc != 0 or out.strip() != 'guard installed':
                 r.update(outcome='not-armed', detail='could not install the guard: %s' % out[-300:])
                 continue
             rc, out = ex(windows.guard_call('arm', Id=job_id, Seconds=window, PathsB64=paths_b64))
             data = routeros_kv(out)
-            if rc != 0 or data.get('state') != 'armed':
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' % (
+            if not guard_receipt(rc, out, job_id, 'armed'):
+                r.update(outcome='unverified', detail='guard arm not verified, no change commands sent: %s' % (
                     data.get('error') or out.strip()[-300:]))
                 note('%s: %s' % (host, r['detail']))
                 continue
@@ -3027,8 +3519,8 @@ class Server:
                     break
                 r['changed'] += 1
             if failed:
-                rc, out = ex(windows.guard_call('revert', Why='failed'))
-                r.update(outcome='reverted-now' if routeros_kv(out).get('state') == 'reverted' else 'not-confirmed',
+                rc, out = ex(windows.guard_call('revert', Id=job_id, Why='failed'))
+                r.update(outcome='reverted-now' if guard_receipt(rc, out, job_id, 'reverted') else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
                 rc, fresh = ex('whoami', lu, lk, 60)
@@ -3041,31 +3533,36 @@ class Server:
                     crc, cout = ex("$ErrorActionPreference = 'Stop'\n" + c, timeout=120)
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
-                    rc, out = ex(windows.guard_call('revert', Why='check-failed'))
-                    ok = routeros_kv(out).get('state') == 'reverted'
+                    rc, out = ex(windows.guard_call('revert', Id=job_id, Why='check-failed'))
+                    ok = guard_receipt(rc, out, job_id, 'reverted')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
                              detail='a check failed after the change' + ('' if ok else '; the scheduled task reverts '
                                                                                          'at the deadline'))
                 else:
                     rc, out = ex(windows.guard_call('confirm', Id=job_id))
-                    if routeros_kv(out).get('state') == 'confirmed':
+                    if guard_receipt(rc, out, job_id, 'confirmed'):
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
-            note('%s: %s' % (host, r['outcome']))
             if regs:
                 rc, after = ex(look_regs, lu, lk, 60)
                 import difflib as _d
                 diff = list(_d.unified_diff(before.splitlines(), after.splitlines(), 'before', 'after', lineterm='', n=0))
                 r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
-    def _run_openwrt(self, job_id, path, vf, targets, checks, window):
+    def _run_openwrt(self, job_id, path, vf, targets, checks, window, observation=None):
         """OpenWrt: the guard is a snapshot + timer on the device (openwrt_guard.sh, sent at arm time)."""
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
@@ -3084,16 +3581,16 @@ class Server:
             lu, cu = hv['asm_look_user'], hv['asm_change_user']
             lk, ck = hv.get('asm_look_key'), hv.get('asm_change_key')
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
-            rc, before = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null | sort', key=lk, timeout=60)
-            before = before if rc == 0 else None
+            rc, before = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null', key=lk, timeout=60)
+            if rc != 0 or not before.strip():
+                r.update(outcome='not-armed', detail='no UCI baseline')
+                continue
             rc, out = routeros.ssh_exec(
                 hv, cu, kh,
-                'mkdir -p "$R/tmp/asm-guard" && cat > "$R/tmp/asm-guard/guard.sh.new.$$" '
-                '&& mv "$R/tmp/asm-guard/guard.sh.new.$$" "$R/tmp/asm-guard/guard.sh" && %s arm %d'
-                % (G.replace('/tmp', '"$R"/tmp'), window),
+                OPENWRT_INSTALL % (window, shlex.quote(job_id)),
                 key=ck, timeout=60, stdin=guard)
-            if rc != 0 or 'armed:' not in out:
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' %
+            if not guard_receipt(rc, out, job_id, 'armed'):
+                r.update(outcome='unverified', detail='guard arm not verified, no change commands sent: %s' %
                          out.strip()[-300:])
                 note('%s: %s' % (host, r['detail']))
                 continue
@@ -3116,13 +3613,15 @@ class Server:
                     break
             if doc is None and not failed:
                 failed = 'ansible did not finish: %s' % err[-400:]
+            if not failed and (prc != 0 or not r['changed']):
+                failed = 'incomplete run: nonzero exit or no successful command'
             gx = G.replace('/tmp', '"$R"/tmp')
 
             def guard_cmd(action):
-                return routeros.ssh_exec(hv, cu, kh, '%s %s' % (gx, action), key=ck, timeout=60)
+                return routeros.ssh_exec(hv, cu, kh, '%s %s %s' % (gx, action, shlex.quote(job_id)), key=ck, timeout=60)
             if failed:
                 rc, out = guard_cmd('revert failed')
-                r.update(outcome='reverted-now' if 'reverted' in out else 'not-confirmed',
+                r.update(outcome='reverted-now' if guard_receipt(rc, out, job_id, 'reverted') else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
                 rc, fresh = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=30)
@@ -3135,35 +3634,48 @@ class Server:
                     crc, cout = routeros.ssh_exec(hv, cu, kh, c, key=ck, timeout=60)
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
                 if bad:
                     rc, out = guard_cmd('revert check-failed')
-                    if 'reverted' in out:
+                    if guard_receipt(rc, out, job_id, 'reverted'):
                         r.update(outcome='reverted-now', detail='a check failed after the change')
                     else:
-                        r.update(outcome='not-confirmed', detail='a check failed and the device could not be reached '
-                                                                 'to revert now; it reverts at its deadline')
+                        r.update(outcome='unverified', detail='check failed and restoration was not verified. '
+                                                             'Inspect the device and snapshot before retry.')
                 else:
                     rc, out = guard_cmd('cancel')
-                    if 'cancelled' in out:
+                    if guard_receipt(rc, out, job_id, 'confirmed'):
                         r['outcome'] = 'confirmed'
                     else:
                         r.update(outcome='not-confirmed', detail='could not cancel the guard: %s' % out.strip()[-200:])
-            note('%s: %s' % (host, r['outcome']))
-            if before is not None:
+            if r['outcome'] in ('confirmed', 'reverted-now'):
                 time.sleep(2 if r['outcome'] == 'reverted-now' else 0)
-                rc, after = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null | sort', key=lk, timeout=60)
+                rc, after = routeros.ssh_exec(hv, lu, kh, 'uci show 2>/dev/null', key=lk, timeout=60)
+                if rc != 0 or not after.strip() or (r['outcome'] == 'reverted-now' and before != after):
+                    r.update(outcome='unverified', detail='UCI evidence incomplete or rollback differs')
                 if rc == 0:
                     import difflib as _d
                     diff = list(_d.unified_diff(before.splitlines(), after.splitlines(), 'before', 'after',
                                                 lineterm='', n=0))
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
-    def _run_routeros(self, job_id, path, vf, targets, checks, window):
+    def _run_routeros(self, job_id, path, vf, targets, checks, window, observation=None):
+        def export(ok, text):
+            if not ok or re.search(r'(?im)^\s*#\s*error\b', text):
+                return None
+            normalized = routeros.normalize_export(text)
+            return normalized if any(line.startswith('/') for line in normalized.splitlines()) else None
+
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
 
@@ -3179,8 +3691,12 @@ class Server:
             lk, ck = hv.get('asm_look_key'), hv.get('asm_change_key')
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
             ok, before = routeros.run_command(hv, lu, kh, '/export terse', key=lk, timeout=120)
-            before = routeros.normalize_export(before) if ok else None
-            note('%s: export before %s' % (host, 'ok' if ok else 'FAILED'))
+            before = export(ok, before)
+            if before is None:
+                r.update(outcome='not-armed', detail='no usable baseline export before Safe Mode')
+                note('%s: export before FAILED' % host)
+                continue
+            note('%s: export before ok' % host)
             sess = routeros.SafeModeSession(routeros.ssh_base(hv, cu, kh, ck, tty=True))
             try:
                 sess.open()
@@ -3189,23 +3705,36 @@ class Server:
                 note('%s: %s' % (host, r['detail']))
                 continue
             note('%s: Safe Mode held' % host)
+            expires = time.monotonic() + window
             deadline = time.time() + window
             r['deadline'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(deadline))
             stop = threading.Event()
 
-            def watchdog(sess=sess, stop=stop, host=host):
-                while not stop.wait(1):
-                    if time.time() >= deadline and sess.state == 'safe':
-                        note('%s: window over: Ctrl+D' % host)
-                        sess.revert()
-                        return
-            threading.Thread(target=watchdog, daemon=True).start()
+            console = threading.Lock()
+
+            def watchdog(sess=sess, stop=stop, host=host, expires=expires, console=console):
+                if not stop.wait(max(0, expires - time.monotonic())):
+                    with console:
+                        if sess.state == 'safe':
+                            sess.revert()
+                            note('%s: window over: Ctrl+D' % host)
+
+            timer = threading.Thread(target=watchdog, daemon=True)
+            timer.start()
+
+            def take_session():
+                # If the deadline won, wait for its undo before touching the console.
+                stop.set()
+                timer.join()
             doc, err, rc = run_playbook(self.cfg, path, vf, limit=host, timeout=window)
             failed = None
+            executed = False
             for task in (doc or {}).get('tasks', []):
                 e = task.get('hosts', {}).get(host)
                 if not e:
                     continue
+                if e.get('status') in ('changed', 'ok') and _short(task['action']) in ('raw', 'command'):
+                    executed = True
                 if e.get('status') == 'changed' or (task['action'].endswith('raw') and e.get('status') == 'ok'):
                     r['changed'] += 1
                 out = (e.get('stdout') or '') + (e.get('stderr') or '')
@@ -3214,15 +3743,24 @@ class Server:
                     break
             if doc is None and not failed:
                 failed = 'ansible did not finish: %s' % err[-400:]
-            try:
-                in_safe = sess.probe()
-            except Exception:
-                in_safe = False
+            if not failed and (rc != 0 or not executed):
+                failed = 'incomplete run: nonzero exit or no successful target command'
+            with console:
+                try:
+                    in_safe = sess.probe() if sess.state == 'safe' else None
+                except Exception:
+                    in_safe = None
+            expired = time.monotonic() >= expires
+            if expired or failed or not in_safe or sess.state != 'safe':
+                take_session()
             if sess.state == 'reverted':
                 r.update(outcome='reverted-now', detail='the window ran out before the change finished')
             elif not in_safe and sess.exited:
-                r.update(outcome='lost', detail='the Safe Mode session dropped: the router undoes the change by '
-                                                'itself (at once, or after its TCP timeout of up to ~9 minutes)')
+                r.update(outcome='lost', detail='Safe Mode session dropped. Verify export and runtime before retry.')
+            elif in_safe is None or expired:
+                if sess.state == 'safe':
+                    sess.revert()
+                r.update(outcome='unverified', detail='Safe Mode probe incomplete or expired. Verify rollback.')
             elif not in_safe:
                 r.update(outcome='unprotected', detail='the router left Safe Mode by itself (its history holds 100 '
                                                        'actions): the change is applied and was NOT protected')
@@ -3230,7 +3768,7 @@ class Server:
             elif failed:
                 sess.revert()
                 r.update(outcome='reverted-now', failed_task=failed.split(':', 1)[0],
-                         detail=failed + ' — undone (Ctrl+D)')
+                         detail=failed + ' — undo requested (Ctrl+D)')
             else:
                 fresh_ok, fresh = routeros.run_command(hv, lu, kh, '/system identity print', key=lk, timeout=30)
                 r['checks'] = [{'check': 'ssh', 'ok': fresh_ok, 'detail': 'fresh login as %s' % lu if fresh_ok
@@ -3242,34 +3780,55 @@ class Server:
                     cok, cout = routeros.run_command(hv, cu, kh, c, key=ck, timeout=60)
                     r['checks'].append({'check': c, 'ok': cok, 'detail': cout.strip()[-200:]})
                     bad = bad or not cok
-                if bad:
+                if not bad and observation is not None:
+                    bad = not observation_passed(observation, host, job_id, r)
+                take_session()
+                if sess.state != 'safe':
+                    r.update(outcome='unverified', detail='Safe Mode ended during checks')
+                elif bad:
                     sess.revert()
-                    r.update(outcome='reverted-now', detail='a check failed after the change — undone (Ctrl+D)')
+                    r.update(outcome='reverted-now', detail='a check failed after the change — undo requested (Ctrl+D)')
+                elif time.monotonic() >= expires:
+                    sess.revert()
+                    r.update(outcome='unverified', detail='Safe Mode window ended before commit')
                 else:
                     released = sess.commit()
-                    r.update(outcome='confirmed', released=released)
+                    timely = released and time.monotonic() < expires
+                    r.update(outcome='confirmed' if timely else 'unverified', released=released)
+                    if not timely:
+                        r['detail'] = 'Safe Mode release not acknowledged in time. Check live state before retry.'
             stop.set()
-            note('%s: %s' % (host, r['outcome']))
+            restored = False
             if before is not None:
                 # an undo takes the router a moment: after a revert, wait (up to ~12 s) until the export settles
                 for attempt in range(7 if r['outcome'] in ('reverted-now', 'lost') else 1):
                     if attempt:
                         time.sleep(2)
                     ok, after = routeros.run_command(hv, lu, kh, '/export terse', key=lk, timeout=120)
-                    if not ok or routeros.normalize_export(after) == before:
+                    after = export(ok, after)
+                    if after is None or after == before:
                         break
-                if ok and r['outcome'] in ('reverted-now', 'lost') and routeros.normalize_export(after) == before:
-                    r['export_diff'] = '(identical to before: the router is back where it was)'
-                elif ok:
+                if r['outcome'] in ('reverted-now', 'lost') and after == before:
+                    restored = True
+                    r['export_diff'] = '(baseline export matched, runtime unverified)'
+                elif after is not None:
                     import difflib as _d
-                    diff = list(_d.unified_diff(before.splitlines(), routeros.normalize_export(after).splitlines(),
+                    diff = list(_d.unified_diff(before.splitlines(), after.splitlines(),
                                                 'before', 'after', lineterm='', n=0))
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
+            if r['outcome'] == 'reverted-now' and not restored:
+                r.update(outcome='unverified', detail='undo requested, original export not verified')
+            if r['outcome'] == 'confirmed' and after is None:
+                r.update(outcome='unverified', detail='change released but no usable final export')
         job = self._load_job(job_id)
+        check_settlement(job_id, targets, results, observation, job.get('observer_plan'))
+        for host, result in results.items():
+            note('%s: %s' % (host, result['outcome']))
         job.update(status='done', finished=time.time(), results=results)
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _save_job(self, job):
         jd = os.path.join(self.cfg.jobs, job['id'])
@@ -3279,19 +3838,38 @@ class Server:
                 json.dump(job, f, indent=1, default=str)
             os.replace(tmp, os.path.join(jd, 'job.json'))
 
+    @staticmethod
+    def _job_window(job, job_id):
+        if (not isinstance(job, dict) or job.get('id') != job_id
+                or not isinstance(job.get('started', 0), (int, float))
+                or not math.isfinite(job.get('started', 0))
+                or not isinstance(job.get('pid', 0), int)
+                or not isinstance(job.get('status'), str) or not isinstance(job.get('playbook'), str)):
+            raise ValueError('invalid job record')
+        return int(job.get('window') or 600)
+
+    def _displayable_job(self, job, job_id):
+        try:
+            self._job_window(job, job_id)
+            targets = job.get('targets', [])
+            results = job.get('results') or {}
+            if (not isinstance(targets, list) or not all(isinstance(t, str) for t in targets)
+                    or not isinstance(results, dict)
+                    or not all(isinstance(r, dict) and isinstance(r.get('outcome'), str) for r in results.values())
+                    or not isinstance(job.get('plan_summary') or {}, dict)
+                    or any(not isinstance(job.get(k) or '', str) for k in ('detail', 'error', 'text'))):
+                raise ValueError()
+        except (ValueError, TypeError, OverflowError):
+            return False
+        return True
+
     def _load_job(self, job_id):
         if not re.match(r'^[0-9a-f]{8,16}$', job_id or ''):
             raise ToolError('no such job')
         try:
             with open(os.path.join(self.cfg.jobs, job_id, 'job.json')) as f:
                 job = json.load(f)
-            if (not isinstance(job, dict) or job.get('id') != job_id
-                    or not isinstance(job.get('started', 0), (int, float))
-                    or not math.isfinite(job.get('started', 0))
-                    or not isinstance(job.get('pid', 0), int)
-                    or not isinstance(job.get('status'), str) or not isinstance(job.get('playbook'), str)):
-                raise ValueError('invalid job record')
-            window = int(job.get('window') or 600)
+            window = self._job_window(job, job_id)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             raise ToolError('no such job: %s' % job_id)
         # a job runs in a thread of the server that started it; if that server is gone (restarted, the app quit),
@@ -3306,12 +3884,23 @@ class Server:
             self._save_job(job)
         return job
 
-    def _finish(self, job_id, proc):
+    def _finish(self, job_id, proc, *, observed_tasks=None, verifying=False, observation=None):
         proc.wait()
         jd = os.path.join(self.cfg.jobs, job_id)
         job = self._load_job(job_id)
-        with open(os.path.join(jd, 'stdout.log')) as f:
+        with open(os.path.join(jd, 'confirm.log' if verifying else 'stdout.log')) as f:
             doc = parse_json_output(f.read())
+        missing_report = doc is None
+        if observed_tasks is not None:
+            tasks = [task for task in observed_tasks if not task['action'].endswith('confirmed.confirm')]
+            if not job.get('observer_plan'):
+                raise ToolError('missing observer plan after guarded work, inspect host before retry')
+            if verifying:
+                receipts = (doc or {}).get('tasks', [])
+                if (len(receipts) == 1 and receipts[0]['action'] == 'mureev.confirmed.confirm'
+                        and set(receipts[0]['hosts']) == set(job['targets'])):
+                    tasks.extend(receipts)
+            doc = {'tasks': tasks}
         results = {}
         for t in job['targets']:
             results[t] = {'outcome': 'unknown', 'changed': 0}
@@ -3325,10 +3914,16 @@ class Server:
                         r['outcome'] = 'armed'
                         r['deadline'] = e.get('deadline_iso')
                     else:
-                        r['outcome'] = 'not-armed'
+                        r['outcome'] = 'unknown' if e.get('armed') or e.get('state') == 'armed' else 'not-armed'
                         r['detail'] = e.get('msg')
                 elif act.endswith('confirmed.confirm'):
-                    if e.get('status') in ('changed', 'ok') and e.get('confirmed', True):
+                    if (job.get('observer_plan') and (e.get('state') == 'confirmed' or
+                            e.get('status') in ('changed', 'ok')) and
+                            (proc.returncode != 0 or e.get('state') != 'confirmed' or e.get('reverted') or
+                             e.get('confirmed') is not True or e.get('id') != job_id or
+                             e.get('observer_plan') != job['observer_plan'])):
+                        r.update(outcome='unverified', detail='missing independent confirmation receipt')
+                    elif e.get('status') in ('changed', 'ok') and e.get('confirmed', True):
                         r['outcome'] = 'confirmed'
                         r['checks'] = e.get('checks')
                     else:
@@ -3383,31 +3978,34 @@ class Server:
                             '    ansible_ssh_args: %s\n  tasks:\n    - mureev.confirmed.status:\n' %
                             (json.dumps(':'.join(remaining)), json.dumps(ssh_args(self.cfg, fresh=True))))
                 write_vars(vf, 'change')
-                observation, _, _ = run_playbook(self.cfg, pb, vf, timeout=35)
-                for host, entry in ((observation or {}).get('tasks') or [{}])[-1].get('hosts', {}).items():
+                host_report, _, _ = run_playbook(self.cfg, pb, vf, timeout=35)
+                for host, entry in ((host_report or {}).get('tasks') or [{}])[-1].get('hosts', {}).items():
                     last = str(entry.get('last', ''))
                     parts = last.split()
+                    kept = 'unverified' if job.get('observer_plan') else 'confirmed'
                     if entry.get('state') == 'confirmed' and entry.get('id') == job_id:
-                        results[host].update(outcome='confirmed')
+                        results[host].update(outcome=kept)
                     elif len(parts) >= 3 and parts[2] == job_id:
                         if parts[0] == 'reverted':
                             results[host].update(outcome='reverted-by-host', detail=last)
                         elif parts[0] == 'confirmed':
-                            results[host].update(outcome='confirmed', detail=last)
+                            results[host].update(outcome=kept, detail=last)
                         elif parts[0] == 'revert-failed' and entry.get('id') == job_id:
                             results[host].update(outcome='revert-failed', detail=last)
             finally:
                 shutil.rmtree(d, ignore_errors=True)
+        check_settlement(job_id, job['targets'], results, observation, job.get('observer_plan'))
         job['status'] = 'done'
         job['rc'] = proc.returncode
         job['finished'] = time.time()
         job['results'] = results
-        if doc is None:
+        if missing_report:
             with open(os.path.join(jd, 'stderr.log')) as f:
                 job['error'] = f.read()[-3000:]
         self._save_job(job)
         self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
                                                                     for h, r in sorted(results.items()))))
+        return results
 
     def _job_text(self, job):
         job_id = job['id']
@@ -3431,10 +4029,10 @@ class Server:
             return 'Job %s: %s (version %s) did not run: %s. Nothing changed.' % (
                 job_id, job['playbook'], v, approval_stop(job.get('error') or ''))
         if st == 'failed':
-            return 'Job %s: %s did not run. %s' % (job_id, job['playbook'], job.get('error', ''))
+            return 'Job %s: %s failed. %s' % (job_id, job['playbook'], job_summary(job).get('reason', ''))
         if st == 'interrupted':
             return 'Job %s: %s on %s: INTERRUPTED: %s' % (job_id, job['playbook'], ', '.join(job['targets']),
-                                                         job.get('detail', ''))
+                                                         job_summary(job).get('reason', UNKNOWN_APPLY))
         if job.get('approval') == 'temporary owner grant':
             head = 'Approved by a temporary owner grant (version %s). ' % v
         elif job.get('approval') == 'chat':
@@ -3461,8 +4059,9 @@ class Server:
             'reverted-by-host': 'REVERTED BY THE HOST: the host reports the snapshot was restored',
             'revert-failed': 'RESTORE INCOMPLETE: the snapshot is retained. Retry with job(action="revert")',
             'not-armed': 'NOT ARMED: nothing was changed',
-            'lost': 'SESSION LOST: the router undoes the change by itself',
+            'lost': 'SESSION LOST: verify rollback and runtime before retrying',
             'unprotected': 'APPLIED, NOT PROTECTED: the router left Safe Mode on its own',
+            'unverified': 'UNVERIFIED: change may be kept without observer proof. Inspect before retrying',
             'unknown': 'UNKNOWN: see the log',
         }
         for h, r in sorted(job.get('results', {}).items()):
@@ -3487,6 +4086,8 @@ class Server:
     # ---- tool: hands
     def t_hands(self, a):
         """A one-off change: the steps become a playbook in oneoffs/, then run like apply (asks, guarded)."""
+        if observation_required(self.cfg):
+            raise ToolError('observer mode: hands is disabled. Apply a separately reviewed playbook.')
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
             raise ToolError('hosts: a host, group or pattern from the inventory')
@@ -3536,15 +4137,8 @@ class Server:
                 job = self._load_job(jid)
             except ToolError:
                 continue
-            targets = job.get('targets', [])
-            results = job.get('results') or {}
-            if (not isinstance(targets, list) or not all(isinstance(t, str) for t in targets)
-                    or not isinstance(results, dict)
-                    or not all(isinstance(r, dict) and isinstance(r.get('outcome'), str) for r in results.values())
-                    or not isinstance(job.get('plan_summary') or {}, dict)
-                    or any(not isinstance(job.get(k) or '', str) for k in ('detail', 'error', 'text'))):
-                continue
-            yield job
+            if self._displayable_job(job, jid):
+                yield job
 
     def t_job(self, a):
         job_id = a.get('id', '')
@@ -3765,20 +4359,29 @@ try {
         return '\n\n'.join(out)
 
     def t_status(self, a):
+        holds = pending_jobs(self.cfg)
+        observer_mode = getattr(self.cfg, 'observer_socket', None) is not None
+        policy = ('required (availability untested)' if observer_mode else
+                  'required (controller not configured)' if holds is not None else 'off')
         lines = ['ansible-safe-mcp %s' % VERSION, 'project: %s' % self.cfg.project,
+                 'independent observation: ' + policy,
+                 'pending changes: ' + ('not enrolled' if holds is None else ', '.join(holds) or 'none recorded'),
                  'hosts: %d, approved playbook versions: %d, approved check versions: %d' % (
                      len(hosts_of(load_inventory(self.cfg))), self.approvals.count() - self.approvals.count('checks/'),
                      self.approvals.count('checks/'))]
         findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
         lines.append('lint: clean' if not findings else 'lint REFUSES %d thing(s):\n%s' % (
             len(findings), lint.format_findings(findings, 10)))
-        running = []
-        for j in self._job_history():
-            jid = j['id']
-            if j['status'] in ('preparing', 'planning', 'awaiting-approval', 'running'):
+        running, blockers = [], []
+        for jid, j in retained_records(self.cfg.jobs):
+            if j is None or not resolved_record(j):
+                blockers.append(jid)
+            if (self._displayable_job(j, jid)
+                    and j['status'] in ('preparing', 'planning', 'awaiting-approval', 'running')):
                 running.append('%s %s%s on %s' % (jid, 'plan of ' if j.get('type') == 'plan' else '', redact.redact(j['playbook']),
                                                   ','.join(j.get('targets') or []) or '-'))
         lines.append('running jobs: ' + ('; '.join(running) if running else 'none'))
+        lines.append('observer history blockers: ' + (', '.join(blockers) or 'none recorded'))
         broot = os.path.join(self.cfg.state, 'backups')
         if os.path.isdir(broot):
             sets = [(h, s) for h in sorted(os.listdir(broot)) for s in sorted(os.listdir(os.path.join(broot, h)))]
@@ -3788,7 +4391,8 @@ try {
             lines.append('\nSafety net on the hosts:\n' + self.t_look({'hosts': a['hosts'], 'read': 'guard'}))
         lines.append('\nRecent activity:')
         lines.extend('  ' + x for x in self.audit.tail(10))
-        return '\n'.join(lines)
+        return Report('\n'.join(lines), {'observerConfigured': observer_mode, 'enrolled': holds is not None,
+                                        'pendingJobs': holds or [], 'historyBlockers': blockers})
 
 
 def parse_window(v):
@@ -3815,6 +4419,10 @@ def plan_outcome(host_plan):
     return 'changes' if host_plan['changes'] else 'no-changes'
 
 
+UNKNOWN_APPLY = ('Host changes may have run. Verify guard state, actual service behavior and any rollback '
+                 'before retrying.')
+
+
 def job_summary(job):
     """Publish the same status from the live job and the saved record, including older records."""
     summary = {'jobId': job['id'], 'kind': job.get('type', 'apply'), 'status': job['status'],
@@ -3825,10 +4433,18 @@ def job_summary(job):
         summary['windowSeconds'] = job['window']
     if results := job.get('results'):
         summary['outcomes'] = {host: result['outcome'] for host, result in sorted(results.items())}
-    summary.update(job.get('plan_summary') or {})
+    if summary['kind'] == 'apply':
+        if job.get('reviewed_plan'):
+            summary['planId'] = job['reviewed_plan']
+            if job.get('reviewed_plan_job'):
+                summary['planJobId'] = job['reviewed_plan_job']
+    else:
+        summary.update(job.get('plan_summary') or {})
     reason = job.get('detail') or job.get('error')
     if job['status'] == 'declined':
         reason = approval_stop(job.get('error') or '')
+    elif job['status'] == 'failed' and summary['kind'] == 'apply' and not job.get('detail'):
+        reason = UNKNOWN_APPLY + ' ' + (reason or '')  # older records did not distinguish dispatch
     elif not reason and job['status'] == 'failed' and job.get('text'):
         reason = job['text']  # older Plan and check jobs stored failures only as text
     if reason:
@@ -3865,7 +4481,7 @@ JOB_SUMMARY_SCHEMA = {
     'properties': {
         'jobId': STR, 'kind': {'type': 'string', 'enum': ['apply', 'plan', 'check']}, 'status': STR,
         'playbook': STR, 'targets': {'type': 'array', 'items': STR},
-        'version': STR, 'planId': STR, 'windowSeconds': {'type': 'integer'}, 'reason': STR,
+        'version': STR, 'planId': STR, 'planJobId': STR, 'windowSeconds': {'type': 'integer'}, 'reason': STR,
         'outcomes': {'type': 'object', 'additionalProperties': STR},
         'action': {'type': 'string', 'enum': ['extend', 'revert']},
         'actionOutcomes': {'type': 'object', 'additionalProperties': STR},
@@ -3879,7 +4495,7 @@ TOOLS = [
                     'SSH fingerprint and accounts for approval before pinning the host key. Confirm in the Codex '
                     'chat card when enabled, or in the local dialog otherwise. On Linux, adding also gives the look '
                     'account docker ps/logs/inspect and journalctl through sudo, nothing else; setup does that for a '
-                    'host added earlier. Rename and remove ask nothing; they grant no access.',
+                    'host added earlier. Observer mode allows only list and test.',
      'inputSchema': {'type': 'object', 'properties': {
          'action': S('list (default), add, test, setup, rename or remove',
                      enum=['list', 'add', 'test', 'setup', 'rename', 'remove']),
@@ -3904,17 +4520,17 @@ TOOLS = [
      'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False,
                      'openWorldHint': True}},
     {'name': 'look', 'title': 'Look',
-     'description': 'Read state on hosts. Built-in reads need no confirmation. A custom check may need approval. '
+     'description': 'Read state on hosts. Observer mode permits built-in reads only. A custom check may need approval. '
                     'Give one of: read= a shipped read; command= any read-only shell command '
-                    '(it runs as the look account, which cannot change the system); check= a script from the '
+                    '(the look account can have administrative rights); check= a script from the '
                     'project\'s checks/<kind>/ (runs as root where the kind needs it; the user approves each script '
-                    'version locally or one run in a Codex chat card). Output is masked (secrets, keys, UUIDs, serials).'
+                    'version and target set locally or one run in a Codex chat card). Output is masked (secrets, keys, UUIDs, serials).'
                     + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern, e.g. web-1, home or web:&prod'),
-         'read': S('overview, services, containers, logs (with unit/container/since/grep/lines), disk, updates, '
+         'read': S('overview, services, containers, docker_lifecycle and docker_health (Linux), logs (with unit/container/since/grep/lines), disk, updates, '
                    'interfaces, guard (is a change armed; was one reverted) or python',
-                   enum=['overview', 'services', 'containers', 'logs', 'disk', 'updates', 'interfaces', 'guard',
+                   enum=['overview', 'services', 'containers', 'docker_lifecycle', 'docker_health', 'logs', 'disk', 'updates', 'interfaces', 'guard',
                          'python']),
          'command': S('a read-only shell command (PowerShell on Windows, RouterOS CLI on routers), run as the look '
                       'account'),
@@ -3948,7 +4564,7 @@ TOOLS = [
                     'write is linted: constructs that would run on the Mac (lookups, delegate_to, localhost, '
                     'check_mode: false...) are refused. Declare per-run inputs in the first play\'s vars.asm_params '
                     'so one approval covers them, e.g. asm_params: {client: {type: str, pattern: "^[a-z0-9-]+$"}}. '
-                    'Never put secrets in a playbook.',
+                    'Observer mode permits only list, read and lint. Never put secrets in a playbook.',
      'inputSchema': {'type': 'object', 'properties': {
          'action': S('list (default), read, write, delete or lint', enum=['list', 'read', 'write', 'delete', 'lint']),
          'path': S('project-relative path, e.g. playbooks/updates.yml, roles/web/tasks/main.yml, checks/linux/x.sh'),
@@ -3989,7 +4605,8 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'playbook': S('project-relative path, e.g. playbooks/site.yml'),
          'limit': S('host, group or pattern. Default: the play\'s hosts'),
-         'plan_id': S('optional Plan ID from a reviewed plan. Stops before approval if the exact run differs'),
+         'plan_job_id': S('Job ID of the reviewed plan attempt. Required in observer mode'),
+         'plan_id': S('Plan ID from a reviewed plan. Required in observer mode. Stops before approval if the exact run differs'),
          'approval_limit': S('optional fixed Linux host set approved for sequential applies; limit must select one of them'),
          'why': S('optional reason for the change. Pass it to plan to show it alongside a compact chat card'),
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
@@ -4008,7 +4625,7 @@ TOOLS = [
                     'commands on routers, PowerShell on Windows), why, and the paths they touch and services to '
                     'restart. They are saved as a playbook in oneoffs/ and run like apply. The selected approval '
                     'channel asks the user, the host arms a revert, and confirmation needs a fresh connection. Prefer a '
-                    'real playbook for anything repeated.' + UNTRUSTED,
+                    'real playbook for anything repeated. Disabled in observer mode.' + UNTRUSTED,
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern'),
          'why': S('one line: what this fixes (shown to the user in the approval dialog)'),
@@ -4025,7 +4642,7 @@ TOOLS = [
     {'name': 'job', 'title': 'Jobs',
      'description': 'Follow an apply or a long plan: status (optionally waiting wait_s), list the recent jobs, '
                     'extend a confirmation window, or revert (undo the change now, while its window is open). '
-                    'A job whose server stopped shows as interrupted: the host\'s own timer still restores it.',
+                    'A job whose server stopped shows as interrupted: verify the host outcome before retrying.',
      'inputSchema': {'type': 'object', 'properties': {
          'id': S('the job id an apply or plan returned'),
          'action': S('status (default), list, extend or revert', enum=['status', 'list', 'extend', 'revert']),
@@ -4039,10 +4656,15 @@ TOOLS = [
                      'openWorldHint': True}},
     {'name': 'status', 'title': 'Status',
      'description': 'The server\'s own state: version, project folder, hosts, approvals, lint, running jobs, '
-                    'backups and recent activity from the audit log; with hosts=, the safety net on those hosts '
+                    'pending changes, backups and recent audit activity; with hosts=, the safety net on those hosts '
                     '(an armed change, the last revert). Changes nothing; start here when unsure.',
      'inputSchema': {'type': 'object', 'properties': {
          'hosts': S('host, group or pattern whose guard state to read. Default: none')}},
+     'outputSchema': {'type': 'object', 'properties': {
+         'observerConfigured': {'type': 'boolean'}, 'enrolled': {'type': 'boolean'},
+         'pendingJobs': {'type': 'array', 'items': STR},
+         'historyBlockers': {'type': 'array', 'items': STR}},
+         'required': ['observerConfigured', 'enrolled', 'pendingJobs', 'historyBlockers']},
      'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}},
     {'name': 'approval_probe', 'title': 'Test chat approval',
      'description': 'Test a native approval card in the current client. Ask only when the user requests the '

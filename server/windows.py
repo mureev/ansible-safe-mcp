@@ -118,16 +118,24 @@ def install_guard_script():
         body = f.read()
     return '\n'.join([
         "$D = Join-Path $env:ProgramData 'asm-guard'",
+        "$ErrorActionPreference = 'Stop'",
+        "$lock = New-Object System.Threading.Mutex($false, 'Global\\ansible-safe-guard-arm')",
+        "try { $held = $lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $held = $true }",
+        "if (-not $held) { $lock.Dispose(); throw 'guard busy' }",
+        "try {",
+        "if ((Test-Path (Join-Path $D 'armed')) -or (Test-Path (Join-Path $D 'reverting'))) { throw 'guard active' }",
         'New-Item -ItemType Directory -Force $D | Out-Null',
         # SIDs, not names: a Russian Windows calls Administrators "Администраторы"
         "& icacls.exe $D /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "
         "'*S-1-5-32-545:(OI)(CI)RX' | Out-Null",
+        "if ($LASTEXITCODE -ne 0) { throw 'cannot protect guard directory' }",
         "$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'))" % b64(body),
         # Write beside the live script and rename: a concurrent arm never executes a half-written file.
         "$tmp = Join-Path $D 'guard.ps1.new'",
         "[IO.File]::WriteAllText($tmp, $t, (New-Object Text.UTF8Encoding $true))",
         "Move-Item -LiteralPath $tmp -Destination (Join-Path $D 'guard.ps1') -Force",
         "'guard installed'",
+        "} finally { $lock.ReleaseMutex(); $lock.Dispose() }",
     ])
 
 

@@ -71,9 +71,19 @@ EOF
 # launchd: a daemon that sleeps until the deadline in $D/armed (rereading it, so extend works) and then reverts.
 # RunAtLoad also starts it at boot, so a reboot inside the window still reverts.
 watch() {
-  while [ -e "$D/armed" ]; do
-    set -- $(cat "$D/armed"); left=$(( $2 - $(now) ))
-    if [ "$left" -le 0 ]; then revert timeout; break; fi
+  while :; do
+    # A replacement watcher can start before extend publishes its deadline.
+    if pending=$(pending_extension); then
+      if ! kill -0 "${pending##*.}" 2>/dev/null; then
+        read -r watch_id watch_deadline < "$pending" || continue
+        revert timeout "$watch_id"; break
+      fi
+      sleep 1; continue
+    fi
+    [ -e "$D/armed" ] || break
+    read -r watch_id watch_deadline < "$D/armed" || continue
+    left=$(( watch_deadline - $(now) ))
+    if [ "$left" -le 0 ]; then revert timeout "$watch_id"; break; fi
     [ "$left" -gt 5 ] && left=5
     sleep "$left"
   done
@@ -92,14 +102,15 @@ schedule() {
   elif [ "$(backend)" = systemd ]; then
     systemctl stop "$UNIT.timer" "$UNIT.service" 2>/dev/null
     systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null
-    systemd-run --quiet --unit="$UNIT" --on-active="$secs" \
+    # Avoid inheriting a coalescing interval longer than the rollback window.
+    systemd-run --quiet --unit="$UNIT" --timer-property=AccuracySec=1s --on-active="$secs" \
       --description="ansible-confirmed: revert an unconfirmed change" /bin/sh "$D/guard.sh" revert timeout "$timer_id" 9>&- || return 1
     systemctl is-active --quiet "$UNIT.timer"
   else
     # Detached from the SSH session: own session, no inherited descriptors, HUP ignored.
     rm -f "${D:?}/timer.pid"
-    nohup setsid /bin/sh -c 'trap "" HUP; echo $$ > "$1/timer.pid"; sleep "$2"; exec /bin/sh "$1/guard.sh" revert timeout' \
-      sh "$D" "$secs" </dev/null >/dev/null 2>&1 &
+    nohup setsid /bin/sh -c 'trap "" HUP; echo $$ > "$1/timer.pid"; sleep "$2"; exec /bin/sh "$1/guard.sh" revert timeout "$3"' \
+      sh "$D" "$secs" "$timer_id" </dev/null >/dev/null 2>&1 &
     i=0
     while [ ! -s "$D/timer.pid" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     [ -s "$D/timer.pid" ] || return 1
@@ -124,7 +135,7 @@ unschedule() {
 
 timer_alive() {
   if [ "$(backend)" = launchd ]; then
-    { launchctl print "system/$LABEL" >/dev/null 2>&1 || [ -e "$PLIST" ]; } && echo yes || echo no
+    launchctl print "system/$LABEL" >/dev/null 2>&1 && echo yes || echo no
   elif [ "$(backend)" = systemd ]; then systemctl is-active --quiet "$UNIT.timer" && echo yes || echo no
   elif [ -s "$D/timer.pid" ] && [ -d "/proc/$(cat "$D/timer.pid")" ]; then echo yes
   else echo no; fi
@@ -167,6 +178,55 @@ stop_writers() {
   [ -d "$worker_group" ] || return 0
   systemctl stop "$(write_slice "$1")" || return 1
   [ ! -d "$worker_group" ] || grep -qx 'populated 0' "$worker_group/cgroup.events"
+}
+
+# Boot recovery setup and rollback reload the whole manager. Do not pick up
+# another operator's pending unit edits while preparing a new change.
+manager_clean() {
+  (
+    export LC_ALL=C
+    loaded() {
+      systemctl list-units --all --plain --full --no-legend --no-pager 2>&1
+    }
+    before=$(loaded) || exit 1
+    units=$(systemctl show --no-pager --all --property=Id,NeedDaemonReload '*' 2>&1) || exit 1
+    after=$(loaded) || exit 1
+    # Compare identities rather than counts or descriptions. Keep the lists
+    # on stdin so a large manager cannot exceed the argument length limit.
+    printf '%s\n\n%s\n\n%s\n' "$before" "$units" "$after" | awk '
+      BEGIN { RS=""; FS="\n" }
+      function listing(    i, name) {
+        for (i=1; i<=NF; i++) {
+          name=$i
+          sub(/[[:space:]].*$/, "", name)
+          if (name !~ /[.][a-z]+$/ || listed[name]++) exit 1
+        }
+      }
+      NR == 1 { listing(); next }
+      $1 ~ /^Id=/ || $1 ~ /^NeedDaemonReload=/ {
+        if (done || NF != 2) exit 1
+        if ($1 == "NeedDaemonReload=no") id=$2
+        else if ($2 == "NeedDaemonReload=no") id=$1
+        else exit 1
+        if (id !~ /^Id=.+/ || seen[substr(id,4)]++) exit 1
+        next
+      }
+      {
+        if (done++) exit 1
+        for (name in seen) if (!(name in listed)) exit 1
+        for (name in listed) {
+          if (!(name in seen)) exit 1
+          delete listed[name]
+        }
+        listing()
+      }
+      END {
+        if (!done || !("init.scope" in seen) || !("system.slice" in seen) || !("-.mount" in seen)) exit 1
+        for (name in listed) if (!(name in seen)) exit 1
+        for (name in seen) if (!(name in listed)) exit 1
+      }
+    '
+  )
 }
 
 install_boot_unit() {
@@ -215,6 +275,13 @@ darwin_snapshot_path_supported() {
   return 0
 }
 
+pending_extension() {
+  for transition in "$D"/extending.*; do
+    if [ -f "$transition" ]; then echo "$transition"; return 0; fi
+  done
+  return 1
+}
+
 arm() {
   id=$1; secs=$2; req=$3
   case "$secs" in ''|*[!0-9]*) echo "error=arm needs a number of seconds"; return 2;; esac
@@ -222,9 +289,13 @@ arm() {
   if [ -e "$D/committed" ] && ! finish_confirmation; then
     rm -rf "$req"; return 7
   fi
-  if [ -e "$D/armed" ] || [ -e "$D/reverting" ] || [ -e "$D/confirming" ]; then
+  if [ -e "$D/armed" ] || [ -e "$D/reverting" ] || [ -e "$D/confirming" ] || pending_extension >/dev/null; then
     echo "error=another change is armed or completing here ($(cat "$D/armed" "$D/reverting" "$D/confirming" 2>/dev/null)); resolve it first"
     rm -rf "$req"; return 3
+  fi
+  if has_systemd && ! manager_clean; then
+    echo "error=pending or unreadable systemd unit changes, nothing armed"
+    rm -rf "$req"; return 5
   fi
   rm -rf "${D:?}/snap"; mkdir -p "${D:?}/snap"
   mv "$req" "$D/snap/req" || { echo "error=request missing"; return 2; }
@@ -265,7 +336,7 @@ arm() {
   if is_darwin; then echo launchd > "$D/backend"
   elif has_systemd; then echo systemd > "$D/backend"; else echo detached > "$D/backend"; fi
   chmod 644 "$D/backend"
-  if [ "$(backend)" = systemd ] && ! install_boot_unit; then
+  if [ "$(backend)" = systemd ] && ! { manager_clean && install_boot_unit; }; then
     rm -rf "${D:?}/snap"
     echo "error=could not enable boot recovery, nothing armed"; return 5
   fi
@@ -301,6 +372,16 @@ finish_confirmation() {
   return 0
 }
 
+expired_transition() {
+  expired_id=$1
+  # A delayed timer may race us. An idle reply alone is not a restore receipt.
+  if revert "$2" "$expired_id" && read -r outcome _ restored_id reason < "$D/last" &&
+     [ "$outcome" = reverted ] && [ "$restored_id" = "$expired_id" ] && [ "$reason" = "($2)" ]; then
+    echo "error=change $expired_id was already reverted after the deadline"; return 6
+  fi
+  echo "error=the deadline passed and the restore could not be verified"; return 7
+}
+
 confirm() {
   want=$1
   if [ -e "$D/committed" ]; then
@@ -312,6 +393,9 @@ confirm() {
     echo "state=confirmed"; echo "id=$id"; last_out; return 0
   fi
   if ! mv "$D/armed" "$D/confirming" 2>/dev/null; then
+    if pending_extension >/dev/null; then
+      echo "error=an extension is active or interrupted; check the host"; return 5
+    fi
     if [ -e "$D/reverting" ]; then echo "error=too late: the host is reverting this change"; return 5; fi
     if [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
       echo "error=confirmation was interrupted; the pending change can still be reverted"; return 5
@@ -325,24 +409,31 @@ confirm() {
   if [ -n "$want" ] && [ "$want" != "$id" ]; then
     mv "$D/confirming" "$D/armed"; echo "error=the armed change is $id, not $want"; return 3
   fi
-  if [ "$(backend)" = systemd ] && [ "$(now)" -ge "$confirm_deadline" ]; then
+  if ! [ "$(now)" -lt "$confirm_deadline" ]; then
     mv "$D/confirming" "$D/armed" || return 7
-    if revert expired-confirmation "$id"; then
-      echo "error=change $id was already reverted after the deadline"; return 6
-    fi
-    echo "error=the deadline passed and the restore could not finish"; return 7
+    expired_transition "$id" expired-confirmation; return $?
   fi
   if ! stop_writers "$id"; then
     mv "$D/confirming" "$D/armed"
     echo "error=guarded writers could not be stopped for confirmation"; return 7
   fi
-  if [ "$(backend)" = systemd ]; then
+  # Stopping the writer slice can consume the rest of the window while the timer waits.
+  confirm_backend=$(backend)
+  if ! [ "$(now)" -lt "$confirm_deadline" ]; then
+    mv "$D/confirming" "$D/armed" || return 7
+    expired_transition "$id" expired-confirmation; return $?
+  fi
+  if [ "$confirm_backend" = systemd ]; then
     if ! mv "$D/confirming" "$D/committed"; then
       echo "error=could not commit change $id; the snapshot is still recoverable"; return 7
     fi
     finish_confirmation || return $?
   else
     unschedule
+    if ! [ "$(now)" -lt "$confirm_deadline" ]; then
+      mv "$D/confirming" "$D/armed" || return 7
+      expired_transition "$id" expired-confirmation; return $?
+    fi
     rm -rf "${D:?}/snap" "${D:?}/confirming"
     log "confirmed $id"; note "confirmed $(stamp) $id "
   fi
@@ -357,6 +448,12 @@ revert() {
   fi
   if [ -e "$D/armed" ]; then
     current="$D/armed"
+  elif current=$(pending_extension); then
+    owner=${current##*.}
+    case "$owner" in ''|*[!0-9]*) echo "error=invalid extension owner"; return 7;; esac
+    if kill -0 "$owner" 2>/dev/null; then
+      echo "error=extension still in progress"; return 7
+    fi
   elif [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
     current="$D/confirming"
   elif [ "$(backend)" = systemd ] && [ -e "$D/reverting" ]; then
@@ -440,10 +537,37 @@ extend() {
   if [ -n "$want" ] && [ "$want" != "$id" ]; then
     echo "error=the armed change is $id, not $want"; return 3
   fi
-  deadline=$(( $(now) + secs ))
+  started=$(now)
+  if ! [ "$started" -lt "$2" ]; then
+    expired_transition "$id" expired-extension; return $?
+  fi
+  # With no state lock, identify the process holding the transition so
+  # recovery can distinguish a stopped extension from a live one.
+  claim="$D/confirming"
+  if [ "$(backend)" != systemd ]; then claim="$D/extending.$$"; fi
+  # Never recreate armed from a stale read after a timeout won the rename.
+  if ! mv "$D/armed" "$claim" 2>/dev/null; then
+    echo "error=the armed change moved during extension; check the host"; return 7
+  fi
+  if ! read -r active_id active_deadline < "$claim" ||
+     [ "$active_id" != "$id" ] || [ "$active_deadline" != "$2" ]; then
+    mv "$claim" "$D/armed" || return 7
+    echo "error=the armed change moved during extension; check the host"; return 7
+  fi
   unschedule
-  echo "$id $deadline" > "$D/armed"; chmod 644 "$D/armed"
+  started=$(now)
+  if ! [ "$started" -lt "$active_deadline" ]; then
+    mv "$claim" "$D/armed" || return 7
+    expired_transition "$id" expired-extension; return $?
+  fi
+  deadline=$(( started + secs ))
+  if ! (echo "$id $deadline" > "$D/extension" && chmod 644 "$D/extension" &&
+        mv "$D/extension" "$claim"); then
+    mv "$claim" "$D/armed" || return 7
+    revert extend-write-failed "$id"; return 7
+  fi
   if ! schedule "$secs" "$id"; then
+    mv "$claim" "$D/armed" || return 7
     if revert extend-no-timer "$id"; then
       echo "error=could not restart the timer; restored the rollback snapshot"
     else
@@ -451,13 +575,18 @@ extend() {
     fi
     return 5
   fi
+  # Publish only once the scheduler has acknowledged the new timer.
+  mv "$claim" "$D/armed" || return 7
+  if ! [ "$(now)" -lt "$deadline" ]; then
+    expired_transition "$id" expired-extension; return $?
+  fi
   log "extended $id to ${secs}s"
   echo "state=armed"; echo "id=$id"; echo "deadline=$deadline"; echo "deadline_iso=$(iso "$deadline")"
 }
 
 boot() {
   if [ -e "$D/committed" ]; then finish_confirmation; return $?; fi
-  if [ -e "$D/reverting" ] || { [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; }; then
+  if [ -e "$D/reverting" ] || pending_extension >/dev/null || { [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; }; then
     revert reboot-resume; return $?
   fi
   [ -e "$D/armed" ] || return 0
@@ -475,6 +604,8 @@ status() {
     echo "state=reverting"; echo "id=$(cut -d' ' -f1 "$D/reverting")"
   elif [ -e "$D/committed" ]; then
     echo "state=confirmed"; echo "id=$(cut -d' ' -f1 "$D/committed")"
+  elif pending=$(pending_extension); then
+    echo "state=extending"; echo "id=$(cut -d' ' -f1 "$pending")"
   elif [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
     echo "state=confirming"; echo "id=$(cut -d' ' -f1 "$D/confirming")"
   else echo "state=idle"; fi
@@ -593,6 +724,10 @@ def read_state(state_dir):
             st['timer_alive'] = bool(pid and pid.isdigit() and os.path.isdir('/proc/' + pid))
     else:
         markers = (('reverting', 'reverting'),)
+        try:
+            markers += tuple((name, 'extending') for name in os.listdir(state_dir) if name.startswith('extending.'))
+        except OSError:
+            pass
         if read('backend') == 'systemd':
             markers += (('committed', 'confirmed'), ('confirming', 'confirming'))
         for marker, state in markers:

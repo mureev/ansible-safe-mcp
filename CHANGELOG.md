@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Observer requests include `planJobId` so policy can distinguish repeated plans with identical inputs.
+
+- Observed applies require a fresh settle response after host confirmation.
+  Update the observer before enabling this mode. Missing replies keep the hold.
+
+- The POSIX guard checks the deadline again after stopping writers or cancelling a timer.
+  Expired confirmation and extension requests now attempt rollback even if the timer is late.
+
 - Check whether Claude Desktop is open in the installing account only. Another user can keep working during installation.
 
 ## 0.5.5 — 2026-12-12

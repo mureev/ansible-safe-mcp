@@ -16,25 +16,63 @@ guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 
 FAKE_SCHEDULER = r'''
+PLIST="$D/test.plist"
 has_systemd() {
   if [ "${MARK_CONTENDER:-}" = yes ]; then : > "$D/contender-started"; fi
   return 0
 }
 is_darwin() { [ "${FAKE_DARWIN:-}" = yes ]; }
 install_boot_unit() { [ "${FAIL_BOOT_UNIT:-}" != yes ]; }
-systemctl() { return 0; }
+systemctl() {
+  if [ "${PARTIAL:-}" != yes ]; then
+    for anchor in init.scope system.slice -.mount; do
+      case "$1" in
+        list-units) echo "$anchor loaded active active";;
+        show) printf 'Id=%s\nNeedDaemonReload=no\n\n' "$anchor";;
+      esac
+    done
+  fi
+  if [ "$1" = list-units ]; then
+    if [ -e "$D/queried" ] && [ -n "${AFTER_LIST:-}" ]; then
+      echo "$AFTER_LIST"
+    else
+      echo "${LISTING-fixture.service loaded active running}"
+    fi
+    return "${LIST_RC:-0}"
+  fi
+  if [ "$1" = show ]; then
+    if [ -e "$D/queried" ] && [ "${LATE_EDIT:-}" = yes ]; then
+      echo "Id=fixture.service"; echo "NeedDaemonReload=yes"; return 0
+    fi
+    : > "$D/queried"
+    printf '%s\n' "${MANAGER-Id=fixture.service
+NeedDaemonReload=no}"
+    return "${SHOW_RC:-0}"
+  fi
+  return 0
+}
 schedule() {
+  if [ "${CANCEL_EXIT:-}" = scheduling ]; then exit 98; fi
   if [ "${FAIL_SCHEDULE:-}" = yes ]; then return 1; fi
   printf '%s %s\n' "$1" "$2" >> "$D/schedules"
 }
-unschedule() { if [ "${INTERRUPT_AFTER_COMMIT:-}" = yes ]; then exit 99; fi; return 0; }
+unschedule() {
+  if [ "${CANCEL_EXIT:-}" = before ]; then exit 98; fi
+  if [ "${INTERRUPT_AFTER_COMMIT:-}" = yes ]; then exit 99; fi
+  if [ -n "${AFTER_CANCEL:-}" ]; then echo "$AFTER_CANCEL" > "$D/clock"; fi
+  if [ "${CANCEL_EXIT:-}" = after ]; then exit 98; fi
+  return 0
+}
 timer_alive() { echo yes; }
 stop_writers() {
+  if [ -n "${AFTER_STOP:-}" ]; then echo "$AFTER_STOP" > "$D/clock"; fi
   if [ "${INTERRUPT_BEFORE_COMMIT:-}" = yes ]; then exit 99; fi
   [ "${WRITER_STOP_FAILED:-}" != yes ]
 }
 sync() { return 0; }
 now() {
+  if [ "${TIMER_CLAIM:-}" = yes ] && [ -f "$D/armed" ]; then mv "$D/armed" "$D/reverting"; fi
+  if [ -f "$D/clock" ]; then cat "$D/clock"; return; fi
   if [ "${PAUSE_BEFORE_ARM:-}" = yes ]; then
     : > "$D/snapshot-ready"
     while [ ! -e "$D/resume" ]; do sleep 0.02; done
@@ -45,6 +83,31 @@ now() {
 
 
 class GuardTransitions(unittest.TestCase):
+    def test_systemd_schedule_sets_explicit_timer_accuracy(self):
+        body = guard.GUARD_SH.split("\nschedule() {", 1)[1].split("\n}", 1)[0]
+        script = """
+backend() { echo systemd; }
+systemctl() { return 0; }
+fake_run() { printf '%s\\n' "$@"; return "$RESULT"; }
+UNIT=sample
+schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 example"
+        for code in (0, 1):
+            result = subprocess.run(["sh", "-c", script], env=dict(os.environ, RESULT=str(code)),
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, code, result.stderr)
+            args = result.stdout.splitlines()
+            self.assertIn("--timer-property=AccuracySec=1s", args)
+            self.assertIn("--on-active=30", args)
+            self.assertEqual(args[-3:], ["revert", "timeout", "example"])
+
+    def test_plist_without_loaded_daemon_is_not_a_timer(self):
+        body = guard.GUARD_SH.split("timer_alive() {", 1)[1].split("\n}", 1)[0]
+        script = 'PLIST="$1"; backend() { echo launchd; }; launchctl() { return "$2_status"; }; timer_alive() {' + body
+        for status, expected in ((1, "no"), (0, "yes")):
+            result = subprocess.check_output(["sh", "-c", script.replace('"$2_status"', str(status)) +
+                                              "\n}\ntimer_alive", "fixture", str(self.script)], text=True)
+            self.assertEqual(result.strip(), expected)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -86,6 +149,49 @@ class GuardTransitions(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "timed out waiting for " + name)
             time.sleep(0.02)
 
+    def test_arm_requires_clean_manager_before_snapshot_and_boot_setup(self):
+        clean = "Id=fixture.service\nNeedDaemonReload=no"
+        for index, value in enumerate(("", "Id=incomplete", clean + "\n\n" + clean,
+                                      clean + "\n\nId=other.service\nNeedDaemonReload=yes",
+                                      "NeedDaemonReload=no\nId=fixture.service")):
+            request = self.request("fixture" + str(index))
+            result = self.run_guard("arm", "current", 120, request, MANAGER=value,
+                                    SHOW_RC="1" if index == 4 else "0")
+            self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+            self.assertFalse(request.exists())
+            self.assertFalse((self.state / "snap").exists())
+            self.assertFalse((self.state / "armed").exists())
+        (self.state / "queried").unlink()
+        result = self.run_guard("arm", "current", 120, self.request("late"), LATE_EDIT="yes")
+        self.assertEqual(result.returncode, 5)
+        self.assertFalse((self.state / "schedules").exists())
+        self.assertFalse((self.state / "armed").exists())
+
+    def test_partial_or_changing_manager_cannot_arm(self):
+        one = "fixture.service loaded active running"
+        two = one + "\nother.timer loaded active waiting"
+        for index, env in enumerate((dict(LISTING=two), dict(AFTER_LIST=two),
+                                     dict(LISTING=two, AFTER_LIST=one),
+                                     dict(AFTER_LIST="replacement.service loaded active running"),
+                                     dict(LISTING=one + "\n" + one), dict(LIST_RC="1"), dict(PARTIAL="yes"),
+                                     dict(MANAGER="Id=fixture.service\nNeedDaemonReload=yes"), dict(LISTING=""))):
+            with self.subTest(env=env):
+                (self.state / "queried").unlink(missing_ok=True)
+                request = self.request("incomplete" + str(index))
+                result = self.run_guard("arm", "current", 120, request, **env)
+                self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+                self.assertFalse(request.exists())
+                self.assertFalse((self.state / "armed").exists())
+                self.assertFalse((self.state / "snap").exists())
+
+    def test_pending_manager_edits_do_not_block_recovery(self):
+        result = self.run_guard("arm", "current", 120, self.request("fixture"),
+                                LISTING="fixture.service loaded active running\nother.timer loaded active waiting",
+                                MANAGER="NeedDaemonReload=no\nId=other.timer\n\nId=fixture.service\nNeedDaemonReload=no")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.run_guard("revert", "timeout", "current", SHOW_RC="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_two_concurrent_arms_preserve_the_first_snapshot(self):
         first = self.run_guard("arm", "first", 120, self.request("first"),
                                background=True, PAUSE_BEFORE_ARM="yes")
@@ -126,6 +232,15 @@ class GuardTransitions(unittest.TestCase):
         late = self.run_guard("revert", "timeout", "old")
         self.assertEqual(late.returncode, 3, late.stdout + late.stderr)
         self.assertTrue((self.state / "armed").read_text().startswith("new "))
+
+    def test_detached_callback_keeps_original_job_id(self):
+        body = guard.GUARD_SH.split("\nschedule() {", 1)[1].split("\n}", 1)[0]
+        command = body.split("nohup setsid ", 1)[1].split("</dev/null", 1)[0]
+        self.script.write_text('printf "%s\\n" "$@"\n')
+        result = subprocess.run(["sh", "-c", 'D=$1; secs=0; timer_id=previous; ' + command,
+                                 "fixture", str(self.state)], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["revert", "timeout", "previous"])
 
     def test_failed_extension_restores_snapshot_instead_of_leaving_no_timer(self):
         armed = self.run_guard("arm", "current", 120, self.request("current"))
@@ -223,6 +338,103 @@ class GuardTransitions(unittest.TestCase):
         self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
         self.assertIn("was already reverted after the deadline", result.stdout)
         self.assertFalse(target.exists())
+
+    def test_deadline_before_timer_dispatch(self):
+        for backend in ("detached", "systemd", "launchd"):
+            for action, start, end in [("confirm", 100, 100), ("confirm", 99, 101),
+                                       ("extend", 101, 101), ("extend", 99, 100)]:
+                with self.subTest(backend=backend, action=action, start=start):
+                    job = f"{backend}-{action}-{start}"
+                    armed = self.run_guard("arm", job, 120, self.request(job))
+                    self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+                    (self.state / "backend").write_text(backend + "\n")
+                    (self.state / "armed").write_text(job + " 100\n")
+                    (self.state / "clock").write_text(str(start))
+                    target = self.state / job
+                    target.write_text("candidate")
+                    args = ("confirm", job) if action == "confirm" else ("extend", 30, job)
+                    result = self.run_guard(*args, AFTER_STOP=str(end), AFTER_CANCEL=str(end))
+                    self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+                    self.assertIn("state=reverted", result.stdout)
+                    self.assertIn(f" {job} (expired-", (self.state / "last").read_text())
+                    self.assertFalse(target.exists())
+                    self.assertFalse((self.state / "snap").exists())
+
+    def test_slow_timer_cancellation_cannot_confirm_late(self):
+        for backend in ("launchd", "detached"):
+            armed = self.run_guard("arm", backend, 120, self.request(backend))
+            self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+            (self.state / "backend").write_text(backend + "\n")
+            (self.state / "armed").write_text(backend + " 100\n")
+            (self.state / "clock").write_text("99")
+            target = self.state / backend
+            target.write_text("candidate")
+            result = self.run_guard("confirm", backend, AFTER_STOP="99", AFTER_CANCEL="101")
+            self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+            self.assertFalse(target.exists())
+
+    def test_extension_cannot_recreate_a_claimed_marker(self):
+        armed = self.run_guard("arm", "current", 120, self.request("fixture"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        result = self.run_guard("extend", 600, "current", TIMER_CLAIM="yes")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertFalse((self.state / "armed").exists())
+        self.assertTrue((self.state / "reverting").exists())
+        self.assertEqual((self.state / "schedules").read_text(), "120 current\n")
+
+    def test_interrupted_extension_is_visible_and_recoverable(self):
+        for backend in ("detached", "launchd"):
+            for phase in ("before", "after", "scheduling"):
+                name = backend + phase
+                armed = self.run_guard("arm", name, 120, self.request(name))
+                self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+                (self.state / "backend").write_text(backend + "\n")
+                target = self.state / name
+                target.write_text("candidate")
+                stopped = self.run_guard("extend", 300, name, CANCEL_EXIT=phase, AFTER_CANCEL="101")
+                self.assertEqual(stopped.returncode, 98, stopped.stdout + stopped.stderr)
+                self.assertIn("state=extending\nid=" + name, self.run_guard("status").stdout)
+                state = guard.read_state(str(self.state))
+                self.assertEqual((state["state"], state["id"]), ("extending", name))
+                self.assertEqual(self.run_guard("confirm", name).returncode, 5)
+                self.assertEqual(self.run_guard("arm", "other", 120, self.request("other")).returncode, 3)
+                self.assertEqual(self.run_guard("revert", "manual", "previous").returncode, 3)
+                self.assertTrue(target.exists())
+                result = self.run_guard("boot") if phase == "before" else self.run_guard("revert", "manual", name)
+                self.assertIn("state=reverted", result.stdout)
+                self.assertFalse(target.exists())
+
+    def test_launchd_watcher_restores_interrupted_timer_replacement(self):
+        result = self.run_guard("arm", "current", 120, self.request("fixture"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.state / "backend").write_text("launchd\n")
+        target = self.state / "fixture"
+        target.write_text("candidate")
+        stopped = self.run_guard("extend", 300, "current", CANCEL_EXIT="scheduling")
+        self.assertEqual(stopped.returncode, 98)
+        watcher = self.run_guard("watch")
+        self.assertIn("state=reverted", watcher.stdout)
+        self.assertFalse(target.exists())
+
+    def test_live_extension_cannot_be_taken_over(self):
+        armed = self.run_guard("arm", "current", 120, self.request("fixture"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        claim = self.state / f"extending.{os.getpid()}"
+        (self.state / "armed").rename(claim)
+        result = self.run_guard("revert", "manual", "current")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertTrue(claim.exists())
+        self.assertTrue((self.state / "snap").exists())
+
+    def test_expired_confirmation_with_incomplete_snapshot(self):
+        armed = self.run_guard("arm", "current", 120, self.request("fixture"))
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        (self.state / "armed").write_text("current 1\n")
+        (self.state / "snap/present").unlink()
+        result = self.run_guard("confirm", "current")
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("state=revert-failed", result.stdout)
+        self.assertTrue((self.state / "snap").exists())
 
     def interrupt_confirmation(self, phase):
         target = self.state / "confirm-target"

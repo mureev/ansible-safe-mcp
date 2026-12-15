@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shlex
+import shutil
 import sys
 import tempfile
 import threading
@@ -17,6 +18,20 @@ import ansible_safe_mcp as asm
 import guarded_ssh
 
 
+class PendingGuardRead(unittest.TestCase):
+    def test_interrupted_transition_is_not_idle(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            for kind in ("macos", "synology"):
+                command = "D=" + shlex.quote(root) + ";" + asm.READS[kind]["guard"].split(";", 1)[1]
+                for marker in ("extending.123", "reverting", "confirming"):
+                    path = Path(root) / marker
+                    path.write_text("example 100\n")
+                    result = subprocess.check_output(["sh", "-c", command], text=True)
+                    self.assertEqual(result.strip(), "state=" + marker.split(".")[0])
+                    path.unlink()
+
+
 class ApprovalOrderTest(unittest.TestCase):
     def context(self, manager):
         value = manager.__enter__()
@@ -25,6 +40,8 @@ class ApprovalOrderTest(unittest.TestCase):
 
     def setUp(self):
         self.real_version_hash = asm.version_hash
+        self.real_popen = asm.subprocess.Popen
+        self.real_env = asm.ansible_env
         project = self.context(tempfile.TemporaryDirectory())
         self.server = asm.Server.__new__(asm.Server)
         self.server.cfg = SimpleNamespace(project=project, jobs=project, state=project, playbook_bin="test-ansible",
@@ -35,8 +52,20 @@ class ApprovalOrderTest(unittest.TestCase):
         self.server.approvals = Mock()
         self.server.approvals.approved.return_value = False
         self.server._load_job = Mock(return_value={"kind": "linux", "tags": ["--tags", "web"]})
+        self.server._load_job.return_value["reviewed_plan"] = asm.approval_scope.plan_id("approved", ["web"], {}, 60)
+        self.server._load_job.return_value["reviewed_plan_job"] = "abc123456789"
+        self.attempt = Path(project, "abc123456789", "job.json")
+        self.attempt.parent.mkdir()
+        self.plan_record = dict(id=self.attempt.parent.name, checked_exit=True, type="plan", targets=[], status="done",
+                                plan_summary=dict(playbook="playbooks/test.yml", targets=["web"], version="approved",
+                                                  planId=self.server._load_job.return_value["reviewed_plan"],
+                                                  windowSeconds=60, outcomes={"web": "changes"}))
+        self.attempt.write_text(json.dumps(self.plan_record))
         self.server._set = Mock()
-        self.server._finish = Mock()
+        def finish(*args, **kwargs):
+            cmd = self.launch.call_args.args[0]
+            return {cmd[cmd.index("--limit") + 1]: {"outcome": "confirmed"}}
+        self.server._finish = Mock(side_effect=finish)
         self.order = []
         self.ready = threading.Event()
         self.server._approve = Mock(side_effect=self.approve)
@@ -63,25 +92,569 @@ class ApprovalOrderTest(unittest.TestCase):
         return {}
 
     def start(self, cmd, **kwargs):
+        self.assertTrue(kwargs["pass_fds"])
+        self.assertEqual(kwargs["pass_fds"], tuple(next(iter(self.server.host_locks.values())).fds))
         self.order.append("run")
         wrapper = Path(cmd[1]).read_text()
-        self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))
-        self.assertIn("mureev.confirmed.confirm", wrapper)
-        self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
         plays = asm.yaml.load(wrapper, Loader=asm.lint.Loader)
-        self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.arm"]["fence"])
-        self.assertEqual(plays[1]["vars"]["ansible_connection"], "ssh")
-        self.assertTrue(Path(plays[1]["vars"]["ansible_ssh_executable"]).is_file())
-        self.assertNotIn("ansible_ssh_executable", plays[2]["vars"])
+        if "ASM_OBSERVATION" in kwargs["env"]:
+            self.assertEqual(len(plays), 1)
+            self.assertNotIn("--tags", cmd)
+            self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
+            self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.confirm"]["require_observer"])
+        else:
+            self.assertLess(wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:"))
+            self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.arm"]["fence"])
+            self.assertEqual(plays[1]["vars"]["ansible_connection"], "ssh")
+            self.assertTrue(Path(plays[1]["vars"]["ansible_ssh_executable"]).is_file())
+            if getattr(self.server.cfg, "observer_socket", None):
+                self.assertEqual(len(plays), 2)
+                self.assertIn("timer_alive", plays[0]["tasks"][0]["failed_when"])
+                job = Path(cmd[1]).parent.name
+                kwargs["stdout"].write("ASM_JSON:" + json.dumps(self.change_doc(job)))
+            else:
+                self.assertIn("mureev.confirmed.confirm", wrapper)
+                self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
+                self.assertNotIn("ansible_ssh_executable", plays[2]["vars"])
         # The real subprocess owns duplicates of these handles.
         kwargs["stdout"].close()
         kwargs["stderr"].close()
-        return SimpleNamespace(pid=123)
+        return Mock(pid=123, returncode=0)
+
+    @staticmethod
+    def change_doc(job):
+        arm = dict(status="changed", armed=True, state="armed", timer_alive=True, id=job)
+        return {"tasks": [dict(action="mureev.confirmed.arm", hosts={"web": arm}),
+                          dict(action="copy", hosts={"web": {"status": "changed"}})]}
+
+    def test_observed_requires_successful_target_work(self):
+        for status in ("ignored", "failed", "unreachable", "skipped"):
+            doc = self.change_doc("job")
+            doc["tasks"][1]["hosts"]["web"]["status"] = status
+            self.assertFalse(asm.observed_change(doc, "job", "web"))
+        for key in ("armed", "timer_alive", "state", "id"):
+            doc = self.change_doc("job")
+            doc["tasks"][0]["hosts"]["web"][key] = False
+            self.assertFalse(asm.observed_change(doc, "job", "web"))
+        for action in ("mureev.confirmed.confirm", "gather_facts", "ansible.builtin.setup"):
+            doc = self.change_doc("job")
+            doc["tasks"][1]["action"] = action
+            self.assertFalse(asm.observed_change(doc, "job", "web"))
 
     def run_flow(self):
         self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
                                 ["ssh"], [], [], "approved", self.inventory,
                                 "Publish a config", self.ready)
+
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "requires Ansible")
+    def test_split_interpreters_with_real_callback(self):
+        self.split_interpreters(True)
+
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "requires Ansible")
+    def test_missing_timer_stops_before_change(self):
+        self.split_interpreters(False)
+
+    def split_interpreters(self, alive):
+        # Only synthetic controller actions, no remote modules or connections.
+        cfg = self.server.cfg
+        root = Path(cfg.project)
+        cfg.observer_socket = "/example/observer"
+        cfg.playbook_bin = shutil.which("ansible-playbook")
+        cfg.inventory = str(root / "inventory")
+        Path(cfg.inventory).write_text("web ansible_connection=local asm_change_user=fixture\n")
+        cfg.ansible_cfg = str(root / "ansible.cfg")
+        callbacks = Path(asm.__file__).parent / "plugins/callback"
+        Path(cfg.ansible_cfg).write_text(f"[defaults]\ncallback_plugins={callbacks}\ncollections_path={root}/collections\n")
+        plugins = root / "collections/ansible_collections/mureev/confirmed/plugins"
+        for folder in ("action", "modules"):
+            (plugins / folder).mkdir(parents=True)
+        for action, result in (
+                ("arm", f"dict(changed=True, armed=True, state='armed', timer_alive={alive}, id=self._task.args['id'])"),
+                ("confirm", "dict(changed=True, confirmed=True, state='confirmed', id=self._task.args['id'], "
+                 "observer_plan=json.loads(os.environ['ASM_OBSERVATION'])[1]['plan'])")):
+            (plugins / "modules" / (action + ".py")).touch()
+            (plugins / "action" / (action + ".py")).write_text(
+                "import os,json\nfrom ansible.plugins.action import ActionBase\n"
+                "class ActionModule(ActionBase):\n"
+                "    _requires_connection = False\n"
+                "    def run(self, tmp=None, task_vars=None):\n"
+                "        return " + result + "\n")
+        play = root / "work.yml"
+        play.write_text("""- hosts: web
+  gather_facts: false
+  tasks:
+    - ansible.builtin.assert:
+        that:
+          - lookup('env', 'ASM_OBSERVATION') == ''
+          - lookup('env', 'ASM_OBSERVER_SOCKET') == ''
+          - lookup('env', 'ASM_ROLLBACK_ORDERS') == ''
+      tags: [web]
+""")
+        self.launch.side_effect = self.real_popen
+        asm.ansible_env.side_effect = self.real_env
+        job = self.server._load_job.return_value
+        job.update(targets=["web"])
+        self.server._set.side_effect = lambda _, **kw: job.update(kw)
+        self.server._save_job = Mock()
+        self.server._finish.side_effect = asm.Server._finish.__get__(self.server)
+        with patch.object(asm.observer, "request", return_value=True), patch.dict(
+                os.environ, ASM_OBSERVER_SOCKET="outer", ASM_OBSERVATION="outer", ASM_ROLLBACK_ORDERS="outer"), \
+                patch.object(asm, "run_playbook", return_value=(None, "", 1)):
+            self.server._apply_flow("test-job", str(play), "playbooks/test.yml", {}, ["web"], 60,
+                                    ["ssh"], [], [], "approved", self.inventory,
+                                    "Publish a config", self.ready)
+        pending = list((root / "locks/pending").iterdir())
+        self.assertEqual(len(pending), 0 if alive else 1)
+        if not alive:
+            self.assertEqual(self.launch.call_count, 1, job)
+            self.assertEqual(job["results"]["web"]["outcome"], "unknown")
+            self.assertNotEqual(job["rc"], 0)
+            doc = asm.parse_json_output((root / "test-job/stdout.log").read_text())
+            self.assertEqual([task["action"] for task in doc["tasks"]], ["mureev.confirmed.arm"])
+            return
+        self.assertEqual(self.launch.call_count, 2, job)
+        self.assertEqual(job["results"]["web"]["outcome"], "confirmed", job)
+        self.assertEqual(job["rc"], 0)
+
+    def test_receipt_requires_one_matching_job_and_successful_exit(self):
+        for state in ("armed", "confirmed", "reverted"):
+            good = f"state={state}\nid=job\n"
+            if state == "armed":
+                self.assertFalse(asm.guard_receipt(0, good+"timer_alive=no", "job", state))
+                good += "timer_alive=yes\n"
+            self.assertTrue(asm.guard_receipt(0, good, "job", state))
+            for rc, text in ((1, good), (0, good + "error=bad"), (0, good + "id=job"),
+                             (0, "state=idle\n" + good), (0, good.replace("job", "old")), (0, "state=" + state)):
+                self.assertFalse(asm.guard_receipt(rc, text, "job", state))
+
+    def test_other_platforms_revert_on_observer_denial(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        scope = dict(job="test-job", host="web")
+        arm = (0, "state=armed\nid=test-job\ntimer_alive=yes")
+        success = (0, "")
+        reverted = (0, "state=reverted\nid=test-job")
+        for kind in ("windows", "openwrt", "macos", "synology"):
+            with self.subTest(kind=kind), patch.object(asm, "routeros_commands", return_value=[]), \
+                    patch.object(asm, "collection_guard_sh", return_value=""), \
+                    patch.object(asm, "run_playbook", return_value=({"tasks": []}, "", 0)), \
+                    patch.object(asm.routeros, "ssh_exec") as ssh, patch.object(asm.windows, "win_exec") as win, \
+                    patch.object(asm.observer, "request", return_value=False) as request:
+                observation = ("/example/observer", scope)
+                if kind == "windows":
+                    win.side_effect = [success, (0, "guard installed"), arm, success, reverted]
+                    self.server._run_windows("test-job", "test.yml", ["web"], [], 60, [], observation=observation)
+                    self.assertIn("-Id 'test-job'", win.call_args.args[3])
+                elif kind == "openwrt":
+                    config = (0, "network.lan=interface")
+                    ssh.side_effect = [config, arm, success, reverted, config]
+                    asm.run_playbook.return_value = ({"tasks": [
+                        {"action": "raw", "hosts": {"web": {"status": "changed"}}}]}, "", 0)
+                    self.server._run_openwrt("test-job", "test.yml", "vars", ["web"], [], 60, observation=observation)
+                else:
+                    ssh.side_effect = [arm, success, reverted]
+                    self.server._run_macos("test-job", "test.yml", "vars", ["web"], [], 60, [], [],
+                                           asm.GUARD_DIR[kind], observation=observation)
+                request.assert_called_once_with("/example/observer", scope, "verify")
+                saved = self.server._save_job.call_args.args[0]
+                self.assertEqual(saved["results"]["web"]["outcome"], "reverted-now")
+
+    def test_platform_settle_denial_holds_admission_and_progress(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        self.server._load_job.return_value["observer_plan"] = "bound"
+        observation = ("/fixture", dict(job="test-job", host="web", plan="bound"))
+        arm = (0, "state=armed\nid=test-job\ntimer_alive=yes")
+        confirmed = (0, "state=confirmed\nid=test-job")
+        success = (0, "")
+        config = (0, "network.lan=interface")
+        done = {"tasks": [{"action": "raw", "hosts": {"web": {"status": "changed"}}}]}
+        progress = Path(self.server.cfg.jobs, "test-job", "progress.log")
+        for kind in ("windows", "openwrt", "macos", "synology", "routeros"):
+            session = Mock(state="safe")
+            session.probe.return_value = session.commit.return_value = True
+            progress.write_text("")
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as state, \
+                    patch.object(asm, "routeros_commands", return_value=[]), \
+                    patch.object(asm, "collection_guard_sh", return_value=""), \
+                    patch.object(asm, "run_playbook", return_value=(done, "", 0)), \
+                    patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=fixture")), \
+                    patch.object(asm.routeros, "ssh_exec") as ssh, patch.object(asm.windows, "win_exec") as win, \
+                    patch.object(asm.observer, "request", side_effect=[True, False]) as request:
+                args = ("test-job", "test.yml", "vars", ["web"], [], 60)
+                if kind == "windows":
+                    win.side_effect = [success, (0, "guard installed"), arm, success, confirmed]
+                    results = self.server._run_windows("test-job", "test.yml", ["web"], [], 60, [], observation=observation)
+                elif kind == "openwrt":
+                    ssh.side_effect = [config, arm, success, confirmed, config]
+                    results = self.server._run_openwrt(*args, observation=observation)
+                elif kind == "routeros":
+                    results = self.server._run_routeros(*args, observation=observation)
+                    session.commit.assert_called_once()
+                    session.revert.assert_not_called()
+                else:
+                    ssh.side_effect = [arm, success, confirmed]
+                    results = self.server._run_macos(*args, [], [], asm.GUARD_DIR[kind], observation=observation)
+                self.assertEqual([c.args[-1] for c in request.call_args_list], ["verify", "settle"])
+                self.assertEqual(results["web"]["outcome"], "unverified")
+                self.assertNotIn("web: confirmed", progress.read_text())
+                self.assertIn("web: unverified", progress.read_text())
+                cfg = SimpleNamespace(state=state, observer_socket="/fixture")
+                lock = asm.HostLocks(cfg)
+                lock.acquire(["web"])
+                try:
+                    lock.reserve("abcde123")
+                    lock.settle("abcde123", ["web"], results)
+                finally:
+                    lock.release()
+                with self.assertRaisesRegex(asm.ToolError, "unresolved change"):
+                    asm.HostLocks(cfg).acquire(["web"])
+
+    def test_observed_router_rejects_literal_lease_conversion(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        path = Path(self.server.cfg.project) / "fixture.yml"
+        path.write_text("- hosts: web\n  tasks:\n    - ansible.builtin.raw: /ip dhcp-server lease make-static 1\n")
+        with self.assertRaisesRegex(asm.ToolError, "static lease"):
+            self.server._run_window({}, path, "routeros")
+        path.write_text("- hosts: web\n  tasks:\n    - ansible.builtin.raw: /ip dhcp-server lease print\n")
+        self.assertEqual(self.server._run_window({}, path, "routeros"), 600)
+
+    def test_router_only_one_console_decision_across_deadline(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        for slow in ("commit", "check", "probe", "probe-error"):
+            session = Mock(state="safe")
+            session.exited = False
+            undone = threading.Event()
+            def probe():
+                if slow == "probe-error":
+                    raise TimeoutError()
+                if slow == "probe":
+                    if undone.wait(0.5):
+                        session.concurrent = True
+                return True
+            session.concurrent = False
+            session.probe.side_effect = probe
+            def undo():
+                session.state = "reverted"
+                undone.set()
+            def commit():
+                if slow == "commit":
+                    self.assertFalse(undone.wait(0.5))
+                return True
+            def command(*args, **kwargs):
+                if args[3] == "/system identity print" and slow == "check":
+                    self.assertTrue(undone.wait(2))
+                return True, "/system identity set name=fixture"
+            session.revert.side_effect = undo
+            session.commit.side_effect = commit
+            self.server._save_job = Mock()
+            with self.subTest(slow=slow), patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", side_effect=command), \
+                    patch.object(asm, "run_playbook", return_value=({"tasks": [
+                        {"action": "raw", "hosts": {"web": {"status": "ok"}}}]}, "", 0)):
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 0.3)
+                outcome = self.server._save_job.call_args.args[0]["results"]["web"]["outcome"]
+                self.assertFalse(session.concurrent)
+                self.assertIn(outcome, ("unverified", "reverted-now") if slow == "probe" else ("unverified",))
+                self.assertEqual(session.commit.call_count, int(slow == "commit"))
+                self.assertEqual(session.revert.call_count, int(slow != "commit"))
+
+    def test_router_evidence_before_and_after_safe_mode(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        baseline = (True, "/system identity set name=fixture")
+        drift = (True, "/system identity set name=other")
+        unavailable = (False, "timeout")
+        partial = (True, baseline[1] + "\n#error exporting /ip (timeout)")
+        done = {"tasks": [{"action": "ansible.builtin.raw", "hosts": {"web": {"status": "changed"}}}]}
+        for before, doc, rc, released, final, outcome in (
+                (unavailable, done, 0, True, baseline, "not-armed"),
+                (partial, done, 0, True, baseline, "not-armed"),
+                (baseline, done, 0, True, partial, "unverified"),
+                (baseline, done, 2, True, partial, "unverified"),
+                ((True, "# metadata only"), done, 0, True, baseline, "not-armed"),
+                (baseline, done, 2, True, baseline, "reverted-now"),
+                (baseline, {"tasks": []}, 0, True, drift, "unverified"),
+                (baseline, done, 2, True, unavailable, "unverified"),
+                (baseline, done, 0, False, drift, "unverified"),
+                (baseline, done, 0, True, unavailable, "unverified"),
+                (baseline, done, 0, True, drift, "confirmed")):
+            session = Mock(state="safe")
+            session.probe.return_value = True
+            session.commit.return_value = released
+            self.server._save_job = Mock()
+            with self.subTest(outcome=outcome, rc=rc), patch.object(asm.time, "sleep"), \
+                    patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", side_effect=[before] + [final]*8
+                                 if rc or not doc["tasks"] else [before, (True, "identity"), final]), \
+                    patch.object(asm, "run_playbook", return_value=(doc, "", rc)) as play:
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 60)
+                self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], outcome)
+                if outcome == "not-armed":
+                    play.assert_not_called()
+                    session.open.assert_not_called()
+                if rc or not doc["tasks"]:
+                    session.commit.assert_not_called()
+                    session.revert.assert_called_once()
+
+    def test_router_observer_denial_prevents_commit(self):
+        session = Mock(state="safe")
+        session.probe.return_value = True
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        scope = dict(job="test-job", host="web")
+        with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=fixture")), \
+                patch.object(asm, "run_playbook", return_value=({"tasks": [
+                    {"action": "raw", "hosts": {"web": {"status": "ok"}}}]}, "", 0)), \
+                patch.object(asm.observer, "request", return_value=False) as request:
+            self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 60,
+                                      observation=("/example/observer", scope))
+        request.assert_called_once_with("/example/observer", scope, "verify")
+        session.revert.assert_called_once()
+        session.commit.assert_not_called()
+
+    def test_observer_limits_inventory_and_look_before_dispatch(self):
+        for endpoint in ("", "/example/observer"):
+            self.server.cfg.observer_socket = endpoint
+            with patch.object(asm, "load_inventory") as load:
+                for action in ("add", "remove", "rename", "setup"):
+                    with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                        self.server.t_hosts(dict(action=action, name="web"))
+                for args in (dict(command="true"), dict(check="example"), dict(read="overview", command="true")):
+                    with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                        self.server.t_look(dict(hosts="all", **args))
+                load.assert_not_called()
+            self.server.approvals.approved.assert_not_called()
+            with patch.object(asm, "load_inventory", return_value={"all": {}}):
+                self.assertIn("web", self.server.t_hosts(dict(action="list")))
+            with patch.object(self.server, "_test_host", return_value="tested"):
+                self.assertEqual(self.server.t_hosts(dict(action="test", name="web")), "tested")
+            with patch.object(self.server, "_resolve", return_value=["web"]), patch.object(
+                    self.server, "_look_ansible", return_value={"web": "healthy"}):
+                self.assertIn("healthy", self.server.t_look(dict(hosts="web", read="overview")))
+
+    def test_observer_docker_lifecycle(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        with patch.object(self.server, "_resolve", return_value=["web"]), patch.object(
+                self.server, "_look_ansible", return_value={"web": "sample"}) as look:
+            self.server.t_look(dict(hosts="web", read="docker_lifecycle"))
+            self.assertEqual(look.call_args.args[2], [("linux", asm.DOCKER_LIFECYCLE)])
+            self.server.t_look(dict(hosts="web", read="docker_health"))
+            self.assertEqual(look.call_args.args[2], [("linux", asm.DOCKER_HEALTH)])
+        for field in (".FailingStreak", ".End", ".ExitCode", '"Interval"', '"Timeout"'):
+            self.assertIn(field, asm.DOCKER_HEALTH)
+            self.assertNotIn(field, asm.DOCKER_LIFECYCLE)
+        for field in (".Output", ".Test", ".Env", ".Labels", ".Args"):
+            self.assertNotIn(field, asm.DOCKER_HEALTH)
+        fixture = """
+        sudo() {
+            case "$3" in
+                ps) echo "$id" ;;
+                inspect) echo sample; id=changed; return "$inspect_rc" ;;
+                *) return 1 ;;
+            esac
+        }
+        date() { echo boundary; }
+        """
+        for command in (asm.DOCKER_LIFECYCLE, asm.DOCKER_HEALTH):
+            for initial, rc, success in (("changed", 0, True), ("old", 0, False),
+                                         ("changed", 1, False), ("", 0, False)):
+                proc = self.real_popen(["sh", "-c", fixture + command],
+                                       env=dict(id=initial, inspect_rc=str(rc)), stdout=-1, text=True)
+                out, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode == 0, success)
+                self.assertEqual(out.splitlines().count("boundary"), 2 if success else 1)
+
+    def test_observer_preserves_reviewed_inputs(self):
+        project = Path(self.server.cfg.project)
+        play = project / "playbooks" / "test.yml"
+        play.parent.mkdir()
+        play.write_text("- hosts: all\n  tasks: []\n")
+        original = play.read_text()
+        for endpoint in ("", "/example/observer"):
+            self.server.cfg.observer_socket = endpoint
+            with patch.object(asm, "load_inventory") as load, patch.object(self.server, "_commit") as commit:
+                for path in ("playbooks/test.yml", "oneoffs/work.yml", "roles/app/tasks/main.yml", "checks/linux/test.sh"):
+                    for action in ("write", "delete"):
+                        with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                            self.server.t_playbook(dict(action=action, path=path, content="changed"))
+                with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                    self.server.t_hands(dict(hosts="web", why="example", steps=["true"], paths=["/tmp/example"]))
+                load.assert_not_called()
+                commit.assert_not_called()
+            self.assertEqual(self.server.t_playbook(dict(action="read", path="playbooks/test.yml")), original)
+            self.assertIn("playbooks/test.yml", self.server.t_playbook({}))
+            self.assertIn("Lint:", self.server.t_playbook(dict(action="lint", path="playbooks/test.yml")))
+
+    def test_observed_entry_spelling_and_imports(self):
+        cfg = self.server.cfg
+        cfg.observer_socket = "/example/socket"
+        cfg.rollback_orders = {("web", "playbooks/example.yml"): ("first.service",)}
+        folder = Path(cfg.project, "playbooks")
+        folder.mkdir()
+        (folder / "example.yml").write_text("- hosts: all\n  tasks: []\n")
+        (folder / "wrapper.yml").write_text("- import_playbook: example.yml\n")
+        with patch.object(asm.os.path, "isfile", return_value=True):
+            with self.assertRaisesRegex(asm.ToolError, "exact directory entry"):
+                self.server._prepare({"playbook": "playbooks/Example.yml"})
+        with self.assertRaisesRegex(asm.ToolError, "must run directly"):
+            self.server._prepare({"playbook": "playbooks/wrapper.yml"})
+        self.launch.assert_not_called()
+
+    def test_fixed_rollback_order_is_external_and_exact(self):
+        units = ["second.service", "first.service"]
+        play = "playbooks/example.yml"
+        entry = ["web", play, units]
+        for invalid in ([entry, entry], [["web", play, ["first"]]], [["web", play, ["asm-job-x.service"]]],
+                        [["web", play, units * 2]], {}, None):
+            with self.assertRaises(asm.ToolError):
+                asm.rollback_orders(json.dumps(invalid))
+        cfg = SimpleNamespace(observer_socket="/example/socket", rollback_orders=asm.rollback_orders(json.dumps([entry])))
+        check = asm.check_observed_services
+        check(cfg, ["web"], play, {"web": {"services": units[:1]}}, units)
+        for host, path in (("web", "playbooks/Example.yml"), ("Web", play)):
+            other = SimpleNamespace(observer_socket="/example/socket", rollback_orders={(host, path): tuple(units)})
+            with self.assertRaisesRegex(asm.ToolError, "spelling"):
+                check(other, ["web"], play, {}, [])
+        for host, path, inferred, requested in (
+                ("web", play, [], []), ("web", play, [], ["@job"]), ("web", play, [], units[::-1]),
+                ("web", play, units[1:], units), ("web", play, ["first"], units),
+                ("web", play, ["old.service"], units), ("other", play, [], units),
+                ("web", "playbooks/another.yml", [], units)):
+            with self.assertRaises(asm.ToolError):
+                check(cfg, [host], path, {host: {"services": inferred}}, requested)
+
+    def test_unapproved_restart_stops_before_observer_and_arm(self):
+        self.server.cfg.observer_socket = "/example/socket"
+        self.server._plan.side_effect = None
+        with patch.object(asm.observer, "request") as request:
+            for inferred, supplied in ((["old.service"], []), ([], ["old"]), ([], ["old.service"])):
+                self.server._plan.return_value = {"web": {"services": inferred}}
+                self.server._apply_flow("test-job", "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                        ["ssh"], [], supplied, "approved", self.inventory,
+                                        "Publish a config", self.ready)
+                self.assertIn("rollback services differ", self.server._set.call_args.kwargs["error"])
+                request.assert_not_called()
+                self.launch.assert_not_called()
+
+    def test_job_rollback_contract(self):
+        path = Path(self.server.cfg.project, "job.yml")
+        path.write_text("- hosts: all\n  vars: {asm_job_rollback: true}\n")
+        asm.validate_rollback_mode(path, [], ["@job"], True, ["linux"], [])
+        for services, observed, kinds, tags in (
+            ([], True, ["linux"], []), (["old"], True, ["linux"], []),
+            (["@job"], False, ["linux"], []), (["@job"], True, ["linux"] * 2, []),
+            (["@job"], True, ["windows"], []), (["@job"], True, ["linux"], ["--tags", "web"])
+        ):
+            with self.assertRaises(asm.ToolError):
+                asm.validate_rollback_mode(path, [], services, observed, kinds, tags)
+        content = path.read_bytes()
+        path.write_text("- hosts: all\n")
+        for services in (["@job"], ["asm-job-old.service"]):
+            with self.assertRaises(asm.ToolError):
+                asm.validate_rollback_mode(path, [], services, True, ["linux"], [])
+        with self.assertRaises(asm.ToolError):
+            asm.validate_rollback_mode(path, [("child.yml", content)], [], True, ["linux"], [])
+
+    def test_job_rollback_is_fresh_and_exclusive(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        self.server._load_job.return_value["tags"] = []
+        self.server._plan.side_effect = None
+        self.server._plan.return_value = {}
+        units = set()
+        with patch.object(asm.observer, "request", return_value=True) as request:
+            for job in ("first", "second", "conflict"):
+                folder = Path(self.server.cfg.jobs, job)
+                folder.mkdir()
+                if job == "conflict":
+                    self.server._plan.return_value = {"web": {"services": ["old"]}}
+                self.server._apply_flow(job, "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                        ["ssh"], [], ["@job"], "approved", self.inventory,
+                                        "Publish a config", self.ready)
+                if job == "conflict":
+                    self.assertIn("isolation", self.server._set.call_args.kwargs["error"])
+                    break
+                values = asm.yaml.load((folder / "vars.yml").read_text(), Loader=asm.lint.Loader)
+                snap = values["asm_snapshot"]["web"]
+                unit = snap["rollback_unit"]
+                self.assertRegex(unit, r"^asm-job-[a-f0-9]{32}\.service$")
+                self.assertEqual(snap["services"], [unit])
+                units.add(unit)
+        self.assertEqual(len(units), 2)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(self.launch.call_count, 4)
+
+    def test_observer_requires_plan_before_staging_or_approval(self):
+        for endpoint in ("", "/example/observer"):
+            self.server.cfg.observer_socket = endpoint
+            with patch.object(asm, "scratch") as stage:
+                for args in ({}, {"plan_id": ""}, {"plan_id": None}):
+                    with self.assertRaisesRegex(asm.ToolError, "requires plan_id"):
+                        self.server.t_apply(args)
+                with self.assertRaisesRegex(asm.ToolError, "requires plan_job_id"):
+                    self.server.t_apply({"plan_id": "a" * 64})
+                stage.assert_not_called()
+        self.server.approvals.approved.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_failed_attempt_cannot_borrow_success_from_identical_plan(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        other = self.attempt.parent.with_name("123456789abc")
+        other.mkdir()
+        (other / "job.json").write_text(json.dumps(dict(self.plan_record, id=other.name)))
+        self.plan_record["plan_summary"]["outcomes"]["web"] = "failed"
+        self.attempt.write_text(json.dumps(self.plan_record))
+        self.run_flow()
+        self.assertIn("successful outcomes", self.server._set.call_args.kwargs["error"])
+        self.server._plan.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_preview_requires_exact_retained_attempt(self):
+        def check():
+            asm.require_plan_attempt(self.server.cfg.jobs, self.attempt.parent.name,
+                                     self.plan_record["plan_summary"]["planId"], "playbooks/test.yml",
+                                     ["web"], "routeros", "approved", 60)
+        with self.assertRaises(asm.ToolError):
+            check()
+        del self.plan_record["plan_summary"]["outcomes"]
+        self.attempt.write_text(json.dumps(self.plan_record))
+        check()
+        self.attempt.unlink()
+        with self.assertRaises(asm.ToolError):
+            check()
+
+    def test_observer_rechecks_matched_plan_before_prepare(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        self.server._load_job.return_value["reviewed_plan"] = asm.approval_scope.plan_id("approved", ["web"], {}, 61)
+        with patch.object(asm.observer, "request") as request:
+            self.run_flow()
+        self.assertIn("matched Plan ID", self.server._set.call_args.kwargs["error"])
+        request.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_observer_unavailable_before_arm(self):
+        self.server.cfg.observer_socket = ""
+        self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("independent observation", self.server._set.call_args.kwargs["error"])
+
+    def test_observed_job_passes_scope_to_confirmation(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        with patch.object(asm.observer, "request", return_value=True) as request:
+            self.run_flow()
+        endpoint, scope, phase = request.call_args.args
+        self.assertEqual(phase, "prepare")
+        self.assertEqual(scope["host"], "web")
+        self.assertEqual(scope["planJobId"], "abc123456789")
+        self.assertEqual(self.launch.call_count, 2, self.server._set.call_args)
+        self.assertNotIn("ASM_OBSERVATION", self.launch.call_args_list[0].kwargs["env"])
+        self.assertEqual(json.loads(self.launch.call_args.kwargs["env"]["ASM_OBSERVATION"]), [endpoint, scope])
+        self.assertIn("require_observer: true", Path(self.launch.call_args.args[0][1]).read_text())
 
     def test_approval_precedes_plan_and_guarded_apply(self):
         self.run_flow()
@@ -190,6 +763,49 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertIn(fingerprint, message)
         self.assertNotIn("synthetic-secret", message)
         self.assertEqual(asm.host_approval_message("Add fixture?", "", "bad fingerprint"), "")
+
+    def test_local_check_approval_tracks_exact_inventory_and_inputs(self):
+        self.inventory["web"].update(asm_change_user="admin")
+        self.inventory["other"] = self.inventory["web"].copy()
+        self.server._resolve = Mock(return_value=["web"])
+        saved = {}
+        cache = self.server.approvals
+        cache.add.side_effect = lambda key, rel, targets, how: saved.update({key: (rel, targets)})
+        cache.approved.side_effect = lambda key, rel, targets: saved.get(key) == (rel, targets)
+        with patch.object(asm, "load_check", return_value=("true", "# lib")) as source, \
+                patch.object(asm, "ask", return_value=(True, "local")) as ask:
+            def prepare():
+                return self.server._prepare_checks("group", "sample")
+            prepare()
+            self.assertEqual(list(saved.values()), [("checks/linux/sample.sh", ["web"])])
+            self.assertIn("web", ask.call_args.args[2])
+            prepare()
+            self.assertEqual(ask.call_count, 1)
+            self.server._resolve.return_value = ["other"]
+            prepare()
+            self.server._resolve.return_value = ["other", "web"]
+            prepare()
+            self.server._resolve.return_value.reverse()
+            prepare()
+            self.assertEqual(ask.call_count, 3)
+            self.inventory["web"]["asm_change_user"] = "different"
+            prepare()
+            source.return_value = ("true", "# edited")
+            prepare()
+            self.assertEqual(ask.call_count, 5)
+            with patch.object(asm, "check_runner", return_value="different runner"):
+                prepare()
+                self.assertEqual(ask.call_count, 6)
+            prepared = prepare()
+            with patch.object(asm, "hosts_of", return_value={}):
+                with self.assertRaisesRegex(asm.ToolError, "host scope changed"):
+                    self.server._run_checks("group", "sample", 30, prepared)
+            source.return_value = ("false", "# edited")
+            with self.assertRaisesRegex(asm.ToolError, "script changed"):
+                self.server._run_checks("group", "sample", 30, prepared)
+            self.server.cfg.observer_socket = "/example/observer"
+            with self.assertRaisesRegex(asm.ToolError, "observer"):
+                self.server._run_checks("group", "sample", 30, prepared)
 
     def test_chat_check_uses_reviewed_bytes_on_one_host_and_never_caches(self):
         name, code, library = "reviewed", "printf fixture", "# library"
@@ -439,8 +1055,63 @@ class ApprovalOrderTest(unittest.TestCase):
             saved = self.server._save_job.call_args.args[0]
             self.assertEqual(saved["results"]["web"]["outcome"], expected)
 
+        self.server._load_job.return_value["observer_plan"] = "bound"
+        for observation, _ in observations[-2:]:
+            result = {"tasks": [{"hosts": {"web": observation}}]}
+            with patch.object(asm, "scratch", return_value=tempfile.mkdtemp(dir=root)), patch.object(
+                    asm, "run_playbook", return_value=(result, "", 0)):
+                finish("test-job", worker)
+            saved = self.server._save_job.call_args.args[0]
+            self.assertEqual(saved["results"]["web"]["outcome"], "unverified")
+
+    def test_missing_phase_report_keeps_diagnostic(self):
+        self.server._save_job = Mock()
+        jd = Path(self.server.cfg.jobs, "test-job")
+        (jd / "stderr.log").write_text("missing report")
+        for verifying in (False, True):
+            self.server._load_job.return_value = {"targets": ["web"], "observer_plan": "bound"}
+            (jd / ("confirm.log" if verifying else "stdout.log")).write_text("")
+            asm.Server._finish(self.server, "test-job", Mock(returncode=1), observed_tasks=[], verifying=verifying)
+            self.assertEqual(self.server._save_job.call_args.args[0]["error"], "missing report")
+
+    def test_confirmation_requires_matching_observer_plan(self):
+        self.server._save_job = Mock()
+        self.server._load_job.return_value = {"targets": ["web"], "observer_plan": "bound"}
+        for receipt, rc, state, expected in ((None, 0, "confirmed", "unverified"),
+                                             ("other", 0, "confirmed", "unverified"),
+                                             ("bound", 1, "confirmed", "unverified"),
+                                             ("bound", 0, "reverted", "unverified"),
+                                             ("bound", 0, "confirmed", "confirmed")):
+            entry = dict(status="changed", confirmed=True, id="test-job", state=state, observer_plan=receipt)
+            task = dict(action="mureev.confirmed.confirm", hosts={"web": entry})
+            log = Path(self.server.cfg.jobs) / "test-job" / "confirm.log"
+            log.write_text("ASM_JSON:" + json.dumps(dict(tasks=[task])))
+            scope = dict(job="test-job", host="web", plan="bound")
+            with patch.object(asm.observer, "request", return_value=True) as request:
+                asm.Server._finish(self.server, "test-job", Mock(returncode=rc),
+                                   observed_tasks=self.change_doc("test-job")["tasks"], verifying=True,
+                                   observation=("/fixture", scope))
+                if expected == "confirmed":
+                    request.assert_called_once_with("/fixture", scope, "settle")
+                else:
+                    request.assert_not_called()
+            saved = self.server._save_job.call_args.args[0]
+            self.assertEqual(saved["results"]["web"]["outcome"], expected)
+
+    def test_missing_post_check_keeps_confirmation_unverified(self):
+        scope = dict(job="test-job", host="web", plan="bound")
+        for candidate in (None, scope, dict(scope, job="other"), dict(scope, host="other"), dict(scope, plan="other")):
+            results = {"web": {"outcome": "confirmed"}}
+            with patch.object(asm.observer, "request", return_value=False) as request:
+                asm.check_settlement("test-job", ["web"], results, candidate and ("/fixture", candidate), "bound")
+                self.assertEqual(request.call_count, int(candidate == scope))
+            self.assertEqual(results["web"]["outcome"], "unverified")
+            self.assertFalse(asm.confirmed_targets(["web"], results))
+
     def test_tag_filters_cannot_exclude_the_rollback_guard(self):
-        with patch.object(asm, "playbook_path", return_value=("/test.yml", "playbooks/test.yml")), patch.object(
+        path = Path(self.server.cfg.project, "test.yml")
+        path.write_text("- hosts: all\n")
+        with patch.object(asm, "playbook_path", return_value=(str(path), "playbooks/test.yml")), patch.object(
             asm, "imported_playbooks", return_value=[],
         ), patch.object(asm, "list_targets", return_value=["web"]), patch.object(
                 asm.lint, "lint_yaml_file", return_value=[]):
@@ -515,11 +1186,159 @@ class ApprovalOrderTest(unittest.TestCase):
                 self.assertEqual(plan["paths"], {"/etc/systemd/system/example.timer"})
                 self.assertEqual(plan["services"], ["example.timer"])
 
+    def test_saved_apply_failure_after_dispatch_and_legacy_record(self):
+        jid = "abcd1234"
+        (Path(self.server.cfg.jobs) / jid).mkdir()
+        self.server.jobs_lock = threading.Lock()
+        del self.server._load_job, self.server._set
+        self.server._save_job(dict(id=jid, kind="linux", tags=["--tags", "web"], targets=["web"],
+                                   reviewed_plan_job=self.attempt.parent.name,
+                                   reviewed_plan=asm.approval_scope.plan_id("approved", ["web"], {}, 60),
+                                   status="preparing", playbook="test.yml"))
+        self.server.cfg.observer_socket = "/fixture"
+        self.context(patch.object(asm.observer, "request", return_value=True))
+        self.server._finish.side_effect = OSError("lost report")
+        self.server._apply_flow(jid, "/test.yml", "playbooks/test.yml", {}, ["web"], 60,
+                                ["ssh"], [], [], "approved", self.inventory, "Publish a config", self.ready)
+        self.assertIn("run", self.order)
+        with self.assertRaisesRegex(asm.ToolError, "unresolved change " + jid):
+            asm.HostLocks(self.server.cfg).acquire(["web"])
+        reader = asm.Server.__new__(asm.Server)
+        reader.cfg = self.server.cfg
+        for status in ("interrupted", "failed"):
+            if status == "failed":
+                self.server._save_job(dict(id=jid, status=status, playbook="test.yml",
+                                           targets=["web"], error="lost report"))
+            report = reader.t_job({"id": jid})
+            self.assertEqual(report.structured["status"], status)
+            for message in (str(report), report.structured["reason"]):
+                self.assertIn("before retrying", message)
+                self.assertIn("lost report", message)
+                self.assertNotIn("did not run", message)
+            self.assertNotIn("outcomes", report.structured)
+
+    def test_pending_parent_sync_failure_stops_dispatch_and_holds_retries(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        real_sync = os.fsync
+        parent = Path(self.server.cfg.state, "locks")
+
+        def sync(fd):
+            if os.path.samestat(os.fstat(fd), parent.stat()):
+                raise OSError("parent sync failed")
+            real_sync(fd)
+
+        with patch.object(asm.observer, "request", return_value=True) as request, patch.object(
+                os, "fsync", side_effect=sync):
+            self.run_flow()
+        request.assert_not_called()
+        self.server._plan.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertIn("parent sync failed", self.server._set.call_args.kwargs["error"])
+        self.server.cfg.observer_socket = None
+        self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("observer mode required", self.server._set.call_args.kwargs["error"])
+
+    def test_observed_dispatch_needs_resolved_prior_writers(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        jobs = Path(self.server.cfg.jobs)
+        prior = jobs / "11110000"
+        prior.mkdir()
+        record = prior / "job.json"
+        for index in range(16):
+            directory = jobs / f"2222000{index:x}"
+            directory.mkdir()
+            (directory / "job.json").write_text(json.dumps(dict(id=directory.name, type="plan", targets=[], status="done", started=index+2)))
+        with patch.object(asm.observer, "request", return_value=False) as request:
+            for status in ("running", "interrupted", "preparing", "planning", "awaiting-approval", "unknown"):
+                body = json.dumps(dict(id=prior.name, status=status, started=1, targets=["other"]))
+                record.write_text(body)
+                self.run_flow()
+                self.server._plan.assert_not_called()
+                request.assert_not_called()
+                self.launch.assert_not_called()
+                self.assertIn("prior job", self.server._set.call_args.kwargs["error"])
+                self.assertEqual(record.read_text(), body)
+                self.assertFalse(self.server.host_locks)
+            for damaged in ("{", '{"id":"11110000","status":"running","status":"done"}',
+                            '{"id":"11110001","status":"done"}'):
+                record.write_text(damaged)
+                self.run_flow()
+                self.server._plan.assert_not_called()
+            record.unlink()
+            self.run_flow()
+            self.server._plan.assert_not_called()
+            completed = prior / "saved.json"
+            confirmed = {"outcome": "confirmed"}
+            completed.write_text(json.dumps(dict(id=prior.name, status="done", targets=["web"],
+                                                 results={"web": confirmed})))
+            record.symlink_to(completed)
+            self.run_flow()
+            self.server._plan.assert_not_called()
+            record.unlink()
+            for fields in (dict(status="declined"), dict(status="failed", dispatched=False, results={})):
+                record.write_text(json.dumps(dict(id=prior.name, **fields)))
+                asm.require_quiescent_history(jobs, "test-job")
+            record.write_text(completed.read_text())
+            self.run_flow()
+            self.server._plan.assert_called_once()
+            request.assert_called_once()
+            self.launch.assert_not_called()
+
+    def test_done_is_not_a_complete_target_outcome(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        prior = Path(self.server.cfg.jobs) / "11110000"
+        prior.mkdir()
+        record = prior / "job.json"
+        confirmed = {"outcome": "confirmed"}
+        both = {"first": confirmed, "second": confirmed}
+        complete = dict(id=prior.name, status="done", targets=["first", "second"], results=both)
+        with patch.object(asm.observer, "request", return_value=False) as request:
+            for outcome in ("unknown", "armed", "unverified", "not-confirmed", "revert-failed", "reverted-now"):
+                record.write_text(json.dumps(dict(complete, results=dict(both, second={"outcome": outcome}))))
+                self.run_flow()
+                self.server._plan.assert_not_called()
+            for edit in (dict(results={}), dict(results={"first": confirmed}), dict(results=dict(both, extra=confirmed)),
+                         dict(targets=["first", "second", "second"]), dict(status="failed", results={}),
+                         dict(status="failed", results={}, dispatched=0), dict(type="other"),
+                         dict(type="plan"), dict(type="check"), dict(dispatched=False), dict(status="declined")):
+                record.write_text(json.dumps(dict(complete, **edit)))
+                self.run_flow()
+                self.server._plan.assert_not_called()
+            request.assert_not_called()
+            record.write_text(json.dumps(complete))
+            self.run_flow()
+            self.server._plan.assert_called_once()
+            request.assert_called_once()
+            self.launch.assert_not_called()
+
+    def test_pending_record_sync_failure_keeps_hold(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        with patch.object(asm.observer, "request", return_value=True), patch.object(
+                asm.HostLocks, "_sync_dirs", side_effect=[None, OSError("record sync failed")]):
+            self.run_flow()
+        self.launch.assert_not_called()
+        self.assertIn("record sync failed", self.server._set.call_args.kwargs["error"])
+        self.assertEqual(asm.pending_jobs(self.server.cfg), ["unknown"])
+
+    def test_failed_launch_precedes_dispatch(self):
+        self.launch.side_effect = FileNotFoundError("missing runner")
+        self.run_flow()
+        self.server._finish.assert_not_called()
+        failure = self.server._set.call_args.kwargs
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("before guarded execution", failure["detail"])
+        self.assertIn("missing runner", failure["error"])
+
     def test_failed_dry_run_skips_the_guarded_apply(self):
         self.server._plan.side_effect = asm.ToolError("dry run failed")
         self.run_flow()
         self.launch.assert_not_called()
-        self.assertIn("dry run failed", self.server._set.call_args.kwargs["error"])
+        failure = self.server._set.call_args.kwargs
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("before guarded execution", failure["detail"])
+        self.assertIn("dry run failed", failure["error"])
+        self.assertTrue(asm.resolved_record(failure))
 
     def test_changed_playbook_stops_before_dry_run(self):
         with patch.object(asm, "version_hash", return_value="different"):
@@ -541,6 +1360,18 @@ class ApprovalOrderTest(unittest.TestCase):
             self.assertEqual(server._plan("/test.yml", "web", {}), {})
             with self.assertRaisesRegex(asm.ToolError, "nothing was changed"):
                 server._plan("/test.yml", "web", {}, require_success=True)
+
+    def test_observed_plan_requires_process_success_and_complete_results(self):
+        self.server.cfg.observer_socket = "/example/observer"
+        for rc, hosts in [(2, {"web": {"status": "ok"}}), (0, {})]:
+            report = {"tasks": [{"hosts": hosts}]}
+            with patch.object(asm, "run_playbook", return_value=(report, "", rc)):
+                with self.assertRaisesRegex(asm.ToolError, "nothing was changed"):
+                    asm.Server._plan(self.server, "/test.yml", "web", {}, require_success=rc == 0)
+
+    def test_empty_message_preserves_unreachable_status(self):
+        report = {"tasks": [{"hosts": {"web": {"status": "unreachable", "msg": ""}}}]}
+        self.assertEqual(asm.plan_outcome(asm.summarize_plan(report)["web"]), "unreachable")
 
     def test_apply_stops_for_unreachable_host_even_with_zero_exit(self):
         server = asm.Server.__new__(asm.Server)
@@ -586,7 +1417,10 @@ class JobHistoryTest(unittest.TestCase):
         jobs = self.server.t_job({}).structured["jobs"]
         self.assertEqual(len(jobs), 15)
         self.assertEqual(jobs[0]["jobId"], "010100010000")
-        self.assertIn("running jobs: none", self.server.t_status({}))
+        status = self.server.t_status({})
+        self.assertIn("running jobs: none", status)
+        self.assertIn("ffff0000", status.structured["historyBlockers"])
+        self.assertIn("eeee0004", status.structured["historyBlockers"])
 
     def test_recent_jobs_use_start_times_before_limiting_the_list(self):
         result = self.server.t_job({"action": "list"})
@@ -594,6 +1428,51 @@ class JobHistoryTest(unittest.TestCase):
         self.assertEqual(len(ids), 15)
         self.assertEqual(ids[:2], ["010100010000", "01010001ffff"])
         self.assertEqual(ids, [line.split()[0] for line in result.splitlines()])
+
+    def test_enrollment_survives_missing_config_and_reports_orphans(self):
+        status = self.server.t_status({})
+        self.assertFalse(status.structured["enrolled"])
+        retained = sorted(os.listdir(self.server.cfg.jobs))
+        pending = Path(self.server.cfg.state, "locks", "pending")
+        pending.mkdir(parents=True)
+        for handler, args in ((self.server.t_apply, {}), (self.server.t_plan, {}), (self.server.t_hands, {}),
+                              (self.server.t_playbook, {"action": "write"}), (self.server.t_hosts, {"action": "add"}),
+                              (self.server.t_look, {"command": "true"}), (self.server.t_look, {"check": "custom"})):
+            with self.assertRaisesRegex(asm.ToolError, "observer mode"):
+                handler(args)
+        (pending / "observed").write_text("abcd1234\n")
+        (pending / ("a" * 64)).write_bytes(b"bad data\xff")
+        status = self.server.t_status({})
+        self.assertEqual(status.structured, dict(enrolled=True, observerConfigured=False,
+                                                pendingJobs=["abcd1234", "unknown"],
+                                                historyBlockers=retained))
+        self.assertIn("required (controller not configured)", status)
+        self.assertIn("pending changes: abcd1234, unknown", status)
+        self.assertNotIn("bad data", status)
+        self.assertIn("running jobs: none", status)
+        self.assertTrue(self.server.t_job({}).structured["jobs"])
+
+    def test_status_preserves_stale_records_and_reports_admission_blockers(self):
+        jobs = Path(self.server.cfg.jobs)
+        for directory in jobs.iterdir():
+            path = directory / "job.json"
+            row = json.loads(path.read_text())
+            row["results"] = {"sample": {"outcome": "confirmed"}}
+            path.write_text(json.dumps(row))
+        self.assertEqual(self.server.t_status({}).structured["historyBlockers"], [])
+        self.record("01010000abcd", 1, "running")
+        path = jobs / "01010000abcd" / "job.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), pid=12345)))
+        saved = path.read_bytes()
+        self.record("01010000abce", 2, "interrupted")
+        self.record("01010000abcf", 3)
+        (jobs / "01010000abcf" / "job.json").write_text('{"id":"01010000abcf","status":"running","status":"declined"}')
+        status = self.server.t_status({})
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(status.structured["historyBlockers"], ["01010000abcd", "01010000abce", "01010000abcf"])
+        self.assertIn("observer history blockers: 01010000abcd", status)
+        with self.assertRaisesRegex(asm.ToolError, "unresolved prior job 01010000abcd"):
+            asm.require_quiescent_history(jobs, None)
 
     def test_status_finds_active_jobs_behind_completed_runs(self):
         self.record("01010000abcd", 99, "running")

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26-intel]
         ansible: ["2.17.14", "2.21.6"]
     steps:
       - name: Check out the source
@@ -37,12 +37,14 @@ jobs:
           python -B tests/test_approval_order.py
           python -B tests/test_approval_channel.py
           python -B tests/test_host_lock.py
+          python -B tests/test_host_journeys.py
           python -B tests/test_openwrt_guard.py
           python -B tests/test_chat_approval.py
           python -B tests/test_dsh_approver.py
           python -B tests/test_approval_scope.py
           python -B tests/test_tool_contract.py
           python -B tests/test_project_in_repo.py
+          python -B tests/test_project_journeys.py
           python -B tests/test_redact.py
       - name: Test captured inputs with Ansible
         run: python -B tests/test_staged_ansible.py

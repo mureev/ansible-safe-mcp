@@ -83,6 +83,9 @@ if action == "set":
     env = {"ASM_PROJECT": os.environ.get("PROJECT") or old_env.get("ASM_PROJECT")
            or os.path.expanduser("~/ansible-safe"),
            "ASM_COLLECTIONS": f"{app}/collections", "ASM_ANSIBLE_BIN": f"{venv}/bin"}
+    for key in ("ASM_OBSERVER_SOCKET", "ASM_ROLLBACK_ORDERS"):
+        if key in old_env:
+            env[key] = old_env[key]
     masks = os.environ.get("ASM_MASK_DOMAINS") or old_env.get("ASM_MASK_DOMAINS", "")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
@@ -109,32 +112,44 @@ PY
 # only our own [mcp_servers.ansible-safe] tables are touched, and the file is replaced only after it parses back.
 CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
 codex_wanted() { [ "${ASM_CODEX:-}" = 1 ] || [ -d "${CODEX_HOME:-$HOME/.codex}" ] || command -v codex >/dev/null 2>&1; }
-edit_codex() {  # edit_codex set|remove
+edit_codex() {  # edit_codex set|remove [--check]
   [ "$1" = remove ] && [ ! -f "$CODEX_CFG" ] && return 0
   mkdir -p "$(dirname "$CODEX_CFG")"
-  CODEX_CFG="$CODEX_CFG" ACTION="$1" APP="$APP" VENV="$VENV" PROJECT="$PROJECT" \
+  CODEX_CFG="$CODEX_CFG" ACTION="$1" CHECK_ONLY="${2:-}" APP="$APP" VENV="$VENV" PROJECT="$PROJECT" \
     PROJECT_OVERRIDE="${PROJECT_OVERRIDE:-}" "$VENV/bin/python" -I - <<'PY'
-import os, re, tomllib
+import json, os, tomllib
 p, act = os.environ["CODEX_CFG"], os.environ["ACTION"]
 old = open(p).read() if os.path.exists(p) else ""
 before = tomllib.loads(old)
 # drop our tables: [mcp_servers.ansible-safe] and [mcp_servers.ansible-safe.<sub>], up to the next other header
-out, skip = [], False
+out, skip, block = [], False, []
 for line in old.splitlines(keepends=True):
-    h = re.match(r'^\s*\[+\s*([^\]]+?)\s*\]+\s*(#.*)?$', line)
-    if h:
-        name = h.group(1).replace('"', '')
-        skip = name == "mcp_servers.ansible-safe" or name.startswith("mcp_servers.ansible-safe.")
+    header_line = line.lstrip().startswith("[")
+    if header_line:
+        # A header-shaped line can be part of a multiline value, including JSON orders.
+        try:
+            tomllib.loads("".join(block))
+        except tomllib.TOMLDecodeError:
+            header_line = False
+    if header_line:
+        block.clear()
+        # Parse quoted keys without confusing a literal dot with a nested table.
+        header = tomllib.loads(line).get("mcp_servers", {})
+        skip = isinstance(header, dict) and "ansible-safe" in header
+    block.append(line)
     if not skip and line.strip() != "# ansible-safe-mcp (written by its install.sh)":
         out.append(line)
 text = "".join(out).rstrip() + "\n"
 if act == "set":
     def q(v):
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return json.dumps(v, ensure_ascii=False).replace(chr(127), r"\u007f")
     previous = before.get("mcp_servers", {}).get("ansible-safe", {}).get("env", {})
     project = os.environ.get("PROJECT_OVERRIDE") or previous.get("ASM_PROJECT") or os.environ["PROJECT"]
     env = {"ASM_PROJECT": project, "ASM_COLLECTIONS": os.environ["APP"] + "/collections",
            "ASM_ANSIBLE_BIN": os.environ["VENV"] + "/bin"}
+    for key in ("ASM_OBSERVER_SOCKET", "ASM_ROLLBACK_ORDERS"):
+        if key in previous:
+            env[key] = previous[key]
     masks = os.environ.get("ASM_MASK_DOMAINS") or previous.get("ASM_MASK_DOMAINS")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
@@ -146,10 +161,17 @@ if act == "set":
              % (q(os.environ["VENV"] + "/bin/python"), q(os.environ["APP"] + "/server/ansible_safe_mcp.py"))
              + "".join("%s = %s\n" % (k, q(v)) for k, v in env.items()))
 after = tomllib.loads(text)
+if act == "remove" and "ansible-safe" in after.get("mcp_servers", {}):
+    raise SystemExit("  Codex config: cannot remove this server layout safely; not written")
 lost = set(before) - set(after)
+# TOML creates the parent implicitly when the first server is registered.
+if act == "remove" and set(before.get("mcp_servers", {})) == {"ansible-safe"}:
+    lost.discard("mcp_servers")
 lost |= set(before.get("mcp_servers", {})) - set(after.get("mcp_servers", {})) - {"ansible-safe"}
 if lost:
     raise SystemExit("  Codex config: would lose %s; not written" % sorted(lost))
+if os.environ["CHECK_ONLY"] == "--check":
+    raise SystemExit(0)
 tmp = p + ".asm-tmp"
 with open(tmp, "w") as f:
     f.write(text)
@@ -187,6 +209,10 @@ if [ "$MODE" = check ]; then
 fi
 
 if [ "$MODE" = remove ]; then
+  if [ -f "$CODEX_CFG" ]; then
+    [ -x "$VENV/bin/python" ] || die "Cannot check Codex configuration without the installer runtime."
+    edit_codex remove --check
+  fi
   quit_claude
   backup_cfg
   edit_cfg remove

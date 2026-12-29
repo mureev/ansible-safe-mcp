@@ -17,7 +17,7 @@ DOCUMENTATION = '''
 '''
 
 KEEP = ('msg', 'rc', 'stdout', 'stderr', 'state', 'id', 'deadline', 'deadline_iso', 'backend', 'confirmed',
-        'checks', 'last', 'reverted', 'armed', 'survives_reboot', 'window', 'skip_reason', 'cmd', 'remaining',
+        'observer_plan', 'checks', 'last', 'reverted', 'armed', 'survives_reboot', 'window', 'skip_reason', 'cmd', 'remaining',
         'timer_alive', 'ping')
 LIMIT = 6000
 

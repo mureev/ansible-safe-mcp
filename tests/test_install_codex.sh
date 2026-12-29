@@ -17,6 +17,10 @@ command = "/old/python"
 [mcp_servers.ansible-safe.env]
 ASM_PROJECT = "/old"
 ASM_MASK_DOMAINS = "old.example"
+ASM_OBSERVER_SOCKET = ""
+ASM_ROLLBACK_ORDERS = '''[
+  ["web","playbooks/example.yml",["second.service","first.service"]]
+]'''
 ASM_PHONE_APPROVALS = "1"
 ASM_CHAT_APPROVALS = "1"
 
@@ -33,6 +37,8 @@ python3 - "$t/config.toml" <<'PY' || bad "set: existing settings"
 import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
+assert env["ASM_OBSERVER_SOCKET"] == ""
+assert env["ASM_ROLLBACK_ORDERS"] == '[\n  ["web","playbooks/example.yml",["second.service","first.service"]]\n]'
 assert env["ASM_PROJECT"] == "/old" and env["ASM_MASK_DOMAINS"] == "old.example", env
 assert env["ASM_CHAT_APPROVALS"] == "1" and "ASM_PHONE_APPROVALS" not in env, env
 PY
@@ -64,6 +70,7 @@ python3 - "$t/config.toml" <<'PY' || bad "set: defaults"
 import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
+assert "ASM_OBSERVER_SOCKET" not in env and "ASM_ROLLBACK_ORDERS" not in env
 assert env["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and "ASM_MASK_DOMAINS" not in env, env
 PY
 ok "new entry uses the installer fallback project"

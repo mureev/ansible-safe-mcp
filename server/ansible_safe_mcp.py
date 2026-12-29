@@ -2152,6 +2152,59 @@ def save_backup(root, host, stamp, files):
     return os.path.join(root, host, stamp)
 
 
+def split_host_pins(cfg, address, port):
+    """Separate this route's pins from unrelated lines, including other ports on the same host."""
+    tags = set(HostLocks._host_tag(address, port))
+    pins, kept = [], []
+    with open(cfg.known_hosts) as f:
+        for line in f:
+            fields = line.split()
+            if fields and tags.intersection(fields[0].split(',')):
+                selected = [tag for tag in fields[0].split(',') if tag in tags]
+                pins.append(line.replace(fields[0], ','.join(selected), 1))
+                remaining = [tag for tag in fields[0].split(',') if tag not in tags]
+                if remaining:
+                    kept.append(line.replace(fields[0], ','.join(remaining), 1))
+            else:
+                kept.append(line)
+    return pins, kept
+
+
+def route_pins(cfg, host):
+    if not host:
+        return []
+    pins = split_host_pins(cfg, host['ansible_host'], host.get('ansible_port', 22))[0]
+    if not pins:
+        raise ToolError('missing host pins for approved route')
+    return pins
+
+
+@contextmanager
+def approved_route(server, name, entry, jump, pins):
+    """Use a private inventory and both approved hops for this request only."""
+    original = server.cfg
+    with tempfile.TemporaryDirectory(dir=original.state) as directory:
+        cfg = copy(original)
+        cfg.known_hosts = os.path.join(directory, 'known_hosts')
+        cfg.inventory = os.path.join(directory, 'hosts.yml')
+        with open(cfg.known_hosts, 'x') as f:
+            f.writelines(pins)
+        target = dict(entry)
+        hosts = {name: target}
+        if jump:
+            hosts[target['asm_jump']] = jump
+            proxy = routeros.proxy_command(jump, cfg.known_hosts, target['ansible_host'])
+            target.update(asm_proxy_command=proxy, ansible_ssh_common_args='-o ProxyCommand=' + shlex.quote(proxy))
+        save_inventory(cfg, {'all': {'hosts': hosts, 'children': {}}})
+        check_inventory(cfg)
+        # _mutate already created a request-local server copy.
+        server.cfg = cfg
+        try:
+            yield target
+        finally:
+            server.cfg = original
+
+
 class Server:
     def __init__(self):
         self.cfg = Config()
@@ -2256,6 +2309,11 @@ class Server:
             hv = hs[name]
             if hv.get('asm_kind', 'linux') != 'linux' or hv['asm_look_user'] == hv['asm_change_user']:
                 raise ToolError('setup is for Linux hosts with separate look and change accounts')
+            jump = hv.get('asm_jump')
+            via = hs.get(jump)
+            with state_lock(os.path.join(self.cfg.state, 'inventory')):
+                check_inventory(self.cfg)
+                pins = route_pins(self.cfg, hv) + route_pins(self.cfg, via)
             ok, how = ask(self.cfg, 'Let the look account read Docker and journals on %s?' % name,
                           'Installs %s on %s: the look account %s may run, through sudo and nothing else:\n\n'
                           '  docker ps / logs / inspect / images / stats --no-stream\n  journalctl --no-pager ...\n\n'
@@ -2266,7 +2324,13 @@ class Server:
                 self._record_result('hosts', event='setup-stopped')
                 return 'Not changed: %s.' % reason
             check_request(self.cfg)
-            return self._install_look_allowlist(name)
+            with state_lock(os.path.join(self.cfg.state, 'inventory')):
+                current = hosts_of(load_inventory(self.cfg))
+                if (current.get(name) != hv or current.get(jump) != via
+                        or pins != route_pins(self.cfg, hv) + route_pins(self.cfg, via)):
+                    raise ToolError('setup route changed during approval')
+            with approved_route(self, name, hv, via, pins):
+                return self._install_look_allowlist(name)
         if action != 'add':
             raise ToolError('action must be list, add, test, setup, rename or remove')
         address = a.get('address') or name
@@ -2310,13 +2374,19 @@ class Server:
         change_key = os.path.expanduser(change_key) if change_key else ''
         if not all(isinstance(g, str) and NAME_RE.match(g) and g not in KINDS + ('all',) for g in groups):
             raise ToolError('groups: names of letters, digits, . _ -')
+        with state_lock(os.path.join(self.cfg.state, 'inventory')):
+            prior_pins, _ = split_host_pins(self.cfg, address, port)
+            jump_pins = route_pins(self.cfg, jump_host)
         # first contact: record the host key in a scratch file, show its fingerprint, ask
         d = scratch(self.cfg, 'add')
         kh = os.path.join(d, 'known_hosts')
         cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + kh,
                '-o', 'ConnectTimeout=15', '-p', str(port)]
         if proxy:
-            cmd += ['-o', 'ProxyCommand=' + proxy]
+            via_file = os.path.join(d, 'via')
+            with open(via_file, 'x') as f:
+                f.writelines(jump_pins)
+            cmd += ['-o', 'ProxyCommand=' + routeros.proxy_command(jump_host, via_file, address)]
         if look_key:
             cmd += ['-i', look_key, '-o', 'IdentitiesOnly=yes']
         if kind == 'routeros':
@@ -2340,7 +2410,12 @@ class Server:
         if not (os.path.exists(kh) and os.path.getsize(kh) > 0):
             shutil.rmtree(d, ignore_errors=True)
             raise ToolError('could not reach %s as %s: %s' % (address, look_u, (p.stderr.strip() or 'no answer')[-400:]))
-        fp = subprocess.run(['ssh-keygen', '-lf', kh], capture_output=True, text=True).stdout.strip()
+        with open(kh) as f:
+            new_keys = f.read()
+        fp = subprocess.run(['ssh-keygen', '-lf', '-'], input=new_keys, capture_output=True, text=True).stdout.strip()
+        if not fp:
+            shutil.rmtree(d, ignore_errors=True)
+            raise ToolError('no valid SSH key fingerprint to display for approval')
         if p.returncode != 0:
             shutil.rmtree(d, ignore_errors=True)
             raise ToolError('%s answered but the %s account %s could not log in: %s' % (
@@ -2400,8 +2475,6 @@ class Server:
         except ToolError:
             shutil.rmtree(d, ignore_errors=True)
             raise
-        with open(kh) as f:
-            new_keys = f.read()
         shutil.rmtree(d, ignore_errors=True)
         entry = {'ansible_host': address, 'ansible_port': port, 'asm_kind': kind, 'asm_look_user': look_u,
                  'asm_change_user': change_u}
@@ -2419,6 +2492,12 @@ class Server:
         # re-read under the lock: another add may have finished while this one waited for the user
         with state_lock(os.path.join(self.cfg.state, 'inventory')):
             inv = load_inventory(self.cfg)
+            current = hosts_of(inv)
+            if current.get(name) != hs.get(name) or current.get(jump) != jump_host:
+                raise ToolError('host or jump changed during approval')
+            pins, kept = split_host_pins(self.cfg, address, port)
+            if pins != prior_pins or route_pins(self.cfg, jump_host) != jump_pins:
+                raise ToolError('pins changed during approval')
             inv['all']['hosts'][name] = entry
             for g in [kind] + list(groups):
                 grp = inv['all']['children'].setdefault(g, {}) or {}
@@ -2427,24 +2506,21 @@ class Server:
                     grp['hosts'] = {}
                 grp['hosts'][name] = None
                 inv['all']['children'][g] = grp
-            # replace only this address:port's pins (a bare address means port 22)
-            host_tag = address if port == 22 else '[%s]:%d' % (address, port)
-            with open(self.cfg.known_hosts) as f:
-                kept = [line for line in f if host_tag not in line.split(' ', 1)[0].split(',')]
             save_inventory(self.cfg, inv, ''.join(kept) + new_keys)
         self._record_result('hosts', event='added')
-        extra = ''
-        if create_look:
-            rc, out = routeros.ssh_exec(entry, change_u, self.cfg.known_hosts, 'sudo -n /bin/sh -s', key=change_key or None,
-                                        timeout=60, stdin=create_look_script(look_u, change_u) + '\n')
-            kv = routeros_kv(out)
-            self._record_result('hosts', event='account-failed' if rc or not kv.get('look') else 'account-ready')
-            if rc != 0 or not kv.get('look'):
-                return 'Added %s, but the look account could not be set up: %s' % (name, (kv.get('error') or
-                                                                                        out.strip()[-300:]))
-        if kind == 'linux' and look_u != change_u:
-            extra = '\n' + self._install_look_allowlist(name)
-        return 'Added %s (%s).\n\n%s%s' % (name, fp.split(' ')[1] if ' ' in fp else fp, self._test_host(name), extra)
+        with approved_route(self, name, entry, jump_host, [new_keys, *jump_pins]) as entry:
+            extra = ''
+            if create_look:
+                rc, out = routeros.ssh_exec(entry, change_u, self.cfg.known_hosts, 'sudo -n /bin/sh -s', key=change_key or None,
+                                            timeout=60, stdin=create_look_script(look_u, change_u) + '\n')
+                kv = routeros_kv(out)
+                self._record_result('hosts', event='account-failed' if rc or not kv.get('look') else 'account-ready')
+                if rc != 0 or not kv.get('look'):
+                    return 'Added %s, but the look account could not be set up: %s' % (name, (kv.get('error') or
+                                                                                            out.strip()[-300:]))
+            if kind == 'linux' and look_u != change_u:
+                extra = '\n' + self._install_look_allowlist(name)
+            return 'Added %s (%s).\n\n%s%s' % (name, fp.split(' ')[1] if ' ' in fp else fp, self._test_host(name), extra)
 
     def _install_look_allowlist(self, name):
         hv = hosts_of(load_inventory(self.cfg))[name]
@@ -2525,6 +2601,8 @@ class Server:
                     name, 'true' if become and kind in ANSIBLE_KINDS else 'false', task))
             vf = os.path.join(d, 'vars.yml')
             write_vars(vf, account)
+            with open(vf, 'a') as f:
+                f.write('\nansible_ssh_args: ' + json.dumps(ssh_args(self.cfg, fresh=True)) + '\n')
             doc, err, rc = run_playbook(self.cfg, pb, vf, timeout=90)
             st = ((doc or {}).get('tasks') or [{}])[-1].get('hosts', {}).get(name, {}) if doc else {}
             okay = st.get('status') in ('ok', 'changed')

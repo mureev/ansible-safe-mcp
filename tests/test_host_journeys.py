@@ -66,6 +66,86 @@ class HostJourneys(unittest.TestCase):
                     look_user="reader", change_user="operator")
         return self.hosts({**args, **kwargs})
 
+    def test_missing_route_pins_stop_before_contact(self):
+        self.ssh.return_value = (0, "")
+        self.add("gate", kind="jump", change_user="")
+        self.banner = "SUDO-OK"
+        self.add(create_look=True)
+        self.pins.write_text("")
+        self.ask.reset_mock()
+        self.contact.reset_mock()
+        self.ssh.reset_mock()
+        with self.assertRaisesRegex(asm.ToolError, "missing host pins"):
+            self.hosts(dict(action="setup", name="web"))
+        with self.assertRaisesRegex(asm.ToolError, "missing host pins"):
+            self.add("leaf", jump="gate")
+        self.ask.assert_not_called()
+        self.contact.assert_not_called()
+        self.ssh.assert_not_called()
+
+    def test_jump_key_changed_during_approval(self):
+        self.ssh.return_value = (0, "")
+        self.add("gate", kind="jump", change_user="")
+        self.ssh.reset_mock()
+
+        def rotate(*args, **kwargs):
+            self.pins.write_text("gate.example.test ssh-ed25519 rotated\n")
+            return True, "approved"
+
+        self.ask.side_effect = rotate
+        with self.assertRaisesRegex(asm.ToolError, "pins changed"):
+            self.add(jump="gate")
+        self.ssh.assert_not_called()
+        self.assertNotIn("web", asm.hosts_of(asm.load_inventory(self.cfg)))
+
+    def test_setup_replacement_while_waiting(self):
+        self.ssh.return_value = (1, "failed")
+        self.banner = "SUDO-OK"
+        self.add(create_look=True)
+        self.ssh.reset_mock()
+
+        def replace(*args, **kwargs):
+            inv = asm.load_inventory(self.cfg)
+            inv["all"]["hosts"]["web"]["ansible_host"] = "other.example.test"
+            asm.save_inventory(self.cfg, inv)
+            return True, "approved"
+
+        self.ask.side_effect = replace
+        with self.assertRaisesRegex(asm.ToolError, "setup route changed"):
+            self.hosts(dict(action="setup", name="web"))
+        self.ssh.assert_not_called()
+
+    def test_enrollment_uses_reviewed_data_after_dispatch(self):
+        self.ssh.return_value = (0, "")
+        self.add("gate", kind="jump", change_user="")
+        self.pins.write_text("gate.example.test,web.example.test ssh-ed25519 old\n")
+        self.banner = "SUDO-OK"
+
+        def approve(*args, **kwargs):
+            scratch, = (self.root / "tmp").glob("add-*/known_hosts")
+            scratch.write_text("web.example.test ssh-ed25519 injected\n")
+            return True, "approved"
+
+        def install(host, user, pins, *args, **kwargs):
+            self.pins.write_text("other.example.test ssh-ed25519 new\n")
+            asm.save_inventory(self.cfg, {"all": {"hosts": {}, "children": {}}})
+            self.assertEqual(host["ansible_host"], "web.example.test")
+            self.assertIn(pins, host["asm_proxy_command"])
+            self.assertEqual(Path(pins).read_text().splitlines(), [
+                "web.example.test ssh-ed25519 fixture", "gate.example.test ssh-ed25519 old"])
+            return 0, "look=created\nallowlist=installed"
+
+        def ping(cfg, pb, vf, timeout):
+            self.assertIn("web", asm.hosts_of(asm.load_inventory(cfg)))
+            self.assertIn(cfg.known_hosts, yaml.safe_load(Path(vf).read_text())["ansible_ssh_args"])
+            return {"tasks": [{"hosts": {"web": {"status": "ok"}}}]}, "", 0
+
+        self.ask.side_effect = approve
+        self.ssh.side_effect = install
+        self.play.side_effect = ping
+        self.assertIn("allowlist: installed", self.add(create_look=True, jump="gate"))
+        self.assertEqual(self.play.call_count, 2)
+
     def test_pin_replace_interrupted(self):
         replace = asm.os.replace
         original = self.pins.read_bytes()
@@ -165,7 +245,9 @@ class HostJourneys(unittest.TestCase):
         self.assertIn("U=reader; C=operator", self.ssh.call_args_list[0].kwargs["stdin"])
         self.assertIn("visudo -cqf", self.ssh.call_args.kwargs["stdin"])
         for call in self.ssh.call_args_list:
-            self.assertEqual(call.args[1:4], ("operator", str(self.pins), "sudo -n /bin/sh -s"))
+            self.assertEqual((call.args[1], call.args[3]), ("operator", "sudo -n /bin/sh -s"))
+            self.assertNotEqual(call.args[2], str(self.pins))
+            self.assertFalse(Path(call.args[2]).exists())
 
     def test_partial_enrollment_and_setup_retry(self):
         self.banner = "operator\nSUDO-OK"
@@ -198,7 +280,9 @@ class HostJourneys(unittest.TestCase):
         proxy = asm.hosts_of(asm.load_inventory(self.cfg))["web"]["asm_proxy_command"]
         self.assertIn("reader@gate.example.test", proxy)
         self.assertIn("StrictHostKeyChecking=yes", proxy)
-        self.assertIn("ProxyCommand=" + proxy, self.contact.call_args_list[-2].args[0])
+        contact = next(x for x in self.contact.call_args_list[-2].args[0] if x.startswith("ProxyCommand="))
+        self.assertNotIn(str(self.pins), contact)
+        self.assertIn("reader@gate.example.test", contact)
         self.assertIn("via gate", self.hosts({}))
         with self.assertRaisesRegex(asm.ToolError, "already in"):
             self.hosts(dict(action="rename", name="gate", new_name="web"))

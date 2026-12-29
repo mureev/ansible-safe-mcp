@@ -2739,6 +2739,17 @@ class Server:
         parent = os.path.dirname(path)
 
         def version():
+            # A case-insensitive lookup can reach a file that Git's literal pathspec misses.
+            directory = root
+            for part in rel.split(os.sep):
+                candidate = os.path.join(directory, part)
+                if not os.path.lexists(candidate):
+                    break
+                if part not in os.listdir(directory):
+                    raise ToolError('use the exact spelling of %s' % rel)
+                if os.path.islink(candidate):
+                    raise ToolError('refusing a symlink in %s' % rel)
+                directory = candidate
             if os.path.realpath(path) != os.path.join(os.path.realpath(root), rel):
                 raise ToolError('refusing a symlink in %s' % rel)
             try:
@@ -2784,6 +2795,8 @@ class Server:
                 if original is None and git('check-ignore', '--', rel):
                     raise ToolError('ignored file at %s' % rel)
                 flags = git('ls-files', '-v', '-s', '-z', '--', rel)
+                if original and not flags:
+                    raise ToolError('no matching index entry for %s' % rel)
                 if flags and not flags.startswith(b'H '):
                     raise ToolError('unsupported index flags at %s' % rel)
             if version() != original:
@@ -2830,6 +2843,16 @@ class Server:
                     raise ToolError('concurrent edit at %s; inspect file and index' % rel)
                 git('-c', 'user.name=ansible-safe-mcp', '-c', 'user.email=ansible-safe-mcp@localhost',
                     'commit', '--only', '-q', '-m', 'ansible-safe-mcp: %s %s' % (action, rel), '--', rel)
+                # Hooks and external editors do not participate in our project lock.
+                head = git('rev-parse', 'HEAD').decode('ascii').strip()
+                if content is None:
+                    matches = not git('ls-tree', '-z', head, '--', rel)
+                else:
+                    obj = head + ':' + rel
+                    matches = (int(git('cat-file', '-s', obj)) == len(data)
+                               and git('cat-file', 'blob', obj) == data)
+                if not matches:
+                    raise ToolError('commit differs from requested change to %s; inspect Git history' % rel)
         finally:
             os.close(lock)
 

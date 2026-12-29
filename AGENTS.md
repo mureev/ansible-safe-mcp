@@ -232,7 +232,9 @@ required Ansible Safe confirmation in chat, including T2, while Claude stays on 
 the MCP form authorizes one operation. `--check` reports the installed copy. [In-chat approvals](docs/chat-approval.md)
 `--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` or in `ASM_PROJECT`. In a standalone project with its own
 `.git` directory, each changed playbook, check or one-off gets a separate commit. Resolve any local edits to that
-file first. If Git fails after the file changes, inspect its status and history before retrying. Other staged files
+file first and avoid editing it during the operation. Git can include a concurrent edit to the same path.
+The server verifies committed bytes before reporting success. On a mismatch or Git failure, inspect status
+and history before retrying. Other staged files
 stay staged. Projects inside a larger repo leave commits to you. Find state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
 
 Run `bash install.sh --app-only` between jobs to update an existing installation. It validates the staged copy,

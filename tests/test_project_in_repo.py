@@ -62,6 +62,9 @@ with tempfile.TemporaryDirectory() as t:
     write('second')
     assert git('show', 'HEAD:' + rel) == 'second'
     target.write_text('manual')
+    if (target.parent / 'Sample.sh').exists():
+        refused(lambda: server._save_project_file('checks/linux/Sample.sh', None), 'exact spelling')
+        assert target.read_text() == 'manual'
     refused(delete, 'local changes')
     git('add', rel)
     target.write_text('second')
@@ -110,6 +113,20 @@ with tempfile.TemporaryDirectory() as t:
     git('reset', '-q', 'HEAD', '--', rel)
     target.unlink()
     print('PASS competing index update retained')
+
+    real_run = subprocess.run
+
+    def late_edit(args, **kwargs):
+        if 'commit' in args:
+            target.write_text('from editor')
+        return real_run(args, **kwargs)
+
+    with patch.object(subprocess, 'run', late_edit):
+        refused(lambda: write('generated'), 'commit differs')
+    assert target.read_text() == 'from editor'
+    assert git('ls-files', '-s', 'roles/other') == index
+    delete()
+    print('PASS edit during commit cannot be reported as the requested write')
 
     hook = root / '.git/hooks/pre-commit'
     hook.parent.mkdir(exist_ok=True)

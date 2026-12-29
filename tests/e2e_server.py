@@ -376,6 +376,10 @@ if os.path.exists('/usr/local/bin/owrt-shell'):
     shutil.rmtree('/tmp/fakeowrt', ignore_errors=True)
     os.makedirs('/tmp/fakeowrt/etc/config')
     os.makedirs('/tmp/fakeowrt/tmp')
+    os.makedirs('/tmp/fakeowrt/sbin')
+    with open('/tmp/fakeowrt/sbin/reload_config', 'w') as f:
+        f.write('#!/bin/sh\ntouch "$R/tmp/reloaded"\n')
+    os.chmod('/tmp/fakeowrt/sbin/reload_config', 0o755)
     with open('/tmp/fakeowrt/etc/config/network', 'w') as f:
         f.write("config interface 'lan'\n\toption proto 'static'\n")
     subprocess.run(['chown', '-R', 'owrt', '/tmp/fakeowrt'])
@@ -414,9 +418,11 @@ if os.path.exists('/usr/local/bin/owrt-shell'):
     tool('playbook', action='write', path='playbooks/owrt-lock.yml', content=lock)
     t0 = time.time()
     t, e = tool('apply', playbook='playbooks/owrt-lock.yml', window='20s')
-    check('openwrt: lockout NOT CONFIRMED', 'NOT CONFIRMED' in t and os.path.exists('/tmp/fakeowrt/etc/config/locked'), t)
+    check('openwrt: lockout leaves restore unknown', 'UNKNOWN' in t and 'Restore unverified' in t and
+          os.path.exists('/tmp/fakeowrt/etc/config/locked'), t)
     time.sleep(max(0, 26 - (time.time() - t0)))
-    check('openwrt: the device put itself back', not os.path.exists('/tmp/fakeowrt/etc/config/locked'))
+    check('openwrt: the device put itself back', not os.path.exists('/tmp/fakeowrt/etc/config/locked') and
+          os.path.exists('/tmp/fakeowrt/tmp/reloaded'))
     t, e = tool('look', hosts='owrt', read='guard')
     check('openwrt: guard status shows the revert', 'reverted' in t and '(timeout)' in t, t)
     bad = """- hosts: owrt

@@ -32,6 +32,10 @@ rollback settings. Check cards identify the script, targets and execution accoun
 
 `plan` and `job` return a readable result and, on MCP `2025-06-18` or newer supported revisions, a structured
 summary. `jobId` identifies the saved job, `version` is the full fingerprint when available, and a completed plan
-includes `planId`. `status: done` means processing finished. Check `outcomes` for each host and `reason` when
+includes `planId`. An apply job includes `planId` only when the caller supplied a matching `plan_id`.
+Older apply records omit it. Compare it to the saved plan before attributing results to that plan.
+Even a failed job can carry the ID. It proves neither approval nor successful execution.
+
+`status: done` means processing finished. Check `outcomes` for each host and `reason` when
 the server reports a stop or failure. List requests to `job` return summaries under `jobs`. For `extend` and
 `revert`, `actionOutcomes` reports each host's response to that call.

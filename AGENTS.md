@@ -225,8 +225,10 @@ else in it changes), with `tool_timeout_sec = 120`; reconnect the MCP server to 
 (`AGENTS.md`) too. The default approval is a local dialog. With `ASM_CHAT_APPROVALS=1`, Codex shows each
 required Ansible Safe confirmation in chat, including T2, while Claude stays on local approval. A decision in
 the MCP form authorizes one operation. `--check` reports the installed copy. [In-chat approvals](docs/chat-approval.md)
-`--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` (a git repo: every file
-the agent writes is a commit), or in `ASM_PROJECT`; state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
+`--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` or in `ASM_PROJECT`. In a standalone project with its own
+`.git` directory, each changed playbook, check or one-off gets a separate commit. Resolve any local edits to that
+file first. If Git fails after the file changes, inspect its status and history before retrying. Other staged files
+stay staged. Projects inside a larger repo leave commits to you. Find state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
 
 Run `bash install.sh --app-only` between jobs to update an existing installation. It validates the staged copy,
 keeps the previous copy for rollback, and preserves the Python environment and client settings. Before starting

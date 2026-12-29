@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import os
 import re
+import select
+import signal
+import sys
+import tempfile
 import subprocess
 import threading
 import time
@@ -310,3 +314,45 @@ def check_passed(command, output):
         if not match or not 0 < int(match[1]) == int(match[2]) <= kind:
             return False
     return int(match[1]) == kind
+
+
+# Keep a session leader until the controller signals the entire group. Only the
+# supervisor inherits the status descriptor. The playbook cannot keep it open.
+_WRITER = """
+import os, subprocess, sys, time
+status = subprocess.call(sys.argv[2:])
+os.write(int(sys.argv[1]), str(status).encode())
+time.sleep(10)  # Keep the group addressable, even on macOS. Bound orphan lifetime.
+"""
+
+
+def run_writer(cmd, *, cwd, env, expires):
+    """Stop the local writer group before undo. Remote work may already have started."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as receipt, os.fdopen(writer, 'wb') as channel:
+            if time.monotonic() >= expires:
+                raise subprocess.TimeoutExpired(cmd, 0)
+            proc = subprocess.Popen([sys.executable, '-I', '-S', '-c', _WRITER, str(writer), *cmd],
+                                    cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    start_new_session=True, pass_fds=(writer,))
+            channel.close()
+            try:
+                remaining = max(0, expires - time.monotonic())
+                if not select.select([receipt], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(cmd, remaining)
+                status = os.read(reader, 16)
+            finally:
+                # The leader remains ours, even if a zombie, until the first wait.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError as exc:
+                    proc.kill()
+                    raise ConsoleError('writer group termination uncertain') from exc
+                finally:
+                    proc.wait(timeout=1)
+        if not status or time.monotonic() >= expires:
+            raise ConsoleError('writer receipt missing or late')
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(cmd, int(status), out.read().decode(), err.read().decode())

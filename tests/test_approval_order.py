@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,143 @@ import guarded_ssh
 
 
 class ApprovalOrderTest(unittest.TestCase):
+    def test_router_writer_stops_group_before_undo(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        cfg = self.server.cfg
+        cfg.playbook_bin = sys.executable
+        script = Path(cfg.project, "writer.py")
+        script.write_text("""import os, time
+if not os.fork():
+    open('started', 'w').close()
+    time.sleep(1.3)
+    open('late', 'w').close()
+else:
+    time.sleep(5)
+""")
+        session = Mock(state="safe", exited=False)
+        events = []
+        kill = os.killpg
+
+        def stop(group, sig):
+            kill(group, sig)
+            events.append("stop")
+
+        # Exercise the actual transition when the timer wins the race with writer cleanup.
+        revert = asm.routeros.SafeModeSession.revert
+        session.revert.side_effect = lambda: revert(session)
+        session._send.side_effect = lambda key: events.append("undo" if key == "\x04" else key)
+        self.server._save_job = Mock()
+        with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=test")), \
+                patch.object(asm, "ansible_env", return_value=os.environ.copy()), \
+                patch.object(asm.subprocess, "Popen", self.real_popen), patch.object(os, "killpg", stop):
+            self.server._run_routeros("test-job", str(script), "vars", ["web"], [], 1)
+        self.assertTrue(Path(cfg.project, "started").exists())
+        self.assertEqual(events, ["stop", "undo"])
+        session.revert.assert_called_once()
+        self.assertEqual(session.state, "reverted")
+        session.commit.assert_not_called()
+        self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], "unverified")
+        time.sleep(1.4)
+        self.assertFalse(Path(cfg.project, "late").exists())
+
+    def test_router_writer_closed_pipes(self):
+        script = """import os, time, sys
+if os.fork() == 0:
+    os.close(1)
+    os.close(2)
+    open('child' + sys.argv[1], 'w').close()
+    time.sleep(0.7)
+    open('late', 'w').close()
+else:
+    while not os.path.exists('child' + sys.argv[1]):
+        time.sleep(0.01)
+    sys.exit(int(sys.argv[1]))
+"""
+        with patch.object(asm.subprocess, "Popen", self.real_popen):
+            for code in (0, 1):
+                result = asm.routeros.run_writer([sys.executable, "-c", script, str(code)],
+                                                 cwd=self.server.cfg.project, env=os.environ.copy(),
+                                                 expires=time.monotonic() + 10)
+                self.assertEqual(result.returncode, code)
+        time.sleep(0.8)
+        self.assertFalse(Path(self.server.cfg.project, "late").exists())
+
+    def test_router_writer_cleanup_failure(self):
+        for denied in (False, True):
+            proc = Mock(returncode=None)
+            proc.wait.side_effect = asm.subprocess.TimeoutExpired("cleanup", 1)
+            with patch.object(asm.subprocess, "Popen", return_value=proc), \
+                    patch.object(os, "killpg", side_effect=PermissionError if denied else None), \
+                    self.assertRaises(asm.subprocess.TimeoutExpired):
+                asm.routeros.run_writer(["writer"], cwd=".", env={}, expires=time.monotonic() + 1)
+            proc.wait.assert_called_once_with(timeout=1)
+            self.assertEqual(proc.kill.called, denied)
+
+
+    def test_router_watchdog_during_writer_failure(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        self.server._save_job = Mock()
+        for stuck in (True, False):
+            session = Mock(state="safe", exited=False)
+            undone = threading.Event()
+
+            def undo():
+                session.state = "reverted"
+                undone.set()
+
+            def play(*args, **kwargs):
+                if stuck:
+                    events.append(undone.wait(3))
+                raise RecursionError()
+
+            events = []
+            session.revert.side_effect = undo
+            with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=test")), \
+                    patch.object(asm, "run_playbook", side_effect=play):
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 0.1)
+            self.assertEqual(events, [True] if stuck else [])
+            session.revert.assert_called_once()
+            session.commit.assert_not_called()
+            self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], "unverified")
+
+    def test_router_undo_when_watchdog_setup_fails(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        for reason in ("log", "start"):
+            session = Mock(state="safe", exited=False)
+            with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=test")), \
+                    patch.object(asm, "run_playbook") as run:
+                failure = patch.object(threading.Timer, "start", side_effect=RuntimeError())
+                if reason == "log":
+                    failure = patch.object(asm, "open", side_effect=OSError(), create=True)
+                def arm():
+                    failure.start()
+                    self.addCleanup(failure.stop)
+                session.open.side_effect = arm
+                with self.assertRaises((OSError, RuntimeError)):
+                    self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 5)
+                session.revert.assert_called_once()
+                run.assert_not_called()
+                failure.stop()
+
+    def test_router_writer_deadline(self):
+        with patch.object(asm.subprocess, "Popen", self.real_popen):
+            def run(seconds):
+                return asm.routeros.run_writer([sys.executable, "-c", "print(42)"], cwd=self.server.cfg.project,
+                                               env=os.environ.copy(), expires=time.monotonic() + seconds)
+            self.assertEqual(run(10).stdout, "42\n")
+            with self.assertRaises(asm.subprocess.TimeoutExpired):
+                run(-1)
+            empty = "import os, sys, time; os.close(int(sys.argv[1])); time.sleep(10)"
+            with patch.object(asm.routeros, "_WRITER", empty), self.assertRaisesRegex(
+                    asm.routeros.ConsoleError, "receipt missing"):
+                run(10)
+
     def test_router_check_contract(self):
         self.inventory["web"]["asm_kind"] = "routeros"
         scope = self.server._approval_scope

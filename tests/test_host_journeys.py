@@ -57,6 +57,7 @@ class HostJourneys(unittest.TestCase):
         self.assertEqual(scratch.parent.parent, self.root / "tmp")
         address = cmd[-2].split("@")[1]
         port = cmd[cmd.index("-p") + 1]
+        address = getattr(self, "reported_address", address)
         tag = address if port == "22" else f"[{address}]:{port}"
         if self.pin:
             scratch.write_text(f"{tag} ssh-ed25519 {self.pin}\n")
@@ -66,6 +67,25 @@ class HostJourneys(unittest.TestCase):
         args = dict(action="add", name=name, address=f"{name}.example.test",
                     look_user="reader", change_user="operator")
         return self.hosts({**args, **kwargs})
+
+    def test_case_insensitive_route_identity(self):
+        self.reported_address = "web.example.test"
+        self.ssh.return_value = (0, "allowlist=installed")
+        self.banner = "SUDO-OK"
+        self.play.return_value = (None, "offline", 1)
+        for label in ("first", "second"):
+            self.pin = label
+            self.add(address="WEB.example.test")
+        self.assertEqual(self.pins.read_text().split(), ["web.example.test", "ssh-ed25519", "second"])
+        locks = asm.HostLocks.__new__(asm.HostLocks)
+        locks.cfg = self.cfg
+        self.assertEqual(locks._pinned_keys({"ansible_host": "WEB.example.test"}), ["ssh-ed25519 second"])
+        self.assertIn("installed", self.hosts(dict(action="setup", name="web")))
+        self.reported_address = "other.example.test"
+        self.ask.reset_mock()
+        with self.assertRaisesRegex(asm.ToolError, "requested route"):
+            self.add()
+        self.ask.assert_not_called()
 
     def test_missing_route_pins_stop_before_contact(self):
         self.ssh.return_value = (0, "")

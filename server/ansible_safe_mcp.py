@@ -1985,7 +1985,7 @@ class HostLocks:
     @staticmethod
     def _host_tag(address, port):
         """The known_hosts spelling of an address:port, including IPv6 brackets."""
-        bare = address
+        bare = address.lower()
         if port == 22:
             return [bare, '[%s]:22' % bare] if ':' in bare else [bare]
         return ['[%s]:%d' % (bare, port)]
@@ -2010,7 +2010,7 @@ class HostLocks:
                     fields = line.split()
                     if len(fields) < 3 or fields[0].startswith('@'):
                         continue
-                    if tags.intersection(fields[0].split(',')):
+                    if tags.intersection(fields[0].lower().split(',')):
                         keys.append(fields[1] + ' ' + fields[2])
         except OSError:
             return []
@@ -2159,10 +2159,10 @@ def split_host_pins(cfg, address, port):
     with open(cfg.known_hosts) as f:
         for line in f:
             fields = line.split()
-            if fields and tags.intersection(fields[0].split(',')):
-                selected = [tag for tag in fields[0].split(',') if tag in tags]
+            if fields and tags.intersection(fields[0].lower().split(',')):
+                selected = [tag for tag in fields[0].split(',') if tag.lower() in tags]
                 pins.append(line.replace(fields[0], ','.join(selected), 1))
-                remaining = [tag for tag in fields[0].split(',') if tag not in tags]
+                remaining = [tag for tag in fields[0].split(',') if tag.lower() not in tags]
                 if remaining:
                     kept.append(line.replace(fields[0], ','.join(remaining), 1))
             else:
@@ -2412,7 +2412,13 @@ class Server:
             raise ToolError('could not reach %s as %s: %s' % (address, look_u, (p.stderr.strip() or 'no answer')[-400:]))
         with open(kh) as f:
             new_keys = f.read()
-        fp = subprocess.run(['ssh-keygen', '-lf', '-'], input=new_keys, capture_output=True, text=True).stdout.strip()
+        labels = HostLocks._host_tag(address, port)
+        if not new_keys.strip() or any(len(row.split()) < 3 or row.split()[0].lower() not in labels
+                                       for row in new_keys.splitlines()):
+            shutil.rmtree(d, ignore_errors=True)
+            raise ToolError('first-contact key does not match the requested route')
+        result = subprocess.run(['ssh-keygen', '-lf', '-'], input=new_keys, capture_output=True, text=True)
+        fp = result.stdout.strip() if result.returncode == 0 else ''
         if not fp:
             shutil.rmtree(d, ignore_errors=True)
             raise ToolError('no valid SSH key fingerprint to display for approval')

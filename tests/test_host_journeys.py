@@ -52,6 +52,7 @@ class HostJourneys(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, f"256 {self.fingerprint} fixture (ED25519)", "")
         self.assertEqual(cmd[0], "ssh")
         self.assertIn("StrictHostKeyChecking=accept-new", cmd)
+        self.assertIn("HashKnownHosts=no", cmd)
         scratch = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("UserKnownHostsFile=")))
         self.assertEqual(scratch.parent.parent, self.root / "tmp")
         address = cmd[-2].split("@")[1]

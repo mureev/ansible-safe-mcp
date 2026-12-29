@@ -2381,7 +2381,7 @@ class Server:
         d = scratch(self.cfg, 'add')
         kh = os.path.join(d, 'known_hosts')
         cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + kh,
-               '-o', 'ConnectTimeout=15', '-p', str(port)]
+               '-o', 'ConnectTimeout=15', '-o', 'HashKnownHosts=no', '-p', str(port)]
         if proxy:
             via_file = os.path.join(d, 'via')
             with open(via_file, 'x') as f:

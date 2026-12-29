@@ -4,6 +4,9 @@
 """Action plugin for mureev.confirmed.confirm: fresh connection, checks, then keep the change."""
 from __future__ import annotations
 
+import json
+import os
+
 from ansible.errors import AnsibleConnectionFailure, AnsibleError
 from ansible.plugins.action import ActionBase
 
@@ -12,7 +15,7 @@ DEFAULT_DIR = '/var/lib/ansible-confirmed'
 
 class ActionModule(ActionBase):
     TRANSFERS_FILES = False
-    _VALID_ARGS = frozenset(('id', 'checks', 'revert_on_failure', 'fresh_connection', 'state_dir'))
+    _VALID_ARGS = frozenset(('id', 'checks', 'revert_on_failure', 'fresh_connection', 'state_dir', 'require_observer'))
 
     def _module(self, name, args, task_vars):
         return self._execute_module(module_name=name, module_args=args, task_vars=task_vars)
@@ -57,6 +60,10 @@ class ActionModule(ActionBase):
         if st.get('state') != 'armed':
             last = st.get('last', '')
             if want and last.startswith('confirmed ') and (' %s ' % want) in last + ' ':
+                if args.get('require_observer'):
+                    result.update(failed=True, confirmed=False, state='confirmed', id=want,
+                                  msg='host already confirmed without a fresh observer result')
+                    return result
                 result.update(changed=False, state='confirmed', id=want, last=last, msg='already confirmed')
                 return result
             result.update(failed=True, state=st.get('state'), last=last,
@@ -101,18 +108,39 @@ class ActionModule(ActionBase):
                 failed.append(c)
         result['checks'] = results
 
+        if not failed and args.get('require_observer'):
+            from ansible_collections.mureev.confirmed.plugins.module_utils import observer
+            try:
+                endpoint, scope = json.loads(os.environ['ASM_OBSERVATION'])
+                ok = (scope['plan'] and scope['job'] == want and scope['host'] == task_vars['inventory_hostname']
+                      and observer.request(endpoint, scope, 'verify'))
+            except (KeyError, TypeError, ValueError):
+                ok = False
+            results.append({'check': 'independent observer', 'ok': ok, 'detail': 'passed' if ok else 'refused'})
+            if ok:
+                result['observer_plan'] = scope['plan']
+            else:
+                failed.append('independent observer')
+
         if failed:
             if args.get('revert_on_failure', True):
                 r = self._module('mureev.confirmed.revert',
                                  {'id': st.get('id'), 'why': 'check failed: %s' % failed[0], 'state_dir': sd},
                                  task_vars)
-                if r.get('state') == 'reverted':
+                reverted = r.get('state') == 'reverted'
+                if args.get('require_observer'):
+                    reverted = bool(reverted and want and r.get('id') == want and not r.get('failed')
+                                    and not r.get('unreachable') and not r.get('skipped')
+                                    and not r.get('confirmed') and r.get('reverted', True) is True)
+                    if reverted:
+                        result['id'] = want
+                if reverted:
                     outcome = 'reverted now'
                 elif r.get('state') == 'revert-failed':
                     outcome = 'needs a restore retry, snapshot retained'
                 else:
                     outcome = 'rollback outcome could not be verified (%s)' % r.get('msg', '')
-                result.update(failed=True, confirmed=False, reverted=r.get('state') == 'reverted',
+                result.update(failed=True, confirmed=False, reverted=reverted,
                               state=r.get('state'),
                               msg='NOT CONFIRMED: check %s failed; change %s %s.' % (', '.join(failed), st.get('id'),
                                                                                      outcome))
@@ -123,6 +151,13 @@ class ActionModule(ActionBase):
             return result
 
         r = self._module('mureev.confirmed.confirm', {'id': st.get('id'), 'state_dir': sd}, task_vars)
+        if args.get('require_observer') and r.get('state') == 'confirmed' and (
+                r.get('failed') or r.get('unreachable') or r.get('skipped')
+                or r.get('reverted') or r.get('confirmed', True) is not True
+                or not want or r.get('id') != want):
+            result.update(failed=True, confirmed=False, state='confirmed',
+                          msg='host reported confirmation without a matching receipt')
+            return result
         if r.get('failed') or r.get('state') != 'confirmed':
             result.update(failed=True, confirmed=False, msg='NOT CONFIRMED: %s' %
                           (r.get('msg') or 'the host did not confirm the armed job'))

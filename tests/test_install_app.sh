@@ -58,13 +58,15 @@ sed -n '/^edit_cfg() /,/^# OpenAI Codex/{ /^# OpenAI Codex/d; p; }' "$here/insta
 (
   unset ASM_PHONE_APPROVALS ASM_CHAT_APPROVALS
   CFG="$fixture/claude.json" NAME=ansible-safe APP="$fixture/target/app" VENV="$fixture/runtime" PROJECT=/fixture
-  printf '%s\n' '{"mcpServers":{"ansible-safe":{"env":{"ASM_PHONE_APPROVALS":"1","ASM_CHAT_APPROVALS":"1"}},"fixture":{"command":"unchanged"}}}' > "$CFG"
+  printf '%s\n' '{"mcpServers":{"ansible-safe":{"env":{"ASM_OBSERVER_SOCKET":"/fixture/socket","ASM_ROLLBACK_ORDERS":"[]","ASM_PHONE_APPROVALS":"1","ASM_CHAT_APPROVALS":"1"}},"fixture":{"command":"unchanged"}}}' > "$CFG"
   source "$fixture/claude.sh"
   ASM_CHAT_APPROVALS=1 edit_cfg set >/dev/null
   python3 - "$CFG" <<'PY'
 import json, sys
 
 current = json.load(open(sys.argv[1]))["mcpServers"]
+assert current["ansible-safe"]["env"]["ASM_OBSERVER_SOCKET"] == "/fixture/socket"
+assert current["ansible-safe"]["env"]["ASM_ROLLBACK_ORDERS"] == "[]"
 assert current["fixture"] == {"command": "unchanged"}
 assert "ASM_CHAT_APPROVALS" not in current["ansible-safe"]["env"]
 assert "ASM_PHONE_APPROVALS" not in current["ansible-safe"]["env"]

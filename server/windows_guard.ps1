@@ -178,8 +178,8 @@ switch ($Action) {
         $_.TaskPath -eq $TaskPath -and $_.TaskName -eq $TaskName
       }
       if ($remaining) { 'error=committed but timer cleanup incomplete'; exit 5 }
-      if (Test-Path -LiteralPath $Snap) { Remove-Item -LiteralPath $Snap -Recurse -Force }
       Log "confirmed $cur"; Note ("confirmed " + (Stamp) + " $cur ")
+      if (Test-Path -LiteralPath $Snap) { Remove-Item -LiteralPath $Snap -Recurse -Force }
       Remove-Item -LiteralPath $Committed -Force
       if ($cleanup) { 'state=already-committed'; "id=$cur"; Last; exit 0 }
       'state=confirmed'; "id=$cur"; Last
@@ -232,9 +232,15 @@ switch ($Action) {
         Note ("revert-failed " + (Stamp) + " $cur ($Why): snapshot kept in $Snap ")
         'state=revert-failed'; "id=$cur"; Last; exit 7
       }
-      Remove-Item -LiteralPath $Snap -Recurse -Force
+      if ($Why -eq 'timeout') {
+        # The writer may outlive the timer. Block another arm until an operator verifies it stopped.
+        Log "timeout restore $cur, snapshot retained"
+        Note ("retry-required " + (Stamp) + " $cur ")
+        'state=retry-required'; "id=$cur"; Last; exit 7
+      }
       Log "reverted $cur ($Why)"; Note ("reverted " + (Stamp) + " $cur ($Why) ")
       Remove-Item -LiteralPath $Reverting -Force
+      Remove-Item -LiteralPath $Snap -Recurse -Force
       'state=reverted'; "id=$cur"; Last
     } finally {
       if ($held) { [void]$Lock.ReleaseMutex() }

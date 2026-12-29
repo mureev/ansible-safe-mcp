@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,7 +50,9 @@ class Bridge:
                     break
                 buf += chunk
             self.request = json.loads(buf.decode("utf-8"))
-            if self.reply is not None:
+            if callable(self.reply):
+                self.reply(conn)
+            elif self.reply is not None:
                 conn.sendall((json.dumps(self.reply) + "\n").encode("utf-8"))
             conn.close()
         except Exception as exc:  # noqa: BLE001 - the test reports it
@@ -65,12 +68,12 @@ class ApproverTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_script(self, payload, sock=None):
+    def run_script(self, payload, sock=None, wait="5"):
         env = dict(os.environ)
         env.update({
             "DSH_HOME": self.home,
             "ASM_DSH_APPROVAL_SOCK": sock or self.sock,
-            "ASM_DSH_APPROVAL_WAIT": "5",
+            "ASM_DSH_APPROVAL_WAIT": wait,
         })
         return subprocess.run(
             [sys.executable, "-I", "-B", SCRIPT],
@@ -130,7 +133,38 @@ class ApproverTest(unittest.TestCase):
         log = os.path.join(self.home, "ansible-safe-approver.log")
         self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), 0o600)
         with open(log) as handle:
-            self.assertIn("approve 'Run it?'", handle.read())
+            logged = handle.read()
+            self.assertIn(" approve", logged)
+            self.assertNotIn("Run it?", logged)
+            self.assertNotIn("details", logged)
+
+    def test_only_one_complete_approval_is_valid(self):
+        valid = b'{"decision":"approve","outcome":"allowed-once"}'
+        for i, frame in enumerate((valid, valid + b"\n" + valid + b"\n", b'{"decision":"approve"}\n',
+                                   b'{"decision":"approve","outcome":"cancelled"}\n',
+                                   b'{"decision":"deny","decision":"approve","outcome":"allowed-once"}\n',
+                                   valid + b" " * 4096 + b"\n")):
+            sock = os.path.join(self.home, f"{i}.sock")
+            with Bridge(sock, lambda conn: conn.sendall(frame)):
+                result = self.run_script('{"title":"test","text":"details"}', sock)
+            self.assertEqual(result.returncode, 2)
+
+    def test_slow_reply_cannot_restart_deadline(self):
+        def slow(conn):
+            for _ in range(5):
+                conn.sendall(b" ")
+                time.sleep(.08)
+            conn.sendall(b'{"decision":"approve","outcome":"allowed-once"}\n')
+        with Bridge(self.sock, slow):
+            result = self.run_script('{"title":"test","text":"details"}', wait="0.25")
+        self.assertEqual(result.returncode, 2)
+
+    def test_no_bridge_diagnostics_in_trace(self):
+        with Bridge(self.sock, {"decision": "deny", "why": "SYNTHETIC_REPLY"}):
+            result = self.run_script('{"title":"SYNTHETIC_TITLE","text":"test"}')
+        self.assertEqual(result.returncode, 2)
+        with open(os.path.join(self.home, "ansible-safe-approver.log")) as handle:
+            self.assertNotIn("SYNTHETIC", handle.read() + result.stderr)
 
 
 if __name__ == "__main__":

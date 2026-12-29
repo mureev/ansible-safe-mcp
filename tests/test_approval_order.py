@@ -20,6 +20,28 @@ import guarded_ssh
 
 
 class ApprovalOrderTest(unittest.TestCase):
+    def test_router_check_contract(self):
+        self.inventory["web"]["asm_kind"] = "routeros"
+        scope = self.server._approval_scope
+        ping = "/ping example count=3"
+        for check in ("ssh", "ping", ":put true", ping):
+            scope({"checks": [check]}, "test.yml", ["web"])
+        for check in (":put true; :delay 1s", "/ping example", ping + " count=1", "/ping example count=0", "/ip address print"):
+            with self.subTest(check=check), self.assertRaisesRegex(asm.ToolError, "RouterOS checks"):
+                scope({"checks": [check]}, "test.yml", ["web"])
+        passed = asm.routeros.check_passed
+        self.assertTrue(passed(":put true", "true\r\n"))
+        for output in ("false", "true\nfalse", "0", ""):
+            self.assertFalse(passed(":put false", output))
+        short = "sent=1 received=1 packet-loss=0%"
+        full = "sent=3 received=3 packet-loss=0% min-rtt=1ms"
+        self.assertTrue(passed(ping, short + "\n" + full))
+        self.assertTrue(passed(ping, full + "\n  avg-rtt=2ms max-rtt=3ms"))
+        self.assertFalse(passed(ping, full + " received=0"))
+        self.assertFalse(passed(ping, full + " min-rtt=2ms"))
+        for output in (short, full + "\nsent=3", "", "sent=2 received=1 packet-loss=50%\n" + full):
+            self.assertFalse(passed(ping, output))
+
     def context(self, manager):
         value = manager.__enter__()
         self.addCleanup(manager.__exit__, None, None, None)

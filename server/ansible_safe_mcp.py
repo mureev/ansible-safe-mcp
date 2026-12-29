@@ -11,7 +11,7 @@ Needs Python 3.10+ with ansible-core 2.17+ (and PyYAML, which ansible-core bring
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 import difflib
 import errno
@@ -2051,6 +2051,54 @@ class HostLocks:
             except OSError:
                 pass
         self.fds = []
+
+
+OPENWRT_BACKUP = """umask 077
+d=$(mktemp -d /tmp/asm-backup.XXXXXXXX) || exit 1
+archive="$d/sysupgrade.tar.gz"
+trap 'rm -f "$archive" && rmdir "$d" || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
+sysupgrade -b "$archive" >/dev/null 2>&1 && cat "$archive"
+"""
+
+
+@contextmanager
+def backup_directory(name, parent=None, *, create=False):
+    """Keep the parent pinned while opening a private directory without following links."""
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            # Concurrent runs can share the root and host directories.
+            if not stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                raise
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        os.fchmod(fd, 0o700)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def save_backup(root, host, stamp, files):
+    with backup_directory(root, create=True) as base, backup_directory(host, base, create=True) as parent:
+        try:
+            os.mkdir(stamp, 0o700, dir_fd=parent)
+        except FileExistsError:
+            stamp += '-' + secrets.token_hex(8)
+            os.mkdir(stamp, 0o700, dir_fd=parent)
+        with ExitStack() as cleanup:
+            cleanup.callback(os.rmdir, stamp, dir_fd=parent)
+            with backup_directory(stamp, parent) as directory, ExitStack() as partial:
+                for name, data, _ in files:
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                    partial.callback(os.unlink, name, dir_fd=directory)
+                    with os.fdopen(fd, 'wb') as f:
+                        os.fchmod(fd, 0o600)
+                        f.write(data)
+                partial.pop_all()
+            cleanup.pop_all()
+    return os.path.join(root, host, stamp)
 
 
 class Server:
@@ -4488,8 +4536,6 @@ class Server:
             raise ToolError('paths=[...] is needed for %s (Linux, macOS and Windows hosts back up the paths you '
                             'list; routers back up their whole config)' % ', '.join(need))
         root = os.path.join(self.cfg.state, 'backups')
-        os.makedirs(root, mode=0o700, exist_ok=True)
-        os.chmod(root, 0o700)
         stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + ('-' + label if label else '')
         kh = self.cfg.known_hosts
         q = shlex.quote
@@ -4506,10 +4552,7 @@ class Server:
                 else:
                     errors.append('/export terse failed: %s' % txt.strip()[-300:])
             elif kind == 'openwrt':
-                tmp = '/tmp/asm-backup.tar.gz'
-                rc, data, err = routeros.ssh_exec_bytes(
-                    hv, cu, kh, 'sysupgrade -b %s >/dev/null 2>&1 && cat %s; rc=$?; rm -f %s; exit $rc' % (tmp, tmp, tmp),
-                    key=ck)
+                rc, data, err = routeros.ssh_exec_bytes(hv, cu, kh, OPENWRT_BACKUP, key=ck)
                 if rc == 0 and data:
                     files.append(('sysupgrade.tar.gz', data, False))
                 else:
@@ -4566,16 +4609,9 @@ try {
                 errors.append('no backup for kind %s' % kind)
             lines = ['== %s' % h]
             if files:
-                d = os.path.join(root, h, stamp)
-                os.makedirs(d, mode=0o700, exist_ok=True)
-                for x in (os.path.join(root, h), d):
-                    os.chmod(x, 0o700)
+                d = save_backup(root, h, stamp, files)
                 for name, data, text in files:
                     fp = os.path.join(d, name)
-                    fd = os.open(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, 'wb') as f:
-                        f.write(data)
-                    os.chmod(fp, 0o600)
                     digest = hashlib.sha256(data).hexdigest()
                     extra = ', %d lines' % data.decode('utf-8', 'replace').count('\n') if text else ''
                     lines.append('saved %s (%d bytes%s, sha256 %s)' % (fp, len(data), extra, digest[:16]))

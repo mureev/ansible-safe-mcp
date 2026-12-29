@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- OpenWrt keeps the snapshot and blocks new changes if configuration reload fails during
+  rollback. Finish any pending guard before upgrading. An administrator must inspect
+  the guard status and preserve the recovery files in /tmp/asm-guard before reboot.
+  Confirm the files, reload configuration and verify the service independently before
+  clearing that recovery state. A repeated cancel or revert without an armed change
+  now fails. The guard cannot identify stale requests after a new change starts.
+
 - Check whether Claude Desktop is open in the installing account only. Another user can keep working during installation.
 
 ## 0.5.5 — 2026-12-12

@@ -42,7 +42,10 @@ else:
             kill(group, sig)
             events.append("stop")
 
-        session.revert.side_effect = lambda: events.append("undo")
+        # Exercise the actual transition when the timer wins the race with writer cleanup.
+        revert = asm.routeros.SafeModeSession.revert
+        session.revert.side_effect = lambda: revert(session)
+        session._send.side_effect = lambda key: events.append("undo" if key == "\x04" else key)
         self.server._save_job = Mock()
         with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
                 patch.object(asm.routeros, "ssh_base", return_value=[]), \
@@ -52,6 +55,8 @@ else:
             self.server._run_routeros("test-job", str(script), "vars", ["web"], [], 1)
         self.assertTrue(Path(cfg.project, "started").exists())
         self.assertEqual(events, ["stop", "undo"])
+        session.revert.assert_called_once()
+        self.assertEqual(session.state, "reverted")
         session.commit.assert_not_called()
         self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], "unverified")
         time.sleep(1.4)

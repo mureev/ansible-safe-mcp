@@ -162,7 +162,7 @@ class SafeModeSession:
         return t[t.rfind('\n') + 1:]
 
     def _wait(self, test, timeout, what):
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         with self.cond:
             start = len(self.buf)
             while True:
@@ -171,7 +171,7 @@ class SafeModeSession:
                     return v
                 if self.exited:
                     raise ConsoleError('the console session ended (exit %s): %s' % (self.exit_code, self.tail()))
-                left = end - time.time()
+                left = end - time.monotonic()
                 if left <= 0:
                     raise ConsoleError('timed out after %ds waiting for %s; console said: %s' % (timeout, what,
                                                                                                self.tail()))
@@ -223,29 +223,34 @@ class SafeModeSession:
             self.kill()
             raise
 
-    def probe(self):
+    def probe(self, timeout=10):
         """Still in Safe Mode? (It leaves by itself past 100 actions, without undoing anything.)"""
-        if self.exited:
-            return False
-        self._send('\r')
-        last = self._wait(lambda fresh, l: l if PROMPT.search(l) and fresh else None, 10, 'the prompt')
-        return PROMPT.search(last).group(1) == '<SAFE>'
+        with self.cond:
+            if self.exited:
+                return False
+            self._send('\r')
+            last = self._wait(lambda fresh, l: l if PROMPT.search(fresh) else None, timeout, 'the prompt')
+            return PROMPT.search(last).group(1) == '<SAFE>'
 
-    def commit(self):
-        """Keep: Ctrl+X leaves Safe Mode; /quit logs out and keeps changes even if Ctrl+X was missed."""
-        if self.exited or self.state != 'safe':
-            raise ConsoleError('the Safe Mode session is %s; nothing to confirm' % self.state)
-        self._send('\x18')
-        released = True
-        try:
-            self._wait(lambda fresh, l: (PROMPT.search(l) and PROMPT.search(l).group(1) == '>') and l, 15,
-                       'Safe Mode to be released')
-        except ConsoleError:
-            released = False
-        self.state = 'committed'
+    def commit(self, expires):
+        """Never send /quit while release is uncertain: it can keep changes on its own."""
+        with self.cond:
+            if self.exited or self.state != 'safe' or time.monotonic() >= expires:
+                raise ConsoleError('Safe Mode no longer available for confirmation')
+            self._send('\x18')
+            try:
+                self._wait(lambda fresh, last: (m := PROMPT.search(fresh)) and m.group(1) == '>',
+                           min(15, expires - time.monotonic()), 'Safe Mode to be released')
+            except ConsoleError:
+                self.state = 'unverified'
+            else:
+                self.state = 'committed'
+        if self.state != 'committed':
+            self.kill()
+            return False
         self._send('/quit\r')
         self._settle(10)
-        return released
+        return True
 
     def revert(self):
         """Undo: Ctrl+D logs out and undoes; if that doesn't end the session, cutting it does the same."""
@@ -260,8 +265,8 @@ class SafeModeSession:
         return self
 
     def _settle(self, secs):
-        end = time.time() + secs
-        while not self.exited and time.time() < end:
+        end = time.monotonic() + secs
+        while not self.exited and time.monotonic() < end:
             time.sleep(0.2)
         if not self.exited:
             self.kill()

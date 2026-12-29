@@ -224,6 +224,131 @@ else:
         self.launch = self.context(patch.object(asm.subprocess, "Popen", side_effect=self.start))
         self.context(patch.object(asm, "ansible_env", return_value={}))
 
+    def test_router_release_requires_fresh_prompt(self):
+        for prompt, released in (("", False), ("[user@device] <SAFE>", False), ("[user@device] >", True)):
+            session = asm.routeros.SafeModeSession([])
+            session.state = "safe"
+            session.buf = "[user@device] >"
+            session._send, session._settle, session.kill = Mock(), Mock(), Mock()
+
+            def wait(test, timeout, what):
+                if not test(prompt, session.buf):
+                    raise asm.routeros.ConsoleError("timeout")
+
+            with self.subTest(prompt=prompt), patch.object(session, "_wait", side_effect=wait):
+                self.assertEqual(session.commit(asm.time.monotonic() + 60), released)
+                self.assertEqual([c.args[0] for c in session._send.call_args_list],
+                                 ["\x18", "/quit\r"] if released else ["\x18"])
+                self.assertEqual(session.kill.called, not released)
+
+    def test_router_only_one_console_decision_across_deadline(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        for slow in ("commit", "check", "probe", "probe-error", "empty-login", "loss", "missing"):
+            session = Mock(state="safe", exited=False, concurrent=False)
+            undone = threading.Event()
+
+            def probe(timeout):
+                if slow == "probe-error":
+                    raise TimeoutError()
+                if slow == "probe" and undone.wait(0.5):
+                    session.concurrent = True
+                return True
+            session.probe.side_effect = probe
+
+            def undo():
+                session.state = "reverted"
+                undone.set()
+            def commit(expires):
+                if slow == "commit":
+                    self.assertFalse(undone.wait(0.5))
+                return True
+            def command(*args, **kwargs):
+                if args[3].startswith("/ping"):
+                    return True, {"loss": "sent=1 received=0 packet-loss=100%", "missing": ""}.get(
+                        slow, "sent=1 received=1 packet-loss=0%")
+                if args[3] == "/system identity print" and slow == "empty-login":
+                    return True, ""
+                if args[3] == "/system identity print" and slow == "check":
+                    self.assertTrue(undone.wait(2))
+                return True, "name: example" if args[3] == "/system identity print" else "/system identity set name=fixture"
+            session.revert.side_effect = undo
+            session.commit.side_effect = commit
+            self.server._save_job = Mock()
+            with self.subTest(slow=slow), patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", side_effect=command), \
+                    patch.object(asm, "run_playbook", return_value=({"tasks": [
+                        {"action": "raw", "hosts": {"web": {"status": "ok", "rc": 0}}}]}, "", 0)):
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], ["/ping example count=1"], 0.3)
+                outcome = self.server._save_job.call_args.args[0]["results"]["web"]["outcome"]
+                self.assertFalse(session.concurrent)
+                self.assertEqual(outcome, "reverted-now" if slow in ("empty-login", "loss", "missing") else "unverified")
+                self.assertEqual(session.commit.call_count, int(slow == "commit"))
+                self.assertEqual(session.revert.call_count, int(slow != "commit"))
+
+    def test_router_evidence_before_and_after_safe_mode(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        baseline = (True, "/system identity set name=fixture")
+        drift = (True, "/system identity set name=other")
+        unavailable = (False, "timeout")
+        partial = (True, baseline[1] + "\n#error exporting /ip (timeout)")
+        done = {"tasks": [{"action": "ansible.builtin.raw", "hosts": {"web": {
+            "status": "changed", "items": [{"skipped": True}, {"rc": 0}]}}}]}
+        ignored = {"tasks": done["tasks"] + [{"action": "raw", "hosts": {"web": {"status": "ignored"}}}]}
+        error = {"tasks": [{"action": "community.routeros.command", "hosts": {
+            "web": {"status": "ok", "stdout": ["ok", "failure: invalid command"]}}}]}
+        hidden = [{"tasks": [{"action": "raw", "hosts": {"web": dict(status="changed", rc=0, **fields)}}]}
+                  for fields in ({"msg": "failure: denied"}, {"msg": "failure: denied", "items": [{"rc": 0}]},
+                                 {"items": [{"rc": 0, "msg": "failure: denied"}]}, {"no_log": True}, {"items": [{"skipped": True}]}, {"items": [{"no_log": True}]}, {"items": []},
+                                 {"stdout": "x" * 6000 + "\n[... 24 more characters]"})]
+        hidden.extend({"tasks": [{"action": action, "hosts": {"web": {"status": "ok", **fields}}}]}
+                      for action, fields in (("raw", {}), ("community.routeros.command", {"msg": "failure: denied"}),
+                                             ("community.routeros.command", {"stdout": ["ok"], "msg": "failure: denied"})))
+        for before, doc, rc, released, final, outcome in (
+                *((baseline, opaque, 0, True, baseline, "reverted-now") for opaque in hidden),
+                (baseline, ignored, 0, True, baseline, "reverted-now"),
+                (baseline, error, 0, True, baseline, "reverted-now"),
+                (unavailable, done, 0, True, baseline, "not-armed"),
+                (partial, done, 0, True, baseline, "not-armed"),
+                (baseline, done, 0, True, partial, "unverified"),
+                (baseline, done, 2, True, partial, "unverified"),
+                ((True, "# metadata only"), done, 0, True, baseline, "not-armed"),
+                (baseline, done, 2, True, baseline, "reverted-now"),
+                (baseline, {"tasks": []}, 0, True, drift, "unverified"),
+                (baseline, done, 2, True, unavailable, "unverified"),
+                (baseline, done, 0, False, drift, "unverified"),
+                (baseline, done, 0, True, unavailable, "unverified"),
+                (baseline, done, 0, True, drift, "confirmed")):
+            session = Mock(state="safe", exited=False)
+            session.probe.return_value = True
+            session.commit.return_value = released
+            self.server._save_job = Mock()
+            with self.subTest(outcome=outcome, rc=rc), patch.object(asm.time, "sleep"), \
+                    patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", side_effect=[before] + [final] * 8
+                                 if rc or doc is not done else [before, (True, "name: example"), final]) as ssh, \
+                    patch.object(asm, "run_playbook", return_value=(doc, "", rc)) as play:
+                self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 60)
+                job = self.server._save_job.call_args.args[0]
+                job.update(id="test-job", playbook="test.yml", targets=["web"], window=60, kind="routeros")
+                self.assertEqual(asm.job_summary(job)["outcomes"]["web"], outcome)
+                report = self.server._job_text(job)
+                if outcome == "unverified":
+                    self.assertNotIn("CONFIRMED", report)
+                    self.assertNotIn("REVERTED", report)
+                    self.assertNotIn("undone", report)
+                if outcome == "reverted-now":
+                    self.assertIn("runtime unverified", report)
+                    self.assertNotIn("restored the rollback snapshot", report)
+                if outcome == "not-armed":
+                    play.assert_not_called()
+                    session.open.assert_not_called()
+                if rc or doc is not done:
+                    self.assertNotIn("/system identity print", [call.args[3] for call in ssh.call_args_list])
+                    session.commit.assert_not_called()
+                    session.revert.assert_called_once()
+
     def approve(self, *args):
         self.assertTrue(self.ready.is_set())
         self.assertIn("Publish a config", args[-1])

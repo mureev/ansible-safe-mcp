@@ -1048,6 +1048,9 @@ class ApprovalOrderTest(unittest.TestCase):
                 self.assertEqual(request.call_count, int(candidate == scope))
             self.assertEqual(results["web"]["outcome"], "unverified")
             self.assertFalse(asm.confirmed_targets(["web"], results))
+            audit = asm.Audit(self.server.cfg)
+            audit.finish("01011234abcd", results)
+            self.assertIn("job unverified 01011234abcd", audit.tail(1)[0])
 
     def test_tag_filters_cannot_exclude_the_rollback_guard(self):
         path = Path(self.server.cfg.project, "test.yml")
@@ -1077,6 +1080,25 @@ class ApprovalOrderTest(unittest.TestCase):
                 findings = asm.lint.lint_yaml_text(task % value, "playbooks/job.yml", fenced=True)
                 self.assertTrue(any("positive poll interval" in item["rule"] for item in findings))
         self.assertEqual(asm.lint.lint_yaml_text(task % "5", "playbooks/job.yml", fenced=True), [])
+
+    def test_guard_read_survives_corrupt_audit_or_late_write_failure(self):
+        server = self.server
+        server.audit = asm.Audit(server.cfg)
+        server._look_ansible = Mock(return_value={"web": "fixture guard armed"})
+        server._resolve = Mock(return_value=["web"])
+        path = Path(server.audit.path)
+        path.write_text("invalid")
+        for failure in (False, True):
+            with self.subTest(io=failure):
+                if failure:
+                    path.unlink()
+                    server.audit.write = Mock(side_effect=OSError("private-fixture"))
+                reply = server.t_look({"hosts": "web", "read": "guard"})
+                self.assertIn(server.audit_warning, reply)
+                self.assertIn("fixture guard armed", reply)
+                self.assertNotIn("private-fixture", reply)
+                if not failure:
+                    self.assertEqual(path.read_text(), "invalid")
 
     def test_audit_projects_only_bounded_fields_on_disk_and_in_status(self):
         log = asm.Audit(self.server.cfg)
@@ -1164,6 +1186,14 @@ class ApprovalOrderTest(unittest.TestCase):
         self.assertIn("CONFIRMED:", reply)
         self.assertIn(server.audit_warning, reply)
         self.assertNotIn("private-fixture", reply)
+
+        server._load_job.return_value = saved
+        server._job_history = Mock(return_value=[saved])
+        self.assertTrue(server.t_job({"id": job["id"]}).structured["auditFailed"])
+        listing = server.t_job({"action": "list"})
+        self.assertIn("audit failed", listing)
+        self.assertTrue(listing.structured["jobs"][0]["auditFailed"])
+        self.assertIn("auditFailed", asm.JOB_SUMMARY_SCHEMA["properties"])
 
     def test_separate_audit_writers_share_the_current_chain_head(self):
         cfg = SimpleNamespace(state=self.server.cfg.project)

@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,53 @@ import ansible_safe_mcp as asm
 
 
 class StagedAnsibleTest(unittest.TestCase):
+    def test_invalid_inventory_never_becomes_an_empty_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, "inventory.yml")
+            cfg = SimpleNamespace(inventory=str(path))
+            with self.assertRaises(asm.ToolError):
+                asm.load_inventory(cfg)
+            for raw in ("", "false", "[]", "all: [", "all: false", "all: {hosts: false}",
+                        "all: {children: {group: {hosts: []}}}", "all: {hosts: {web: false}}",
+                        "all: {}\nall: {}", "all: {hosts: {web: {}, web: {}}}"):
+                path.write_text(raw)
+                with self.subTest(raw=raw), self.assertRaises(asm.ToolError):
+                    asm.migrate_inventory(cfg)
+                self.assertEqual(path.read_text(), raw)
+            path.write_text("all: {hosts: {web: null}, children: null}")
+            self.assertEqual(asm.hosts_of(asm.load_inventory(cfg)), {"web": {}})
+            with patch("builtins.open", side_effect=PermissionError), self.assertRaises(asm.ToolError):
+                asm.load_inventory(cfg)
+
+    def test_invalid_inventory_blocks_startup_and_status_survives_later_damage(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+                os.environ, ASM_PROJECT=temp + "/project", ASM_STATE=temp + "/state"):
+            server = asm.Server()
+            path = Path(server.cfg.inventory)
+            path.write_text("false")
+            self.assertIn("hosts: unknown", server.t_status({}))
+            with self.assertRaises(asm.ToolError):
+                asm.Server()
+            self.assertEqual(path.read_text(), "false")
+
+    def test_only_absent_settings_default_to_no_extra_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = SimpleNamespace(project=temp)
+            path = Path(temp, "ansible-safe.yml")
+            self.assertEqual(asm.approve_also(cfg), [])
+            path.symlink_to("missing.yml")
+            with self.assertRaises(asm.ToolError):
+                asm.approve_also(cfg)
+            path.unlink()
+            for raw in ("", "false", "[]", "approve_also: false", "approve_also: {}",
+                        "approve_alos: [../foo]", "approve_also: 2020-15-01",
+                        "approve_also: null", "approve_also: []\napprove_also: []", "approve_also: ["):
+                path.write_text(raw)
+                with self.subTest(raw=raw), self.assertRaises(asm.ToolError):
+                    asm.approve_also(cfg)
+            path.write_text("approve_also: []")
+            self.assertEqual(asm.approve_also(cfg), [])
+
     def test_inventory_role_and_relative_assets_survive_checkout_edits(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

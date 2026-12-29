@@ -125,7 +125,7 @@ class Config:
         for d in ('inventory', 'playbooks', 'roles', 'oneoffs', 'checks'):
             os.makedirs(os.path.join(self.project, d), exist_ok=True)
         with state_lock(os.path.join(self.state, 'inventory')):
-            if not os.path.exists(self.inventory):
+            if not os.path.lexists(self.inventory):
                 save_inventory(self, {'all': {'hosts': {}, 'children': {}}})
         if not os.path.exists(self.known_hosts):
             open(self.known_hosts, 'a').close()
@@ -220,19 +220,47 @@ class Audit:
 
 # ------------------------------------------------------------------------------------------------ inventory
 
-def load_inventory(cfg):
+class ConfigLoader(yaml.SafeLoader):
+    """Reject ambiguous settings instead of silently choosing the last assignment."""
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep=deep)
+        if len(result) != len(node.value):
+            raise ToolError('duplicate configuration key')
+        return result
+
+
+def read_config(path, label, *, optional=False):
     try:
-        with open(cfg.inventory) as f:
-            inv = yaml.safe_load(f) or {}
-    except OSError:
-        inv = {}
-    inv.setdefault('all', {})
-    inv['all'].setdefault('hosts', {})
-    inv['all'].setdefault('children', {})
-    if inv['all']['hosts'] is None:
-        inv['all']['hosts'] = {}
-    if inv['all']['children'] is None:
-        inv['all']['children'] = {}
+        with open(path, encoding='utf-8') as stream:
+            data = yaml.load(stream, Loader=ConfigLoader)
+    except FileNotFoundError:
+        if optional and not os.path.lexists(path):
+            return {}
+        raise ToolError('%s is missing or has a broken link' % label) from None
+    except (OSError, ValueError, yaml.YAMLError):
+        raise ToolError('cannot read %s as YAML' % label) from None
+    if not isinstance(data, dict):
+        raise ToolError('%s must contain a mapping' % label)
+    return data
+
+
+def load_inventory(cfg):
+    inv = read_config(cfg.inventory, 'inventory')
+    if set(inv) != {'all'} or not isinstance(inv['all'], dict):
+        raise ToolError('inventory requires one all group')
+    group = inv['all']
+    for section in ('hosts', 'children'):
+        if group.get(section) is None:
+            group[section] = {}
+        entries = group[section]
+        if not isinstance(entries, dict) or any(
+                not isinstance(name, str) or (value is not None and not isinstance(value, dict))
+                for name, value in entries.items()):
+            raise ToolError('inventory all.%s must map names to records' % section)
+    for child in group['children'].values():
+        hosts = (child or {}).get('hosts')
+        if hosts is not None and not isinstance(hosts, dict):
+            raise ToolError('inventory group hosts must be a mapping')
     return inv
 
 
@@ -817,15 +845,11 @@ def approve_also(cfg, settings=None):
     {{ playbook_dir }}/../stacks, say). They become part of every approved version. The server never writes that
     file; only you do."""
     p = settings or os.path.join(cfg.project, 'ansible-safe.yml')
-    if not os.path.exists(p):
-        return []
-    try:
-        with open(p) as f:
-            data = yaml.load(f, Loader=lint.Loader) or {}
-    except (OSError, yaml.YAMLError) as e:
-        raise ToolError('ansible-safe.yml: %s' % str(e).splitlines()[0])
+    data = read_config(p, 'ansible-safe.yml', optional=True)
     out = []
-    entries = (data.get('approve_also') or []) if isinstance(data, dict) else []
+    if set(data) - {'approve_also'}:
+        raise ToolError('ansible-safe.yml: only approve_also is supported')
+    entries = data.get('approve_also', [])
     if not isinstance(entries, list):
         raise ToolError('ansible-safe.yml: approve_also must be a list of relative paths')
     for x in entries:
@@ -3765,9 +3789,13 @@ try {
         return '\n\n'.join(out)
 
     def t_status(self, a):
+        try:
+            count = str(len(hosts_of(load_inventory(self.cfg))))
+        except ToolError:
+            count = 'unknown (invalid or unreadable inventory)'
         lines = ['ansible-safe-mcp %s' % VERSION, 'project: %s' % self.cfg.project,
-                 'hosts: %d, approved playbook versions: %d, approved check versions: %d' % (
-                     len(hosts_of(load_inventory(self.cfg))), self.approvals.count() - self.approvals.count('checks/'),
+                 'hosts: %s, approved playbook versions: %d, approved check versions: %d' % (
+                     count, self.approvals.count() - self.approvals.count('checks/'),
                      self.approvals.count('checks/'))]
         findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
         lines.append('lint: clean' if not findings else 'lint REFUSES %d thing(s):\n%s' % (

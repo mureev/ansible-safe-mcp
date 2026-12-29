@@ -267,6 +267,9 @@ def load_inventory(cfg):
                 not isinstance(name, str) or (value is not None and not isinstance(value, dict))
                 for name, value in entries.items()):
             raise ToolError('inventory all.%s must map names to records' % section)
+    for host in group['hosts'].values():
+        if host and 'asm_jump' in host and not isinstance(host['asm_jump'], str):
+            raise ToolError('asm_jump must be a host name')
     for child in group['children'].values():
         hosts = (child or {}).get('hosts')
         if hosts is not None and (not isinstance(hosts, dict) or any(

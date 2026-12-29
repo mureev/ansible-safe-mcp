@@ -52,7 +52,8 @@ class StagedAnsibleTest(unittest.TestCase):
             self.assertTrue(status.structured["enrolled"])
             self.assertEqual(status.structured["pendingJobs"], ["abcdef12"])
             with patch.object(server, "t_look") as look:
-                for raw in ('all: {hostz: {web: {}}}', 'all: !!int ""', 'all: !!bool maybe', 'all: !!timestamp invalid',
+                for raw in ('all: {hosts: {web: {asm_jump: [jump]}}}',
+                            'all: {hostz: {web: {}}}', 'all: !!int ""', 'all: !!bool maybe', 'all: !!timestamp invalid',
                             "all: " + "[" * 1500 + "]" * 1500, "false"):
                     path.write_text(raw)
                     with self.subTest(raw=raw[:32]):

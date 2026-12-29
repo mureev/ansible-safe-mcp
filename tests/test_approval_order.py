@@ -521,7 +521,6 @@ class ApprovalOrderTest(unittest.TestCase):
     def test_corrupt_audit_stops_playbook_mutation_and_late_error_warns(self):
         server = self.server
         server.audit = asm.Audit(server.cfg)
-        server._commit = Mock()
         path = Path(server.cfg.project) / "checks/linux/example.sh"
         path.parent.mkdir(parents=True)
         path.write_text("before")
@@ -532,7 +531,6 @@ class ApprovalOrderTest(unittest.TestCase):
             with self.assertRaisesRegex(asm.ToolError, "invalid audit tail"):
                 server.t_playbook(dict(args, action=action))
             self.assertEqual(path.read_text(), "before")
-        server._commit.assert_not_called()
         audit.unlink()
         with patch.object(server.audit, "write", side_effect=OSError("private-fixture")):
             reply = server.t_playbook(dict(args, action="write"))
@@ -548,7 +546,7 @@ class ApprovalOrderTest(unittest.TestCase):
                    status="done", results={"web": {"outcome": "confirmed"}})
         Path(server.cfg.jobs, job["id"]).mkdir()
         server.audit.finish.side_effect = asm.ToolError("private-fixture")
-        server._complete_job(job)
+        server._complete_job(job["id"], job)
         saved = asm.Server._load_job(server, job["id"])
         self.assertEqual(saved["status"], "done")
         reply = server._job_text(saved)

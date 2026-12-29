@@ -3074,7 +3074,7 @@ class Server:
             note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._complete_job(job)
+        self._complete_job(job_id, job)
 
     def _run_windows(self, job_id, path, targets, checks, window, paths):
         """Windows: a snapshot of the listed paths and a one-time SYSTEM scheduled task that restores it."""
@@ -3156,7 +3156,7 @@ class Server:
                 r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._complete_job(job)
+        self._complete_job(job_id, job)
 
     def _run_openwrt(self, job_id, path, vf, targets, checks, window):
         """OpenWrt: the guard is a snapshot + timer on the device (openwrt_guard.sh, sent at arm time)."""
@@ -3252,7 +3252,7 @@ class Server:
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._complete_job(job)
+        self._complete_job(job_id, job)
 
     def _run_routeros(self, job_id, path, vf, targets, checks, window):
         jd = os.path.join(self.cfg.jobs, job_id)
@@ -3358,11 +3358,11 @@ class Server:
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._complete_job(job)
+        self._complete_job(job_id, job)
 
-    def _complete_job(self, job):
+    def _complete_job(self, job_id, job):
         try:
-            self.audit.finish(job['id'], job['results'])
+            self.audit.finish(job_id, job['results'])
         except (ToolError, OSError):
             job['audit_failed'] = True
         self._save_job(job)
@@ -3501,7 +3501,7 @@ class Server:
         if doc is None:
             with open(os.path.join(jd, 'stderr.log')) as f:
                 job['error'] = f.read()[-3000:]
-        self._complete_job(job)
+        self._complete_job(job_id, job)
 
     def _job_text(self, job):
         job_id = job['id']

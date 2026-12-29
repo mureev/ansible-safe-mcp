@@ -73,6 +73,38 @@ class OpenWrtGuardTest(unittest.TestCase):
             except (OSError, ValueError):
                 pass
 
+    def test_path_comparison_must_work_before_arm(self):
+        tool = self.root / "sort"
+        tool.write_text("#!/bin/sh\nexit 1\n")
+        tool.chmod(0o755)
+        self.env["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        self.addCleanup(self.stop_timer)
+        with self.arm() as process:
+            output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 5, output)
+        self.assertFalse((self.guard_dir / "armed").exists())
+        self.assertFalse((self.guard_dir / "snapshot.tgz").exists())
+
+    def test_reload_cannot_discard_a_restored_path(self):
+        self.addCleanup(self.stop_timer)
+        reload = self.root / "sbin/reload_config"
+        reload.write_text('#!/bin/sh\nrm -f "$R/etc/config/network"\n')
+
+        def call(*args):
+            return subprocess.run(["sh", str(self.guard_dir / "guard.sh"), *args],
+                                  env=self.env, capture_output=True, text=True, timeout=10)
+
+        self.assertEqual(call("arm", "60", "demo").returncode, 0)
+        failed = call("revert", "manual", "demo")
+        self.assertEqual(failed.returncode, 6)
+        self.assertNotIn("state=reverted", failed.stdout)
+        self.assertFalse((self.root / "etc/config/network").exists())
+        self.assertTrue((self.guard_dir / "snapshot.tgz").exists())
+        self.assertTrue((self.guard_dir / "reverting").exists())
+        reload.write_text("#!/bin/sh\nexit 0\n")
+        self.assertIn("state=reverted", call("revert", "manual", "demo").stdout)
+        self.assertTrue((self.root / "etc/config/network").is_file())
+
     def test_extra_guarded_files_prevent_a_false_restore_receipt(self):
         self.addCleanup(self.stop_timer)
 

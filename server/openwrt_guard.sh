@@ -97,6 +97,7 @@ arm() {
   }
   tar -tzf "$stage/snapshot.tgz" > "$stage/config.list" || return 5
   grep -q '^etc/config/' "$stage/config.list" || return 5
+  check_restored_paths || { say "cannot verify guarded paths before arm"; return 5; }
   deadline=$(( $(date +%s) + secs ))
   sum=$(digest "$stage/snapshot.tgz") || return 5
   echo "$deadline $job ${sum%% *}" > "$stage/armed" || return 5
@@ -150,16 +151,18 @@ cancel() {
 # Do not delete unrecognised files outside UCI. An overlay extraction can
 # restore the saved entries and still leave a new cron job or firewall rule.
 check_restored_paths() {
-  : > "$stage/paths" || return 1
-  for item in $GUARDED; do
-    path="$R/$item"
-    [ -e "$path" ] || [ -L "$path" ] || continue
-    find "$path" -print >> "$stage/paths" || return 1
-  done
-  while IFS= read -r path; do
-    relative=${path#"$R"/}
-    grep -Fqx -e "$relative" -e "$relative/" "$G/config.list" || return 1
-  done < "$stage/paths"
+  # Compare both directions. A successful reload can also remove a saved path.
+  (
+    cd "$R/" || exit 1
+    for item in $GUARDED; do
+      [ -e "$item" ] || [ -L "$item" ] || continue
+      find "$item" -print || exit 1
+    done
+  ) > "$stage/paths" || return 1
+  sed 's:/$::' "$stage/config.list" > "$stage/names" || return 1
+  LC_ALL=C sort "$stage/names" > "$stage/expected" || return 1
+  LC_ALL=C sort "$stage/paths" > "$stage/current" || return 1
+  cmp -s "$stage/expected" "$stage/current"
 }
 
 revert() {
@@ -193,9 +196,9 @@ revert() {
     log "restore FAILED ($why)"; say "restore FAILED: the snapshot is kept at $G/snapshot.tgz"; return 6
   fi
   rm -rf "$R/tmp/.uci" || return 6
-  check_restored_paths || { say "unexpected guarded paths before reload, snapshot kept"; return 6; }
+  check_restored_paths || { say "guarded path mismatch before reload, snapshot kept"; return 6; }
   reload || { say "reload_config failed, snapshot kept"; return 6; }
-  check_restored_paths || { say "unexpected guarded paths after restore, snapshot kept"; return 6; }
+  check_restored_paths || { say "guarded path mismatch after restore, snapshot kept"; return 6; }
   rm -f "$G/snapshot.tgz" "$G/config.list" "$G/timer.pid" && rm "$G/reverting" || return 6
   log "reverted ($why)"
   echo "reverted $(date -u +%Y-%m-%dT%H:%M:%SZ) ($why)" > "$G/last"

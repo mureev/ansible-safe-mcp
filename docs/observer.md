@@ -96,7 +96,8 @@ the same job. The already-committed result cannot serve as a fresh confirmation.
 
 OpenWrt requires the same job ID for arm, cancel and revert. Finish older guards
 before upgrading any client. A failed reload retains the snapshot and reverting
-marker. Unexpected paths after extraction also stop recovery before reload. Restored
+marker. The guard checks for extra or missing paths before and after reload. A mismatch
+keeps the snapshot for inspection. This check compares names only. Restored
 network settings may still be inactive, so arrange independent access before starting.
 Inspect the remaining files
 and resolve ownership before retrying with the original ID. The controller checks

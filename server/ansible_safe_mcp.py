@@ -3152,6 +3152,9 @@ class Server:
                 raise ToolError('approval_limit must cover the selected host and only Linux playbook targets')
         if any(h not in inventory for h in scope):
             raise ToolError('target inventory changed; resolve the hosts again')
+        if any(inventory[h].get('asm_kind') == 'routeros' for h in scope):
+            if any(not routeros.check_kind(c) or c != c.strip() for c in checks):
+                raise ToolError('RouterOS checks require ssh, ping, :put <boolean> or /ping with count=N')
         options = {'checks': checks or ['ssh'], 'paths': paths, 'services': services,
                    'inventory': {h: inventory[h] for h in scope}}
         return scope, {'approval_options': options}
@@ -4051,6 +4054,7 @@ class Server:
                     if c in ('ssh', 'ping') or bad:
                         continue
                     cok, cout = routeros.run_command(hv, cu, kh, c, key=ck, timeout=60)
+                    cok = cok and routeros.check_passed(c, cout)
                     r['checks'].append({'check': c, 'ok': cok, 'detail': cout.strip()[-200:]})
                     bad = bad or not cok
                 if bad:
@@ -4892,7 +4896,9 @@ TOOLS = [
          'tags': TAGS, 'skip_tags': SKIP_TAGS,
          'window': S('time to confirm before the host reverts, e.g. 90s or 30m. Default 10m'),
          'checks': A('what must pass over a fresh connection before the change is kept: ssh (default), '
-                     'service:NAME, port:N, url:URL, or a command that must exit 0'),
+                     'service:NAME, port:N, url:URL, or a command that must exit 0. RouterOS accepts ssh (ping alias), '
+                     'trusted :put expressions returning true or /ping with count=N and no loss. '
+                     'Both run as the change account. Review nested commands before approval'),
          'paths': A('extra absolute paths to snapshot and restore on a revert (required on Windows, macOS, '
                     'Synology: the files and registry keys the commands change)'),
          'services': A('extra systemd units to restart after a revert'),

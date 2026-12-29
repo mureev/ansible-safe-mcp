@@ -277,3 +277,36 @@ class SafeModeSession:
                     self.proc.kill()
                 except OSError:
                     pass
+
+
+def check_kind(command):
+    """Return a known check or the expected number of ping replies."""
+    command = command.strip()
+    if command in ('ssh', 'ping'):
+        return 'login'
+    if re.fullmatch(r':put[ \t]+[^;\r\n]+', command):
+        return 'boolean'
+    if not re.fullmatch(r'/?(?:tool[ /]+)?ping(?:[ \t]+[\w.:=%/-]+)+', command):
+        return None
+    counts = [word for word in command.split() if word.startswith('count=')]
+    if len(counts) == 1 and re.fullmatch(r'count=[1-9][0-9]{0,8}', counts[0]):
+        return int(counts[0][6:])
+    return None
+
+
+def check_passed(command, output):
+    kind = check_kind(command)
+    if kind == 'boolean':
+        return output.strip() == 'true'
+    if not isinstance(kind, int):
+        return False
+    output = re.sub(r'\r?\n[ \t]+(?=(?:min|avg|max)-rtt=)', ' ', output)
+    summaries = [line.strip() for line in output.splitlines() if 'sent=' in line]
+    if not summaries or output.strip().splitlines()[-1].strip() != summaries[-1]:
+        return False
+    for line in summaries:
+        match = re.fullmatch(r'sent=(\d+)\s+received=(\d+)\s+packet-loss=0%'
+                             r'(?:\s+min-rtt=[\w.:-]+)?(?:\s+avg-rtt=[\w.:-]+)?(?:\s+max-rtt=[\w.:-]+)?', line)
+        if not match or not 0 < int(match[1]) == int(match[2]) <= kind:
+            return False
+    return int(match[1]) == kind

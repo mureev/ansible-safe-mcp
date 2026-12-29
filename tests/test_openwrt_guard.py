@@ -8,6 +8,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 GUARD = HERE.parent / "server" / "openwrt_guard.sh"
@@ -42,6 +44,147 @@ class OpenWrtGuardTest(unittest.TestCase):
                 os.kill(int(pid_file.read_text().strip()), 15)
             except (OSError, ValueError):
                 pass
+
+    def guard(self, *args):
+        return subprocess.run(["sh", str(self.guard_dir / "guard.sh"), *args],
+                              env=self.env, capture_output=True, text=True, timeout=10)
+
+    def test_restore_keeps_evidence_on_missing_list(self):
+        self.assertEqual(self.guard("arm", "30").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        network = self.root / "etc/config/network"
+        original = network.read_bytes()
+        network.write_text("changed")
+        (self.guard_dir / "config.list").unlink()
+        self.assertEqual(self.guard("revert", "manual").returncode, 6)
+        self.assertEqual(network.read_bytes(), original)
+        self.assertTrue((self.guard_dir / "snapshot.tgz").exists())
+        self.assertTrue((self.guard_dir / "reverting").exists())
+
+    def test_nonempty_new_directory_prevents_restore_receipt(self):
+        self.assertEqual(self.guard("arm", "30").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        (self.root / "sbin/reload_config").write_text('#!/bin/sh\ntouch "$R/reloaded"\n')
+        network = self.root / "etc/config/network"
+        original = network.read_bytes()
+        network.write_text("changed")
+        staged = self.root / "tmp/.uci"
+        staged.mkdir()
+        (staged / "network").touch()
+        added = self.root / "etc/config/new"
+        added.mkdir()
+        (added / "keep").touch()
+        self.assertEqual(self.guard("revert", "manual").returncode, 6)
+        self.assertEqual(network.read_bytes(), original)
+        self.assertFalse(staged.exists())
+        self.assertTrue((self.root / "reloaded").exists())
+        self.assertTrue((added / "keep").exists())
+        self.assertTrue((self.guard_dir / "snapshot.tgz").exists())
+
+    def test_restore_compares_config_names_literally(self):
+        self.assertEqual(self.guard("arm", "30").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        added = self.root / "etc/config/net.work"
+        added.touch()
+        pattern = self.root / "etc/config/net.*"
+        pattern.touch()
+        self.assertEqual(self.guard("revert", "manual").returncode, 0)
+        self.assertFalse(added.exists())
+        self.assertFalse(pattern.exists())
+
+    def test_timeout_keeps_recovery_data_if_reload_fails(self):
+        (self.root / "sbin/reload_config").write_text("#!/bin/sh\nexit 1\n")
+        self.assertEqual(self.guard("arm", "2").returncode, 0)
+        locked = self.root / "etc/config/locked"
+        locked.touch()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if "reload incomplete (timeout)" in (self.guard_dir / "guard.log").read_text():
+                break
+            time.sleep(.05)
+        else:
+            self.fail("timer did not report the failed reload")
+        self.assertFalse(locked.exists())
+        self.assertTrue((self.guard_dir / "snapshot.tgz").is_file())
+        self.assertTrue((self.guard_dir / "reverting").is_file())
+
+    def test_missing_reload_preserves_snapshot_across_conflicting_requests(self):
+        (self.root / "sbin/reload_config").unlink()
+        (self.guard_dir / "last").write_text("reverted earlier (manual)")
+        self.assertEqual(self.guard("arm", "10").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        files = [self.guard_dir / name for name in ("config.list", "snapshot.tgz", "last")]
+        before = [f.read_bytes() for f in files]
+        self.assertEqual(self.guard("revert", "manual").returncode, 6)
+        for args in (("cancel",), ("revert", "manual"), ("arm", "10")):
+            reply = self.guard(*args)
+            self.assertNotEqual(reply.returncode, 0)
+            self.assertNotIn("reverted", reply.stdout)
+            self.assertEqual([f.read_bytes() for f in files], before)
+        self.assertTrue((self.guard_dir / "reverting").exists())
+        self.assertIn("incomplete", self.guard("status").stdout)
+
+    def run_change(self, failure, override=None):
+        """Use the real controller and guard on a temporary filesystem with synthetic transport."""
+        sys.path.insert(0, str(GUARD.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import ansible_safe_mcp as asm
+        server = asm.Server.__new__(asm.Server)
+        server.cfg = SimpleNamespace(jobs=str(self.root), known_hosts="fixture")
+        (self.root / "job").mkdir(exist_ok=True)
+        server.audit = Mock()
+        server._load_job = Mock(return_value={})
+        server._save_job = Mock()
+        inventory = {"fixture": dict(asm_look_user="reader", asm_change_user="writer")}
+        self.addCleanup(self.stop_timer)
+
+        def ssh(host, user, kh, command, **kwargs):
+            if command.startswith("uci show"):
+                return 0, "fixture"
+            if command == "true":
+                return int(failure == "check"), ""
+            self.assertIn('"$R"/tmp/asm-guard/guard.sh', command)
+            reply = subprocess.run(["sh", "-c", command], env=self.env, input=kwargs.get("stdin", ""),
+                                   capture_output=True, text=True, timeout=10)
+            if override and "stdin" not in kwargs:
+                return override
+            return reply.returncode, reply.stdout + reply.stderr
+
+        def apply(*args, **kwargs):
+            (self.root / "etc/config/network").write_text("new settings")
+            if failure == "apply":
+                return None, "failed", 1
+            return {"tasks": [dict(action="raw", hosts={"fixture": dict(status="changed")})]}, "", 0
+
+        with patch.object(asm, "load_inventory"), patch.object(asm, "hosts_of", return_value=inventory), \
+                patch.object(asm.routeros, "ssh_exec", side_effect=ssh), \
+                patch.object(asm, "run_playbook", side_effect=apply), patch.object(asm.time, "sleep"):
+            server._run_openwrt("job", "fixture", "vars", ["fixture"], [], 10)
+        return server._save_job.call_args.args[0]["results"]["fixture"]
+
+    def test_failed_reload_does_not_report_recovery(self):
+        (self.root / "sbin/reload_config").write_text("#!/bin/sh\nexit 1\n")
+        result = self.run_change("check")
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertIn("manual recovery", result["detail"])
+        self.assertTrue((self.guard_dir / "snapshot.tgz").is_file())
+        self.assertTrue((self.guard_dir / "reverting").is_file())
+        self.assertFalse((self.guard_dir / "last").exists())
+
+    def test_successful_reload_restores_contents_and_cleans_up(self):
+        network = self.root / "etc/config/network"
+        before = network.read_bytes()
+        self.assertEqual(self.run_change("apply")["outcome"], "reverted-now")
+        self.assertEqual(network.read_bytes(), before)
+        self.assertFalse((self.guard_dir / "snapshot.tgz").exists())
+        self.assertEqual(self.run_change(None)["outcome"], "confirmed")
+        self.assertEqual(network.read_text(), "new settings")
+
+    def test_controller_rejects_stale_or_failed_responses(self):
+        for failure, reply in (("apply", (0, "nothing to revert\nreverted earlier")),
+                               ("check", (6, "asm-guard: reverted (check-failed)")),
+                               (None, (1, "asm-guard: cancelled: the change stays"))):
+            self.assertEqual(self.run_change(failure, reply)["outcome"], "unknown")
 
     def test_two_arms_do_not_build_snapshots_over_each_other(self):
         self.addCleanup(self.stop_timer)

@@ -40,7 +40,14 @@ need their own recovery procedure. Leave enough window for the longest step and 
 
 The approval binds the captured project files, inventory and declared external assets. An apply's dry run and
 execution use the same captured files. Playbooks use relative paths for controller-side assets in the project
-or declared in `approve_also`. Controller isolation is a separate area of work.
+or declared in `approve_also`. The optional `ansible-safe.yml` must contain a YAML mapping.
+Its only supported key is `approve_also`. Use `approve_also: []` for no extra paths. The managed inventory needs a single `all` group.
+Unreadable files, duplicate keys and empty documents stop processing. Repair invalid inventory before starting the server. An already running server still reports job status if inventory becomes unreadable. Controller isolation is a separate area of work.
+
+For single-host Linux changes, an administrator can also require an [independent observer](docs/observer.md)
+before arming, before confirmation and again after the host commits. If the last check fails,
+the host may keep the change. The server holds further work for investigation. This mode
+requires a separately managed local service.
 
 ## Is it for you?
 

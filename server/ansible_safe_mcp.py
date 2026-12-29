@@ -243,7 +243,9 @@ def read_config(path, label, *, optional=False):
         if optional and not os.path.lexists(path):
             return {}
         raise ToolError('%s is missing or has a broken link' % label) from None
-    except (OSError, ValueError, yaml.YAMLError):
+    # PyYAML constructors for explicit scalar tags also raise built-in exceptions.
+    except (OSError, ValueError, yaml.YAMLError, LookupError, AttributeError, TypeError,
+            OverflowError, RecursionError):
         raise ToolError('cannot read %s as YAML' % label) from None
     if not isinstance(data, dict):
         raise ToolError('%s must contain a mapping' % label)
@@ -255,6 +257,8 @@ def load_inventory(cfg):
     if set(inv) != {'all'} or not isinstance(inv['all'], dict):
         raise ToolError('inventory requires one all group')
     group = inv['all']
+    if set(group) - {'hosts', 'children'}:
+        raise ToolError('only hosts and children are allowed under all')
     for section in ('hosts', 'children'):
         if group.get(section) is None:
             group[section] = {}
@@ -265,8 +269,10 @@ def load_inventory(cfg):
             raise ToolError('inventory all.%s must map names to records' % section)
     for child in group['children'].values():
         hosts = (child or {}).get('hosts')
-        if hosts is not None and not isinstance(hosts, dict):
-            raise ToolError('inventory group hosts must be a mapping')
+        if hosts is not None and (not isinstance(hosts, dict) or any(
+                not isinstance(name, str) or (value is not None and not isinstance(value, dict))
+                for name, value in hosts.items())):
+            raise ToolError('inventory group hosts must map names to records')
     return inv
 
 
@@ -332,9 +338,6 @@ def check_inventory(cfg):
                 for k in data:
                     if str(k).startswith(('ansible_', 'asm_')):
                         bad.append('%s sets %s: connection and server settings belong to the hosts tool' % (rel, k))
-    for k in inv['all']:
-        if k not in ('hosts', 'children'):
-            bad.append('all.%s: only hosts and children are allowed' % k)
     for name, v in hosts_of(inv).items():
         if not NAME_RE.match(str(name)) or name == 'localhost':
             bad.append('host name %r' % name)
@@ -4299,9 +4302,9 @@ try {
 
     def t_status(self, a):
         try:
-            count = str(len(hosts_of(load_inventory(self.cfg))))
+            count = len(hosts_of(load_inventory(self.cfg)))
         except ToolError:
-            count = 'unknown (invalid or unreadable inventory)'
+            count = None
         holds = pending_jobs(self.cfg)
         observer_mode = getattr(self.cfg, 'observer_socket', None) is not None
         policy = ('required (availability untested)' if observer_mode else
@@ -4310,7 +4313,8 @@ try {
                  'independent observation: ' + policy,
                  'pending changes: ' + ('not enrolled' if holds is None else ', '.join(holds) or 'none recorded'),
                  'hosts: %s, approved playbook versions: %d, approved check versions: %d' % (
-                     count, self.approvals.count() - self.approvals.count('checks/'),
+                     count if count is not None else 'unknown (invalid or unreadable inventory)',
+                     self.approvals.count() - self.approvals.count('checks/'),
                      self.approvals.count('checks/'))]
         findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
         lines.append('lint: clean' if not findings else 'lint REFUSES %d thing(s):\n%s' % (
@@ -4330,8 +4334,15 @@ try {
             sets = [(h, s) for h in sorted(os.listdir(broot)) for s in sorted(os.listdir(os.path.join(broot, h)))]
             if sets:
                 lines.append('backups: %d in %s (latest %s %s)' % (len(sets), broot, *max(sets, key=lambda x: x[1])))
-        if a.get('hosts'):
-            lines.append('\nSafety net on the hosts:\n' + self.t_look({'hosts': a['hosts'], 'read': 'guard'}))
+        if a.get('hosts') and count is None:
+            lines.append('host checks skipped: invalid or unreadable inventory')
+        elif a.get('hosts'):
+            try:
+                guard_status = self.t_look({'hosts': a['hosts'], 'read': 'guard'})
+            except ToolError:
+                lines.append('host checks unavailable: guard read failed')
+            else:
+                lines.append('\nSafety net on the hosts:\n' + guard_status)
         lines.append('\nRecent activity:')
         lines.extend('  ' + x for x in self.audit.tail(10))
         return Report('\n'.join(lines), {'observerConfigured': observer_mode, 'enrolled': holds is not None,

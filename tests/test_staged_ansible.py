@@ -20,7 +20,8 @@ class StagedAnsibleTest(unittest.TestCase):
             with self.assertRaises(asm.ToolError):
                 asm.load_inventory(cfg)
             for raw in ("", "false", "[]", "all: [", "all: false", "all: {hosts: false}",
-                        "all: {children: {group: {hosts: []}}}", "all: {hosts: {web: false}}",
+                        "all: {children: {group: {hosts: []}}}",
+                        "all: {children: {group: {hosts: {web: false}}}}", "all: {hosts: {web: false}}",
                         "all: {}\nall: {}", "all: {hosts: {web: {}, web: {}}}"):
                 path.write_text(raw)
                 with self.subTest(raw=raw), self.assertRaises(asm.ToolError):
@@ -36,16 +37,30 @@ class StagedAnsibleTest(unittest.TestCase):
                 os.environ, ASM_PROJECT=temp + "/project", ASM_STATE=temp + "/state"):
             server = asm.Server()
             path = Path(server.cfg.inventory)
-            path.write_text("false")
             pending = Path(server.cfg.state, "locks", "pending")
             pending.mkdir(parents=True, exist_ok=True)
             (pending / "observed").write_text("abcdef12\n")
             server.cfg.observer_socket = str(Path(temp, "observer.sock"))
+            with patch.object(server, "t_look", side_effect=asm.ToolError("fixture")):
+                status = server.t_status({"hosts": "web"})
+                self.assertIn("host checks unavailable", status)
+                self.assertEqual(status.structured["pendingJobs"], ["abcdef12"])
+            path.write_text("false")
             status = server.t_status({})
             self.assertIn("hosts: unknown", status)
             self.assertTrue(status.structured["observerConfigured"])
             self.assertTrue(status.structured["enrolled"])
             self.assertEqual(status.structured["pendingJobs"], ["abcdef12"])
+            with patch.object(server, "t_look") as look:
+                for raw in ('all: {hostz: {web: {}}}', 'all: !!int ""', 'all: !!bool maybe', 'all: !!timestamp invalid',
+                            "all: " + "[" * 1500 + "]" * 1500, "false"):
+                    path.write_text(raw)
+                    with self.subTest(raw=raw[:32]):
+                        status = server.t_status({"hosts": "web"})
+                        self.assertIn("host checks skipped", status)
+                        self.assertEqual(status.structured["pendingJobs"], ["abcdef12"])
+                        self.assertNotIn(raw, status)
+                look.assert_not_called()
             with self.assertRaises(asm.ToolError):
                 asm.Server()
             self.assertEqual(path.read_text(), "false")

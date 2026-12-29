@@ -31,6 +31,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -2679,8 +2680,7 @@ class Server:
         if action == 'delete':
             if not os.path.isfile(path):
                 raise ToolError('no such file: %s' % rel)
-            os.remove(path)
-            self._commit('delete %s' % rel)
+            self._save_project_file(rel, None)
             self.audit.write('playbook', summary='deleted %s' % rel)
             return 'Deleted %s.' % rel
         if action == 'lint':
@@ -2698,20 +2698,11 @@ class Server:
                 raise ToolError('a check script is at most %d KB' % (CHECK_MAX // 1024))
             if parts[1] == 'routeros' and not parts[2].startswith('_lib'):
                 parse_routeros_check(content)  # refuses a malformed one before it is saved
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path + '.new', 'w', encoding='utf-8') as f:
-                f.write(content)
-            os.replace(path + '.new', path)
-            self._commit('write %s' % rel)
+            self._save_project_file(rel, content)
             self.audit.write('playbook', summary='wrote %s' % rel, sha256=hashlib.sha256(content.encode()).hexdigest())
             return ('Wrote %s. Run it with look(hosts=..., check="%s"); the first run of this version asks the user.'
                     % (rel, parts[2].rsplit('.', 1)[0]))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + '.new'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write(content)
-        os.replace(tmp, path)
-        self._commit('write %s' % rel)
+        self._save_project_file(rel, content)
         self.audit.write('playbook', summary='wrote %s' % rel, sha256=hashlib.sha256(content.encode()).hexdigest())
         findings = lint.lint_tree(cfg.project, ('playbooks', 'roles', 'oneoffs'))
         mine = [f for f in findings if f['file'] == rel]
@@ -2741,19 +2732,129 @@ class Server:
                                                                  for k, v in schema.items()))
         return '\n'.join(msg)
 
-    def _commit(self, what):
-        if shutil.which('git') and os.path.isdir(os.path.join(self.cfg.project, '.git')):
-            # only folders that hold files: git refuses the whole add when one pathspec matches nothing
-            roots = [r for r in ('playbooks', 'roles', 'oneoffs', 'inventory', 'checks')
-                     if any(files for _, _, files in os.walk(os.path.join(self.cfg.project, r)))]
-            roots += [r for r in ('playbooks', 'roles', 'oneoffs', 'inventory', 'checks') if r not in roots and
-                      subprocess.run(['git', 'ls-files', '--error-unmatch', r], cwd=self.cfg.project,
-                                     capture_output=True).returncode == 0]
-            if roots:
-                subprocess.run(['git', 'add', '-A', '--'] + roots, cwd=self.cfg.project, capture_output=True)
-            subprocess.run(['git', '-c', 'user.name=ansible-safe-mcp', '-c', 'user.email=ansible-safe-mcp@localhost',
-                            'commit', '-q', '-m', 'ansible-safe-mcp: ' + what], cwd=self.cfg.project,
-                           capture_output=True)
+    def _save_project_file(self, rel, content, *, oneoff=False):
+        """Serialize clients sharing a project, even with separate state directories."""
+        root = self.cfg.project
+        path = os.path.join(root, rel)
+        parent = os.path.dirname(path)
+
+        def version():
+            # A case-insensitive lookup can reach a file that Git's literal pathspec misses.
+            directory = root
+            for part in rel.split(os.sep):
+                candidate = os.path.join(directory, part)
+                if not os.path.lexists(candidate):
+                    break
+                if part not in os.listdir(directory):
+                    raise ToolError('use the exact spelling of %s' % rel)
+                if os.path.islink(candidate):
+                    raise ToolError('refusing a symlink in %s' % rel)
+                directory = candidate
+            if os.path.realpath(path) != os.path.join(os.path.realpath(root), rel):
+                raise ToolError('refusing a symlink in %s' % rel)
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISREG(info.st_mode):
+                raise ToolError('expected a regular file at %s' % rel)
+            return info.st_ino, info.st_ctime_ns, info.st_size, info.st_mode
+
+        original = version()
+        if oneoff and original is not None:
+            raise ToolError('one-off already exists: %s' % rel)
+        if content is None and original is None:
+            raise ToolError('no such file: %s' % rel)
+        lock = os.open(root, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            auto = os.path.isdir(os.path.join(root, '.git'))
+            changed = False
+
+            def git(*args):
+                # Inherited Git overrides (e.g. from a hook) can redirect both index and repository.
+                env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+                try:
+                    ignore = args[0] == 'check-ignore'
+                    options = [] if ignore else ['--literal-pathspecs']
+                    result = subprocess.run(['git', *options, *args], cwd=root, env=env,
+                                            capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+                    if ignore and result.returncode == 1:
+                        return b''
+                    result.check_returncode()
+                    return result.stdout
+                except (OSError, subprocess.SubprocessError):
+                    state = ('file changed, commit unconfirmed; inspect Git status and history'
+                             if changed else 'file unchanged')
+                    operation = 'commit' if args[0] == '-c' else args[0]
+                    raise ToolError('Git %s failed for %s (%s)' % (operation, rel, state)) from None
+
+            if auto:
+                if git('status', '--porcelain', '--untracked-files=all', '--ignored', '--', rel):
+                    raise ToolError('local changes or ignored file at %s; resolve before editing' % rel)
+                if original is None and git('check-ignore', '--', rel):
+                    raise ToolError('ignored file at %s' % rel)
+                flags = git('ls-files', '-v', '-s', '-z', '--', rel)
+                if original and not flags:
+                    raise ToolError('no matching index entry for %s' % rel)
+                if flags and not flags.startswith(b'H '):
+                    raise ToolError('unsupported index flags at %s' % rel)
+            if version() != original:
+                raise ToolError('concurrent edit at %s' % rel)
+            if content is None:
+                os.remove(path)
+                action = 'delete'
+            else:
+                data = content.encode()
+                if original:
+                    with open(path, 'rb') as current:
+                        if current.read(len(data) + 1) == data:
+                            return
+                os.makedirs(parent, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
+                    try:
+                        tmp.write(data)
+                        if original:
+                            os.fchmod(tmp.fileno(), original[3] & 0o777)
+                        tmp.close()
+                        if version() != original:
+                            raise ToolError('concurrent edit at %s' % rel)
+                        if original:
+                            os.replace(tmp.name, path)
+                        else:
+                            os.link(tmp.name, path)
+                    finally:
+                        if os.path.exists(tmp.name):
+                            os.unlink(tmp.name)
+                action = 'one-off' if oneoff else 'write'
+            changed = True
+            if auto:
+                # Detect editors outside our lock before asking Git for a path-limited commit.
+                if git('ls-files', '-v', '-s', '-z', '--', rel) != flags:
+                    raise ToolError('index changed during edit of %s; inspect file and index' % rel)
+                if original is None:
+                    git('add', '--intent-to-add', '--', rel)
+                if content is None:
+                    matches = version() is None
+                else:
+                    with open(path, 'rb') as current:
+                        matches = current.read(len(data) + 1) == data
+                if not matches:
+                    raise ToolError('concurrent edit at %s; inspect file and index' % rel)
+                git('-c', 'user.name=ansible-safe-mcp', '-c', 'user.email=ansible-safe-mcp@localhost',
+                    'commit', '--only', '-q', '-m', 'ansible-safe-mcp: %s %s' % (action, rel), '--', rel)
+                # Hooks and external editors do not participate in our project lock.
+                head = git('rev-parse', 'HEAD').decode('ascii').strip()
+                if content is None:
+                    matches = not git('ls-tree', '-z', head, '--', rel)
+                else:
+                    obj = head + ':' + rel
+                    matches = (int(git('cat-file', '-s', obj)) == len(data)
+                               and git('cat-file', 'blob', obj) == data)
+                if not matches:
+                    raise ToolError('commit differs from requested change to %s; inspect Git history' % rel)
+        finally:
+            os.close(lock)
 
     # ---- shared: lint, targets, plan
     def _prepare(self, a):
@@ -4041,7 +4142,7 @@ class Server:
         hs = hosts_of(load_inventory(self.cfg))
         kinds = {v.get('asm_kind', 'linux') for v in hs.values()}
         slug = re.sub(r'[^a-z0-9]+', '-', why.lower()).strip('-')[:40] or 'oneoff'
-        rel = 'oneoffs/%s-%s.yml' % (time.strftime('%Y%m%d-%H%M'), slug)
+        rel = 'oneoffs/%s-%s-%s.yml' % (time.strftime('%Y%m%d-%H%M'), slug, secrets.token_hex(8))
         routeros_task = a.get('kind') == 'routeros' or (kinds == {'routeros'})
         tkinds = {hs.get(h, {}).get('asm_kind', 'linux') for h in self._resolve(pattern)}
         raw_only = routeros_task or (tkinds and tkinds <= set(SERVER_GUARDED))
@@ -4054,10 +4155,7 @@ class Server:
         for i, step in enumerate(steps, 1):
             body += ['    - name: %s' % json.dumps('step %d: %s' % (i, step.splitlines()[0][:80])),
                      '      %s: %s' % (mod, unsafe_cmd(step))]
-        path = os.path.join(self.cfg.project, rel)
-        with open(path, 'w') as f:
-            f.write('\n'.join(body) + '\n')
-        self._commit('one-off %s' % rel)
+        self._save_project_file(rel, '\n'.join(body) + '\n', oneoff=True)
         if not routeros_task and not a.get('paths'):
             return ('Wrote %s, but did not run it: shell steps are invisible to the plan, so tell me what they '
                     'touch: paths=[...] (files and folders they create, change or delete; they are snapshotted and '

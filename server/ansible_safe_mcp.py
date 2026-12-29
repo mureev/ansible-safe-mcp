@@ -545,7 +545,7 @@ def observed_change(doc, job_id, host):
     return work
 
 
-def run_playbook(cfg, playbook, varsfile, limit=None, check=False, timeout=600, extra=()):
+def run_playbook(cfg, playbook, varsfile, limit=None, check=False, timeout=600, extra=(), writer_deadline=None):
     cmd = [cfg.playbook_bin, playbook, '-e', '@' + varsfile]
     if limit:
         cmd += ['--limit', limit]
@@ -553,8 +553,11 @@ def run_playbook(cfg, playbook, varsfile, limit=None, check=False, timeout=600, 
         cmd += ['--check', '--diff']
     cmd += list(extra)
     try:
-        p = subprocess.run(cmd, cwd=cfg.project, env=ansible_env(cfg), capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+        if writer_deadline is not None:
+            p = routeros.run_writer(cmd, cwd=cfg.project, env=ansible_env(cfg), expires=writer_deadline)
+        else:
+            p = subprocess.run(cmd, cwd=cfg.project, env=ansible_env(cfg), capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return None, 'ansible-playbook timed out after %ds' % timeout, -1
     doc = parse_json_output(p.stdout)
@@ -4005,16 +4008,33 @@ class Server:
             note('%s: Safe Mode held' % host)
             deadline = time.time() + window
             r['deadline'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(deadline))
-            stop = threading.Event()
+            expires = time.monotonic() + window
+            finished = threading.Event()
 
-            def watchdog(sess=sess, stop=stop, host=host):
-                while not stop.wait(1):
-                    if time.time() >= deadline and sess.state == 'safe':
-                        note('%s: window over: Ctrl+D' % host)
-                        sess.revert()
-                        return
-            threading.Thread(target=watchdog, daemon=True).start()
-            doc, err, rc = run_playbook(self.cfg, path, vf, limit=host, timeout=window)
+            def watchdog(sess=sess, finished=finished):
+                # Allow bounded local cleanup. A stuck writer must not hold Safe Mode indefinitely.
+                finished.wait(1)
+                if sess.state == 'safe':
+                    sess.revert()
+
+            timer = threading.Timer(window, watchdog)
+            timer.daemon = True
+            timer.start()
+            try:
+                doc, err, rc = run_playbook(self.cfg, path, vf, limit=host, timeout=window,
+                                            writer_deadline=expires - min(2, window * 0.1))
+            except Exception as exc:
+                doc = None
+                r['writer_error'] = type(exc).__name__
+            finally:
+                finished.set()
+            if doc is None or time.monotonic() >= expires:
+                timer.cancel()
+                timer.join()
+                if sess.state == 'safe':
+                    sess.revert()
+                r.update(outcome='unverified', detail='writer interrupted or expired, verify remote state')
+                continue
             failed = None
             for task in (doc or {}).get('tasks', []):
                 e = task.get('hosts', {}).get(host)
@@ -4063,7 +4083,8 @@ class Server:
                 else:
                     released = sess.commit()
                     r.update(outcome='confirmed', released=released)
-            stop.set()
+            timer.cancel()
+            timer.join()
             note('%s: %s' % (host, r['outcome']))
             if before is not None:
                 # an undo takes the router a moment: after a revert, wait (up to ~12 s) until the export settles

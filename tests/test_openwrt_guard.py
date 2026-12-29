@@ -108,9 +108,10 @@ class OpenWrtBackupTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.host = self.root / "backups" / "router"
-        self.server = SimpleNamespace(
-            cfg=SimpleNamespace(state=tmp.name, known_hosts=None),
-            audit=Mock(), _resolve=lambda pattern: ["router"])
+        self.server = asm.Server.__new__(asm.Server)
+        self.server.cfg = SimpleNamespace(state=tmp.name, known_hosts=None)
+        self.server.audit = Mock()
+        self.server._resolve = Mock(return_value=["router"])
         inventory = {"all": {"hosts": {"router": {
             "asm_kind": "openwrt", "asm_look_user": "look", "asm_change_user": "change"}}}}
         for target, value in (("check_inventory", None), ("load_inventory", inventory)):

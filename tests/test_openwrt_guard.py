@@ -49,6 +49,49 @@ class OpenWrtGuardTest(unittest.TestCase):
         return subprocess.run(["sh", str(self.guard_dir / "guard.sh"), *args],
                               env=self.env, capture_output=True, text=True, timeout=10)
 
+    def test_restore_keeps_evidence_on_missing_list(self):
+        self.assertEqual(self.guard("arm", "30").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        network = self.root / "etc/config/network"
+        original = network.read_bytes()
+        network.write_text("changed")
+        (self.guard_dir / "config.list").unlink()
+        self.assertEqual(self.guard("revert", "manual").returncode, 6)
+        self.assertEqual(network.read_bytes(), original)
+        self.assertTrue((self.guard_dir / "snapshot.tgz").exists())
+        self.assertTrue((self.guard_dir / "reverting").exists())
+
+    def test_nonempty_new_directory_prevents_restore_receipt(self):
+        self.assertEqual(self.guard("arm", "30").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        (self.root / "sbin/reload_config").write_text('#!/bin/sh\ntouch "$R/reloaded"\n')
+        network = self.root / "etc/config/network"
+        original = network.read_bytes()
+        network.write_text("changed")
+        staged = self.root / "tmp/.uci"
+        staged.mkdir()
+        (staged / "network").touch()
+        added = self.root / "etc/config/new"
+        added.mkdir()
+        (added / "keep").touch()
+        self.assertEqual(self.guard("revert", "manual").returncode, 6)
+        self.assertEqual(network.read_bytes(), original)
+        self.assertFalse(staged.exists())
+        self.assertTrue((self.root / "reloaded").exists())
+        self.assertTrue((added / "keep").exists())
+        self.assertTrue((self.guard_dir / "snapshot.tgz").exists())
+
+    def test_restore_compares_config_names_literally(self):
+        self.assertEqual(self.guard("arm", "30").returncode, 0)
+        self.addCleanup(self.stop_timer)
+        added = self.root / "etc/config/net.work"
+        added.touch()
+        pattern = self.root / "etc/config/net.*"
+        pattern.touch()
+        self.assertEqual(self.guard("revert", "manual").returncode, 0)
+        self.assertFalse(added.exists())
+        self.assertFalse(pattern.exists())
+
     def test_timeout_keeps_recovery_data_if_reload_fails(self):
         (self.root / "sbin/reload_config").write_text("#!/bin/sh\nexit 1\n")
         self.assertEqual(self.guard("arm", "2").returncode, 0)

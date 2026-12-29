@@ -75,6 +75,30 @@ assert env["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and "ASM_MASK_DOMAINS"
 PY
 ok "new entry uses the installer fallback project"
 
+printf '%s\n' 'model = "fixture"' > "$CODEX_CFG"
+edit_codex set >/dev/null
+cp "$CODEX_CFG" "$t/sole.toml"
+edit_codex remove --check >/dev/null
+cmp "$CODEX_CFG" "$t/sole.toml" || bad "preflight changed the configuration"
+edit_codex remove >/dev/null
+edit_codex remove >/dev/null
+python3 - "$CODEX_CFG" <<'CHECK' || bad "remove: only server"
+import sys, tomllib
+with open(sys.argv[1], "rb") as config:
+    assert tomllib.load(config) == {"model": "fixture"}
+CHECK
+ok "removing the only server twice preserves unrelated settings"
+
+printf '%s\n' "[mcp_servers.'ansible-safe']" 'command = "fixture"' > "$CODEX_CFG"
+edit_codex remove >/dev/null
+grep -q 'ansible-safe' "$CODEX_CFG" && bad "literal quoted server remains" || ok "literal quoted server removed"
+
+printf '%s\n' 'mcp_servers = { ansible-safe = { command = "fixture" } }' > "$CODEX_CFG"
+cp "$CODEX_CFG" "$t/inline.toml"
+if edit_codex remove --check >/dev/null 2>&1; then bad "unsupported preflight passed"; fi
+if edit_codex remove >/dev/null 2>&1; then bad "false success removing inline server"; fi
+cmp "$CODEX_CFG" "$t/inline.toml" || bad "unsupported inline configuration changed"
+
 eval "$(sed -n '/^matches_install_copy() {/,/^}/p' "$here/install.sh")"
 HERE="$t/source" APP="$t/installed"
 mkdir -p "$HERE/server/__pycache__" "$HERE/collections/example/tests" "$APP/server" "$APP/collections/example"

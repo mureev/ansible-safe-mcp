@@ -131,7 +131,7 @@ class Config:
         for d in ('inventory', 'playbooks', 'roles', 'oneoffs', 'checks'):
             os.makedirs(os.path.join(self.project, d), exist_ok=True)
         with state_lock(os.path.join(self.state, 'inventory')):
-            if not os.path.exists(self.inventory):
+            if not os.path.lexists(self.inventory):
                 save_inventory(self, {'all': {'hosts': {}, 'children': {}}})
         if not os.path.exists(self.known_hosts):
             open(self.known_hosts, 'a').close()
@@ -226,19 +226,56 @@ class Audit:
 
 # ------------------------------------------------------------------------------------------------ inventory
 
-def load_inventory(cfg):
+class ConfigLoader(yaml.SafeLoader):
+    """Reject ambiguous settings instead of silently choosing the last assignment."""
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep=deep)
+        if len(result) != len(node.value):
+            raise ToolError('duplicate configuration key')
+        return result
+
+
+def read_config(path, label, *, optional=False):
     try:
-        with open(cfg.inventory) as f:
-            inv = yaml.safe_load(f) or {}
-    except OSError:
-        inv = {}
-    inv.setdefault('all', {})
-    inv['all'].setdefault('hosts', {})
-    inv['all'].setdefault('children', {})
-    if inv['all']['hosts'] is None:
-        inv['all']['hosts'] = {}
-    if inv['all']['children'] is None:
-        inv['all']['children'] = {}
+        with open(path, encoding='utf-8') as stream:
+            data = yaml.load(stream, Loader=ConfigLoader)
+    except FileNotFoundError:
+        if optional and not os.path.lexists(path):
+            return {}
+        raise ToolError('%s is missing or has a broken link' % label) from None
+    # PyYAML constructors for explicit scalar tags also raise built-in exceptions.
+    except (OSError, ValueError, yaml.YAMLError, LookupError, AttributeError, TypeError,
+            OverflowError, RecursionError):
+        raise ToolError('cannot read %s as YAML' % label) from None
+    if not isinstance(data, dict):
+        raise ToolError('%s must contain a mapping' % label)
+    return data
+
+
+def load_inventory(cfg):
+    inv = read_config(cfg.inventory, 'inventory')
+    if set(inv) != {'all'} or not isinstance(inv['all'], dict):
+        raise ToolError('inventory requires one all group')
+    group = inv['all']
+    if set(group) - {'hosts', 'children'}:
+        raise ToolError('only hosts and children are allowed under all')
+    for section in ('hosts', 'children'):
+        if group.get(section) is None:
+            group[section] = {}
+        entries = group[section]
+        if not isinstance(entries, dict) or any(
+                not isinstance(name, str) or (value is not None and not isinstance(value, dict))
+                for name, value in entries.items()):
+            raise ToolError('inventory all.%s must map names to records' % section)
+    for host in group['hosts'].values():
+        if host and 'asm_jump' in host and not isinstance(host['asm_jump'], str):
+            raise ToolError('asm_jump must be a host name')
+    for child in group['children'].values():
+        hosts = (child or {}).get('hosts')
+        if hosts is not None and (not isinstance(hosts, dict) or any(
+                not isinstance(name, str) or (value is not None and not isinstance(value, dict))
+                for name, value in hosts.items())):
+            raise ToolError('inventory group hosts must map names to records')
     return inv
 
 
@@ -304,9 +341,6 @@ def check_inventory(cfg):
                 for k in data:
                     if str(k).startswith(('ansible_', 'asm_')):
                         bad.append('%s sets %s: connection and server settings belong to the hosts tool' % (rel, k))
-    for k in inv['all']:
-        if k not in ('hosts', 'children'):
-            bad.append('all.%s: only hosts and children are allowed' % k)
     for name, v in hosts_of(inv).items():
         if not NAME_RE.match(str(name)) or name == 'localhost':
             bad.append('host name %r' % name)
@@ -924,15 +958,11 @@ def approve_also(cfg, settings=None):
     {{ playbook_dir }}/../stacks, say). They become part of every approved version. The server never writes that
     file; only you do."""
     p = settings or os.path.join(cfg.project, 'ansible-safe.yml')
-    if not os.path.exists(p):
-        return []
-    try:
-        with open(p) as f:
-            data = yaml.load(f, Loader=lint.Loader) or {}
-    except (OSError, yaml.YAMLError) as e:
-        raise ToolError('ansible-safe.yml: %s' % str(e).splitlines()[0])
+    data = read_config(p, 'ansible-safe.yml', optional=True)
     out = []
-    entries = (data.get('approve_also') or []) if isinstance(data, dict) else []
+    if set(data) - {'approve_also'}:
+        raise ToolError('ansible-safe.yml: only approve_also is supported')
+    entries = data.get('approve_also', [])
     if not isinstance(entries, list):
         raise ToolError('ansible-safe.yml: approve_also must be a list of relative paths')
     for x in entries:
@@ -4274,6 +4304,10 @@ try {
         return '\n\n'.join(out)
 
     def t_status(self, a):
+        try:
+            count = len(hosts_of(load_inventory(self.cfg)))
+        except ToolError:
+            count = None
         holds = pending_jobs(self.cfg)
         observer_mode = getattr(self.cfg, 'observer_socket', None) is not None
         policy = ('required (availability untested)' if observer_mode else
@@ -4281,8 +4315,9 @@ try {
         lines = ['ansible-safe-mcp %s' % VERSION, 'project: %s' % self.cfg.project,
                  'independent observation: ' + policy,
                  'pending changes: ' + ('not enrolled' if holds is None else ', '.join(holds) or 'none recorded'),
-                 'hosts: %d, approved playbook versions: %d, approved check versions: %d' % (
-                     len(hosts_of(load_inventory(self.cfg))), self.approvals.count() - self.approvals.count('checks/'),
+                 'hosts: %s, approved playbook versions: %d, approved check versions: %d' % (
+                     count if count is not None else 'unknown (invalid or unreadable inventory)',
+                     self.approvals.count() - self.approvals.count('checks/'),
                      self.approvals.count('checks/'))]
         findings = lint.lint_tree(self.cfg.project, ('playbooks', 'roles', 'oneoffs'))
         lines.append('lint: clean' if not findings else 'lint REFUSES %d thing(s):\n%s' % (
@@ -4302,8 +4337,15 @@ try {
             sets = [(h, s) for h in sorted(os.listdir(broot)) for s in sorted(os.listdir(os.path.join(broot, h)))]
             if sets:
                 lines.append('backups: %d in %s (latest %s %s)' % (len(sets), broot, *max(sets, key=lambda x: x[1])))
-        if a.get('hosts'):
-            lines.append('\nSafety net on the hosts:\n' + self.t_look({'hosts': a['hosts'], 'read': 'guard'}))
+        if a.get('hosts') and count is None:
+            lines.append('host checks skipped: invalid or unreadable inventory')
+        elif a.get('hosts'):
+            try:
+                guard_status = self.t_look({'hosts': a['hosts'], 'read': 'guard'})
+            except ToolError:
+                lines.append('host checks unavailable: guard read failed')
+            else:
+                lines.append('\nSafety net on the hosts:\n' + guard_status)
         lines.append('\nRecent activity:')
         lines.extend('  ' + x for x in self.audit.tail(10))
         return Report('\n'.join(lines), {'observerConfigured': observer_mode, 'enrolled': holds is not None,

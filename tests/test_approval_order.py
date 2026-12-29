@@ -83,6 +83,93 @@ class ApprovalOrderTest(unittest.TestCase):
                                 ["ssh"], [], [], "approved", self.inventory,
                                 "Publish a config", self.ready)
 
+    arm = ("state=armed\nid=test-job\ndeadline=1893456000\ndeadline_iso=2030-01-01T00:00:00Z\n"
+           "backend=launchd\ntimer_alive=yes\n")
+    confirm = "state=confirmed\nid=test-job\nlast=confirmed 2029-12-31T23:59:50Z test-job \n"
+    revert = "state=reverted\nid=test-job\nlast=reverted 2029-12-31T23:59:50Z test-job (failed) \n"
+
+    def run_posix(self, replies, kind="macos", commands=1, elapsed=None, checks=()):
+        self.inventory["web"].update(asm_kind=kind, asm_change_user="change", asm_look_user="look")
+        self.server._save_job = Mock()
+        tasks = [("task", "true")] * commands
+        with patch.object(asm, "collection_guard_sh", return_value="stub"), \
+                patch.object(asm, "routeros_commands", return_value=tasks), \
+                patch.object(asm.routeros, "ssh_exec", side_effect=replies) as ssh, \
+                patch.object(asm.time, "time", return_value=1893455980), \
+                patch.object(asm.time, "monotonic", return_value=0, side_effect=elapsed):
+            self.server._run_macos("test-job", "test.yml", None, ["web"], checks, 60, ["/fixture"], [],
+                                   asm.GUARD_DIR[kind])
+        self.assertEqual(ssh.call_count, len(replies))
+        self.calls = ssh.call_args_list
+        return self.server._save_job.call_args.args[0]["results"]["web"]
+
+    def test_posix_arm_blocks_writes_without_unambiguous_live_timer(self):
+        for rc, text in [(1, self.arm), (0, self.arm + "failed=true\n"), (0, self.arm + "timer_alive=yes\n"),
+                         (0, self.arm.replace("yes", "no")), (0, self.arm.replace("test-job", "old")),
+                         (0, self.arm.replace("launchd", "detached")), (0, self.arm.replace("2030", "2031")),
+                         (0, self.arm.replace("1893456000", "invalid")), (0, "state=armed\n")]:
+            with self.subTest(text=text, rc=rc):
+                result = self.run_posix([(rc, text)])
+                self.assertEqual((result["changed"], result["outcome"]), (0, "not-confirmed"))
+
+    def test_posix_accepts_current_backends_and_caps_ssh_timeout(self):
+        for kind, backend in [("macos", "launchd"), ("synology", "systemd"), ("synology", "detached")]:
+            with self.subTest(backend=backend):
+                result = self.run_posix([(0, self.arm.replace("launchd", backend)), (0, ""), (0, ""),
+                                         (0, self.confirm)], kind)
+                self.assertEqual((result["backend"], result["outcome"]), (backend, "confirmed"))
+                self.assertEqual(self.calls[1].kwargs["timeout"], 20)
+                self.assertEqual(self.calls[-1].kwargs["timeout"], 20)
+
+    def test_posix_confirmation_must_match_last_and_exit_status(self):
+        for rc, reply in [(1, self.confirm), (0, self.confirm + "failed=true\n"),
+                          (0, self.confirm.replace("test-job ", "old ")), (0, self.confirm.split("last=")[0]),
+                          (0, self.confirm.replace("confirmed 2029", "reverted 2029"))]:
+            with self.subTest(reply=reply, rc=rc):
+                result = self.run_posix([(0, self.arm), (0, ""), (0, ""), (rc, reply)])
+                self.assertEqual(result["outcome"], "not-confirmed")
+
+    def test_posix_revert_requires_matching_reason_and_success(self):
+        for reason, tasks in [("failed", []), ("check-failed", [(0, "")])]:
+            receipt = self.revert.replace("(failed)", f"({reason})")
+            for rc, reply, expected in [(0, receipt, "reverted-now"), (1, receipt, "not-confirmed"),
+                                        (0, receipt.replace(reason, "timeout"), "not-confirmed"),
+                                        (0, receipt + "error=x\n", "not-confirmed")]:
+                with self.subTest(reason=reason, reply=reply, rc=rc):
+                    result = self.run_posix([(0, self.arm), *tasks, (1, "failure"), (rc, reply)])
+                    self.assertEqual(result["outcome"], expected)
+
+    def test_posix_window_cannot_restart_per_command_or_at_confirmation(self):
+        result = self.run_posix([(0, self.arm), (0, ""), (0, self.revert)], commands=2, elapsed=[0, 55, 61])
+        self.assertEqual(result["changed"], 1)
+        self.assertEqual(self.calls[1].kwargs["timeout"], 5)
+        self.assertIn("revert failed", self.calls[-1].args[3])
+        receipt = self.revert.replace("(failed)", "(expired)")
+        result = self.run_posix([(0, self.arm), (0, ""), (0, ""), (0, receipt)], elapsed=[0, 5, 10, 61])
+        self.assertEqual(result["outcome"], "reverted-now")
+        self.assertIn("revert expired", self.calls[-1].args[3])
+
+    def test_posix_no_login_after_expiry(self):
+        receipt = self.revert.replace("(failed)", "(expired)")
+        result = self.run_posix([(0, self.arm), (0, ""), (0, receipt)], elapsed=[0, 5, 61])
+        self.assertEqual(result["checks"], [])
+        self.assertIn("revert expired", self.calls[-1].args[3])
+
+    def test_posix_no_second_check_after_expiry(self):
+        receipt = self.revert.replace("(failed)", "(expired)")
+        result = self.run_posix([(0, self.arm), (0, ""), (0, ""), (0, ""), (0, receipt)],
+                                elapsed=[0, 5, 45, 50, 61], checks=["first", "second"])
+        self.assertEqual([x["check"] for x in result["checks"]], ["ssh", "first"])
+        self.assertEqual(self.calls[2].kwargs["timeout"], 15)
+        self.assertEqual(self.calls[3].kwargs["timeout"], 10)
+        self.assertIn("revert expired", self.calls[-1].args[3])
+
+    def test_synology_preview_discloses_detached_timer_limit(self):
+        with patch.object(asm, "routeros_commands", return_value=[]):
+            text = asm.macos_plan_text("test.yml", ["web"], "synology")
+            self.assertIn("detached timer lost on reboot", text)
+            self.assertNotIn("launchd", text)
+
     def test_approval_precedes_plan_and_guarded_apply(self):
         self.run_flow()
         self.assertEqual(self.order, ["approve", "plan", "run"], self.server._set.call_args)

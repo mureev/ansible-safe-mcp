@@ -1163,11 +1163,54 @@ def routeros_kv(text):
     return out
 
 
-def macos_plan_text(path, targets, timer='a launchd daemon'):
+def posix_receipt(rc, text, job_id, expected, directory, reason=None):
+    """Match only the collection guard's successful SSH response for this transition."""
+    if rc != 0:
+        return None
+    data = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition('=')
+        if not sep or key in data:
+            return None
+        data[key] = value
+    if data.get('id') != job_id or data.get('state') != expected:
+        return None
+    if expected == 'armed':
+        if set(data) != {'state', 'id', 'deadline', 'deadline_iso', 'backend', 'timer_alive'}:
+            return None
+        backends = {GUARD_DIR['macos']: ('launchd',), GUARD_DIR['synology']: ('systemd', 'detached')}
+        if data['backend'] not in backends.get(directory, ()) or data['timer_alive'] != 'yes':
+            return None
+        deadline = data['deadline']
+        if not re.fullmatch('[1-9][0-9]{0,10}', deadline):
+            return None
+        iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(int(deadline)))
+        if data['deadline_iso'] not in (deadline, iso):  # guard falls back to epoch seconds
+            return None
+    elif expected in ('confirmed', 'reverted'):
+        if set(data) != {'state', 'id', 'last'}:
+            return None
+        last = data['last'].rstrip(' ').split(' ')
+        suffix = ['(%s)' % reason] if expected == 'reverted' else []
+        if len(last) < 3 or last[0] != expected or last[2:] != [job_id] + suffix:
+            return None
+        try:
+            fmt = '%Y-%m-%dT%H:%M:%SZ'
+            if time.strftime(fmt, time.strptime(last[1], fmt)) != last[1]:
+                return None
+        except ValueError:
+            return None
+    else:
+        return None
+    return data
+
+
+def macos_plan_text(path, targets, kind='macos'):
     cmds = routeros_commands(path)
-    lines = ['%s: under the guard (snapshot of the paths you list + %s that restores them at the '
-             'deadline, also after a reboot), %d command%s run with sudo:' % (', '.join(targets), timer, len(cmds),
-                                                                          '' if len(cmds) == 1 else 's')]
+    timer = ('launchd checks the deadline even after reboot' if kind == 'macos' else
+             'systemd when available, otherwise a detached timer lost on reboot')
+    lines = ['%s: under the guard (snapshot of the paths you list for rollback at the deadline, %s), '
+             '%d command%s run with sudo:' % (', '.join(targets), timer, len(cmds), '' if len(cmds) == 1 else 's')]
     for name, c in cmds[:60]:
         lines.append('  > %s%s' % (c[:300], ('    # ' + name) if name else ''))
     lines.append('  · apply needs paths=[...]: the files and folders the commands change; only those are restored')
@@ -2589,7 +2632,7 @@ class Server:
                 self._approval_summary(approved),
                 plan_id,
                 {'routeros': routeros_plan_text, 'openwrt': openwrt_plan_text, 'macos': macos_plan_text,
-                 'synology': lambda p, t: macos_plan_text(p, t, 'a systemd timer'),
+                 'synology': lambda p, t: macos_plan_text(p, t, 'synology'),
                  'windows': windows_plan_text}[kind](path, targets))
             return Report(text, summary)
         plan = self._plan(path, limit, params, tag_args)
@@ -2711,7 +2754,7 @@ class Server:
             elif kind == 'windows':
                 preview = windows_plan_text(path, targets)
             elif kind in POSIX_SSH:
-                preview = macos_plan_text(path, targets, 'a launchd daemon' if kind == 'macos' else 'a systemd timer')
+                preview = macos_plan_text(path, targets, kind)
             else:
                 preview = ('The remote dry run will run after approval to check the change and discover rollback '
                            'paths. Use the Plan tool first if you want to review its diff before approving.')
@@ -2899,7 +2942,7 @@ class Server:
         return ok, True, how
 
     def _run_macos(self, job_id, path, vf, targets, checks, window, paths, services, D='/var/db/ansible-confirmed'):
-        """macOS and Synology: the collection's guard script installed over SSH (launchd or systemd backend); no
+        """macOS and Synology: the collection's guard script installed over SSH (launchd, systemd or detached); no
         Python needed on the host."""
         jd = os.path.join(self.cfg.jobs, job_id)
         progress = os.path.join(jd, 'progress.log')
@@ -2927,53 +2970,78 @@ class Server:
             lu, cu = hv['asm_look_user'], hv['asm_change_user']
             lk, ck = hv.get('asm_look_key'), hv.get('asm_change_key')
             r = results[host] = {'outcome': 'unknown', 'changed': 0}
+            # Start before arm so transport and snapshot time cannot enlarge the host window.
+            end = time.monotonic() + window
             rc, out = routeros.ssh_exec(hv, cu, kh, 'sudo -n /bin/sh -s', key=ck, timeout=90, stdin=arm_script + '\n')
-            data = routeros_kv(out)
-            if rc != 0 or data.get('state') != 'armed':
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' % (
-                    data.get('error') or out.strip()[-300:]))
+            data = posix_receipt(rc, out, job_id, 'armed', D)
+            if not data:
+                r.update(outcome='not-confirmed', detail='guard arm unverified, no tasks sent. '
+                         'Check host status before retrying.')
                 note('%s: %s' % (host, r['detail']))
                 continue
             r['deadline'] = data.get('deadline_iso')
+            r['backend'] = data['backend']
+
+            def remaining():
+                return int(min(end - time.monotonic(), int(data['deadline']) - time.time()))
+
             note('%s: guard armed (%s)' % (host, data.get('backend')))
             failed = None
             for name, c in routeros_commands(path):
+                budget = remaining()
+                if budget <= 0:
+                    failed = 'guard window exhausted before task'
+                    break
                 crc, cout = routeros.ssh_exec(hv, cu, kh, 'sudo -n /bin/sh -c %s' % q(c), key=ck,
-                                              timeout=max(30, min(window, 600)))
+                                              timeout=min(budget, 600))
                 if crc != 0:
                     failed = '%s: exit %s%s' % (name or c[:60], crc, (': ' + cout.strip()[-400:]) if cout.strip() else '')
                     break
                 r['changed'] += 1
 
-            def guard_cmd(action):
-                return routeros.ssh_exec(hv, cu, kh, '%s %s' % (G, action), key=ck, timeout=60)
+            def guard_cmd(action, timeout=60):
+                return routeros.ssh_exec(hv, cu, kh, '%s %s' % (G, action), key=ck, timeout=timeout)
             if failed:
                 rc, out = guard_cmd('revert failed %s' % job_id)
-                r.update(outcome='reverted-now' if routeros_kv(out).get('state') == 'reverted' else 'not-confirmed',
+                ok = posix_receipt(rc, out, job_id, 'reverted', D, 'failed')
+                r.update(outcome='reverted-now' if ok else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
             else:
-                rc, fresh = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=30)
-                r['checks'] = [{'check': 'ssh', 'ok': rc == 0, 'detail': 'fresh login as %s' % lu if rc == 0
-                                else fresh.strip()[-200:]}]
-                bad = rc != 0
-                for c in checks:
-                    if c in ('ssh', 'ping') or bad:
-                        continue
-                    crc, cout = routeros.ssh_exec(hv, cu, kh, c, key=ck, timeout=60)
-                    r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
-                    bad = bad or crc != 0
+                bad = False
+                r['checks'] = []
+                pending = ['ssh'] + [c for c in checks if c not in ('ssh', 'ping')]
+                for c in pending:
+                    budget = remaining()
+                    if budget <= 0:
+                        break
+                    if c == 'ssh':
+                        rc, out = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=min(30, budget))
+                        if rc == 0:
+                            out = 'fresh login as %s' % lu
+                    else:
+                        rc, out = routeros.ssh_exec(hv, cu, kh, c, key=ck, timeout=min(60, budget))
+                    r['checks'].append({'check': c, 'ok': rc == 0, 'detail': out.strip()[-200:]})
+                    if rc != 0:
+                        bad = True
+                        break
+                else:
+                    budget = remaining()
                 if bad:
                     rc, out = guard_cmd('revert check-failed %s' % job_id)
-                    ok = routeros_kv(out).get('state') == 'reverted'
+                    ok = posix_receipt(rc, out, job_id, 'reverted', D, 'check-failed')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
-                             detail='a check failed after the change' + ('' if ok else '; launchd reverts at the '
-                                                                                         'deadline'))
+                             detail='a check failed after the change' + ('' if ok else '; rollback unverified'))
+                elif budget <= 0:
+                    rc, out = guard_cmd('revert expired %s' % job_id)
+                    ok = posix_receipt(rc, out, job_id, 'reverted', D, 'expired')
+                    r.update(outcome='reverted-now' if ok else 'not-confirmed',
+                             detail='guard window exhausted before confirmation')
                 else:
-                    rc, out = guard_cmd('confirm %s' % job_id)
-                    if routeros_kv(out).get('state') == 'confirmed':
+                    rc, out = guard_cmd('confirm %s' % job_id, min(60, budget))
+                    if posix_receipt(rc, out, job_id, 'confirmed', D):
                         r['outcome'] = 'confirmed'
                     else:
-                        r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
+                        r.update(outcome='not-confirmed', detail='confirmation receipt unverified. Check host status.')
             note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)

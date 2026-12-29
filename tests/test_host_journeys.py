@@ -24,6 +24,8 @@ class HostJourneys(unittest.TestCase):
         self.pins.write_text("web.example.test ssh-ed25519 original\n")
         self.cfg = SimpleNamespace(state=tmp.name, inventory=str(self.inventory),
                                    known_hosts=str(self.pins), ask_in_chat=Mock())
+        asm.save_inventory(self.cfg, {"all": {"hosts": {}, "children": {}}})
+        self.empty_inventory = self.inventory.read_bytes()
         # Bypass startup, which otherwise initializes the user's project.
         server = asm.Server.__new__(asm.Server)
         server.cfg = self.cfg
@@ -186,7 +188,7 @@ class HostJourneys(unittest.TestCase):
                 self.add(**options)
         self.contact.assert_not_called()
         self.ask.assert_not_called()
-        self.assertFalse(self.inventory.exists())
+        self.assertEqual(self.inventory.read_bytes(), self.empty_inventory)
 
     def test_failed_first_contact_never_asks_or_pins(self):
         before = self.pins.read_bytes()
@@ -205,7 +207,7 @@ class HostJourneys(unittest.TestCase):
                 with self.assertRaisesRegex(asm.ToolError, reason):
                     self.add(**options)
                 self.assertEqual(self.pins.read_bytes(), before)
-                self.assertFalse(self.inventory.exists())
+                self.assertEqual(self.inventory.read_bytes(), self.empty_inventory)
                 self.assertFalse(list((self.root / "tmp").iterdir()))
         self.ask.assert_not_called()
         self.ssh.assert_not_called()

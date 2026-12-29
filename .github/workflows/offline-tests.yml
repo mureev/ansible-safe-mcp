@@ -44,6 +44,7 @@ jobs:
           python -B tests/test_approval_scope.py
           python -B tests/test_tool_contract.py
           python -B tests/test_project_in_repo.py
+          python -B tests/test_project_journeys.py
           python -B tests/test_redact.py
       - name: Test captured inputs with Ansible
         run: python -B tests/test_staged_ansible.py

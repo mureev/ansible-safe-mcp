@@ -165,7 +165,8 @@ class Observation(unittest.TestCase):
         self.assertFalse(result['confirmed'])
 
     def test_wrong_device_receipt_cannot_inherit_requested_id(self):
-        for receipt in ({}, dict(id='other'), dict(id='job', reverted=True), dict(id='job', confirmed=False)):
+        for receipt in ({}, dict(id='other'), dict(id='job', reverted=True), dict(id='job', confirmed=False),
+                        dict(id='job', unreachable=True), dict(id='job', skipped=True)):
             action = ActionModule.__new__(ActionModule)
             action._task = SimpleNamespace(args=dict(id='job', require_observer=True), check_mode=False)
             action._connection = Mock()
@@ -178,7 +179,8 @@ class Observation(unittest.TestCase):
             self.assertFalse(result['confirmed'])
 
     def test_denial_needs_an_exact_revert_receipt(self):
-        for receipt in ({}, dict(id='other'), dict(id='job', failed=True), dict(id='job', unreachable=True)):
+        for receipt in ({}, dict(id='other'), dict(id='job', failed=True), dict(id='job', unreachable=True),
+                        dict(id='job', confirmed=True), dict(id='job', reverted=False)):
             action = ActionModule.__new__(ActionModule)
             action._task = SimpleNamespace(args=dict(id='job', require_observer=True), check_mode=False)
             action._connection = Mock()

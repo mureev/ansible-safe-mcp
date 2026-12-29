@@ -130,7 +130,8 @@ class ActionModule(ActionBase):
                 reverted = r.get('state') == 'reverted'
                 if args.get('require_observer'):
                     reverted = bool(reverted and want and r.get('id') == want and not r.get('failed')
-                                    and not r.get('unreachable') and not r.get('skipped'))
+                                    and not r.get('unreachable') and not r.get('skipped')
+                                    and not r.get('confirmed') and r.get('reverted', True) is True)
                     if reverted:
                         result['id'] = want
                 if reverted:
@@ -151,7 +152,8 @@ class ActionModule(ActionBase):
 
         r = self._module('mureev.confirmed.confirm', {'id': st.get('id'), 'state_dir': sd}, task_vars)
         if args.get('require_observer') and r.get('state') == 'confirmed' and (
-                r.get('failed') or r.get('reverted') or r.get('confirmed', True) is not True
+                r.get('failed') or r.get('unreachable') or r.get('skipped')
+                or r.get('reverted') or r.get('confirmed', True) is not True
                 or not want or r.get('id') != want):
             result.update(failed=True, confirmed=False, state='confirmed',
                           msg='host reported confirmation without a matching receipt')

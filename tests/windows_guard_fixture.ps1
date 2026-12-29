@@ -59,7 +59,37 @@ Move-Item "$base/held" "$base/snap/file1"
 RunGuard revert current state=reverted
 if ((Get-Content /tmp/data) -ne 'original') { throw 'restore failed' }
 if ((Get-Content /tmp/second) -ne 'original2') { throw 'second file not restored' }
+RunGuard arm slow state=armed
+foreach ($attempt in 1,2) {
+    Set-Content /tmp/data "late-$attempt"
+    $result = & /tmp/guard.ps1 -Action revert -Id slow -Why timeout
+    if ($result -notcontains 'state=retry-required') { throw 'timer consumed the snapshot' }
+    if ((Get-Content /tmp/data) -ne 'original') { throw 'timeout restore failed' }
+    RunGuard arm other 'error=another change is armed here; confirm or revert it first'
+    RunGuard revert other 'error=wrong change id'
+}
+Set-Content /tmp/data delayed
+RunGuard revert slow state=reverted
+if ((Get-Content /tmp/data) -ne 'original') { throw 'late write survived recovery' }
+
+foreach ($name in 'guard.log','last') {
+    RunGuard arm logging state=armed
+    Set-Content /tmp/data changed
+    Remove-Item -LiteralPath "$base/$name"
+    New-Item -ItemType Directory -Path "$base/$name" | Out-Null
+    $failed = $false
+    try { & /tmp/guard.ps1 -Action revert -Id logging } catch { $failed = $true }
+    if (-not $failed -or -not (Test-Path "$base/snap/manifest.json") -or
+        -not (Test-Path "$base/reverting")) { throw 'lost snapshot after journal failure' }
+    Remove-Item -LiteralPath "$base/$name" -Force
+    RunGuard revert logging state=reverted
+    if ((Get-Content /tmp/data) -ne 'original') { throw 'retry after journal failure failed' }
+}
+# Simulate interruption after the marker is retired, before snapshot cleanup.
+New-Item -ItemType Directory -Path "$base/snap" | Out-Null
+Set-Content "$base/snap/stale" stale
 RunGuard arm next state=armed
+if (Test-Path "$base/snap/stale") { throw 'orphan snapshot retained' }
 RunGuard revert current 'error=wrong change id'
 Set-Content /tmp/data confirmed
 RunGuard confirm next state=confirmed

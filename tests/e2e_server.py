@@ -141,7 +141,7 @@ motd = """- hosts: web
 t, e = tool('playbook', action='write', path='playbooks/motd.yml', content=motd)
 check('write a clean playbook with params', not e and 'Lint: clean' in t and 'Syntax: ok' in t and 'message' in t, t)
 t, e = tool('plan', playbook='playbooks/motd.yml', params={'message': 'hello'})
-check('plan: shows the diff, not approved yet', not e and '+hello' in t and 'not approved yet' in t
+check('plan: shows the diff, not approved yet', not e and '+hello' in t and 'local approval required' in t
       and '/etc/asm-motd' in t, t)
 check('plan changed nothing', not os.path.exists('/etc/asm-motd'))
 t, e = tool('apply', playbook='playbooks/motd.yml', params={'message': 'hello'}, window='30s')
@@ -258,17 +258,10 @@ tool('playbook', action='write', path='playbooks/mac-ok.yml', content=mac_ok)
 t, e = tool('apply', playbook='playbooks/mac-ok.yml', window='60s')
 check('macos path: refuses without paths', e and 'paths=' in t, t)
 t, e = tool('apply', playbook='playbooks/mac-ok.yml', window='60s', paths=['/etc/asm-mac'])
-check('macos path: guard sent over SSH, change confirmed', 'CONFIRMED' in t and open('/etc/asm-mac').read() == 'mac\n', t)
-mac_bad = """- hosts: macbox
-  become: true
-  gather_facts: false
-  tasks:
-    - ansible.builtin.raw: echo changed > /etc/asm-mac
-    - ansible.builtin.raw: exit 4
-"""
-tool('playbook', action='write', path='playbooks/mac-bad.yml', content=mac_bad)
-t, e = tool('apply', playbook='playbooks/mac-bad.yml', window='60s', paths=['/etc/asm-mac'])
-check('macos path: a failing command restores the file', 'REVERTED' in t and open('/etc/asm-mac').read() == 'mac\n', t)
+# This Linux fixture cannot supply a launchd receipt. The DSM block below
+# exercises successful POSIX delivery and rollback using a Linux timer.
+check('macos path: a Linux timer cannot authorize a macOS write',
+      'guard arm unverified' in t and not os.path.exists('/etc/asm-mac'), t)
 mac_mod = """- hosts: macbox
   become: true
   gather_facts: false
@@ -376,6 +369,10 @@ if os.path.exists('/usr/local/bin/owrt-shell'):
     shutil.rmtree('/tmp/fakeowrt', ignore_errors=True)
     os.makedirs('/tmp/fakeowrt/etc/config')
     os.makedirs('/tmp/fakeowrt/tmp')
+    os.makedirs('/tmp/fakeowrt/sbin')
+    with open('/tmp/fakeowrt/sbin/reload_config', 'w') as f:
+        f.write('#!/bin/sh\ntouch "$R/tmp/reloaded"\n')
+    os.chmod('/tmp/fakeowrt/sbin/reload_config', 0o755)
     with open('/tmp/fakeowrt/etc/config/network', 'w') as f:
         f.write("config interface 'lan'\n\toption proto 'static'\n")
     subprocess.run(['chown', '-R', 'owrt', '/tmp/fakeowrt'])
@@ -414,9 +411,11 @@ if os.path.exists('/usr/local/bin/owrt-shell'):
     tool('playbook', action='write', path='playbooks/owrt-lock.yml', content=lock)
     t0 = time.time()
     t, e = tool('apply', playbook='playbooks/owrt-lock.yml', window='20s')
-    check('openwrt: lockout NOT CONFIRMED', 'NOT CONFIRMED' in t and os.path.exists('/tmp/fakeowrt/etc/config/locked'), t)
+    check('openwrt: lockout leaves restore unknown', 'UNKNOWN' in t and 'Restore unverified' in t and
+          os.path.exists('/tmp/fakeowrt/etc/config/locked'), t)
     time.sleep(max(0, 26 - (time.time() - t0)))
-    check('openwrt: the device put itself back', not os.path.exists('/tmp/fakeowrt/etc/config/locked'))
+    check('openwrt: the device put itself back', not os.path.exists('/tmp/fakeowrt/etc/config/locked') and
+          os.path.exists('/tmp/fakeowrt/tmp/reloaded'))
     t, e = tool('look', hosts='owrt', read='guard')
     check('openwrt: guard status shows the revert', 'reverted' in t and '(timeout)' in t, t)
     bad = """- hosts: owrt

@@ -18,8 +18,8 @@ log() {
 }
 reload() {
   rc="$R/sbin/reload_config"
-  [ -x "$rc" ] || rc=$(command -v reload_config 2>/dev/null)
-  if [ -n "$rc" ]; then "$rc" >/dev/null 2>&1 || say "reload_config failed"; else say "reload_config not found"; fi
+  if [ ! -x "$rc" ] && [ -z "$R" ]; then rc=$(command -v reload_config 2>/dev/null); fi
+  [ -n "$rc" ] && [ -x "$rc" ] && "$rc" >/dev/null 2>&1
 }
 stop_timer() {
   [ -f "$G/timer.pid" ] && kill "$(cat "$G/timer.pid")" 2>/dev/null
@@ -68,11 +68,13 @@ arm() {
   tar -C "$R/" -czf "$G/snapshot.tgz.new.$$" $present || {
     rm -f "$G/snapshot.tgz.new.$$"; say "snapshot failed"; return 4;
   }
-  ls "$R/etc/config" > "$G/config.list.new.$$" 2>/dev/null
-  echo $(( $(date +%s) + secs )) > "$G/armed.new.$$"
-  mv "$G/snapshot.tgz.new.$$" "$G/snapshot.tgz"
-  mv "$G/config.list.new.$$" "$G/config.list"
-  mv "$G/armed.new.$$" "$G/armed"
+  if ! ls -1 "$R/etc/config" > "$G/config.list.new.$$" 2>/dev/null ||
+     ! echo $(( $(date +%s) + secs )) > "$G/armed.new.$$" ||
+     ! mv "$G/snapshot.tgz.new.$$" "$G/snapshot.tgz" ||
+     ! mv "$G/config.list.new.$$" "$G/config.list" ||
+     ! mv "$G/armed.new.$$" "$G/armed"; then
+    say "could not publish snapshot and deadline"; return 4
+  fi
   # Keep the lock until the script exits, after the timer is registered: a cancel from another
   # route must not take the lock in the gap, delete armed, and let this arm start a timer anyway.
   # The EXIT trap releases it.
@@ -84,11 +86,12 @@ arm() {
 }
 
 cancel() {
-  if [ ! -e "$G/armed" ]; then say "no guard armed"; [ -f "$G/last" ] && cat "$G/last"; return 0; fi
+  [ -e "$G/armed" ] || { say "no active guard to cancel"; return 3; }
   if ! lock_acquire; then say "another arm is in progress"; return 3; fi
   trap lock_release 0
   trap 'lock_release; exit 3' 1 2 15
-  rm -f "$G/armed"
+  # Compete with the timer's rename. Only the winner owns the snapshot.
+  rm "$G/armed" 2>/dev/null || { say "cancel lost the guard"; return 3; }
   stop_timer
   rm -f "$G/snapshot.tgz" "$G/config.list"
   lock_release
@@ -100,22 +103,40 @@ cancel() {
 
 revert() {
   why=${1:-manual}
-  if [ ! -e "$G/armed" ]; then say "no guard armed: nothing to revert"; [ -f "$G/last" ] && cat "$G/last"; return 0; fi
-  mv "$G/armed" "$G/reverting" 2>/dev/null || return 0   # one revert at a time
+  # No job ID in this protocol. Never replay a previous result or retry blindly.
+  mv "$G/armed" "$G/reverting" 2>/dev/null || { say "no active guard to revert"; return 3; }
   [ "$why" = timeout ] || stop_timer
-  # config files the change created go; everything in the snapshot comes back
+  # Missing metadata must never be treated as an empty original configuration.
+  if ! tar -tzf "$G/snapshot.tgz" >/dev/null; then
+    say "restore incomplete: inspect snapshot and file list"; return 6
+  fi
+  cleanup_ok=yes
+  [ -f "$G/config.list" ] || cleanup_ok=no
   for f in "$R"/etc/config/*; do
-    [ -e "$f" ] || continue
-    grep -qx "$(basename "$f")" "$G/config.list" 2>/dev/null || rm -f "$f"
+    [ -f "$G/config.list" ] || break
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    grep -Fx -e "${f##*/}" "$G/config.list" >/dev/null 2>&1
+    case $? in
+      0) ;;
+      1) rm -f "$f" || cleanup_ok=no ;;
+      *) cleanup_ok=no; break ;;
+    esac
   done
   if ! tar -C "$R/" -xzf "$G/snapshot.tgz"; then
     log "restore FAILED ($why)"; say "restore FAILED: the snapshot is kept at $G/snapshot.tgz"; return 6
   fi
-  rm -rf "$R/tmp/.uci"
-  reload
-  rm -f "$G/reverting" "$G/snapshot.tgz" "$G/config.list" "$G/timer.pid"
+  # Still try to reactivate restored networking after an incomplete file cleanup.
+  rm -rf "$R/tmp/.uci" || cleanup_ok=no
+  reload || cleanup_ok=no
+  if [ "$cleanup_ok" != yes ]; then
+    log "reload incomplete ($why)"
+    say "reload incomplete: snapshot retained for manual recovery"
+    return 6
+  fi
+  rm -f "$G/snapshot.tgz" "$G/config.list" "$G/timer.pid" || return 6
   log "reverted ($why)"
   echo "reverted $(date -u +%Y-%m-%dT%H:%M:%SZ) ($why)" > "$G/last"
+  rm "$G/reverting" || return 6
   say "reverted ($why)"
 }
 
@@ -126,7 +147,7 @@ status() {
     [ -f "$G/timer.pid" ] && kill -0 "$(cat "$G/timer.pid")" 2>/dev/null && alive=yes
     say "ARMED: reverts in $(( d - $(date +%s) ))s (deadline $d), timer running: $alive"
   elif [ -e "$G/reverting" ]; then
-    say "reverting now"
+    say "restore in progress or incomplete: inspect snapshot and reload before retrying"
   else
     say "not armed"
   fi

@@ -267,7 +267,8 @@ class ApprovalOrderTest(unittest.TestCase):
         original = play.read_text()
         for endpoint in ("", "/example/observer"):
             self.server.cfg.observer_socket = endpoint
-            with patch.object(asm, "load_inventory") as load, patch.object(self.server, "_commit") as commit:
+            original_paths = set(project.rglob("*"))
+            with patch.object(asm, "load_inventory") as load:
                 for path in ("playbooks/test.yml", "oneoffs/work.yml", "roles/app/tasks/main.yml", "checks/linux/test.sh"):
                     for action in ("write", "delete"):
                         with self.assertRaisesRegex(asm.ToolError, "observer mode"):
@@ -275,7 +276,7 @@ class ApprovalOrderTest(unittest.TestCase):
                 with self.assertRaisesRegex(asm.ToolError, "observer mode"):
                     self.server.t_hands(dict(hosts="web", why="example", steps=["true"], paths=["/tmp/example"]))
                 load.assert_not_called()
-                commit.assert_not_called()
+                self.assertEqual(set(project.rglob("*")), original_paths)
             self.assertEqual(self.server.t_playbook(dict(action="read", path="playbooks/test.yml")), original)
             self.assertIn("playbooks/test.yml", self.server.t_playbook({}))
             self.assertIn("Lint:", self.server.t_playbook(dict(action="lint", path="playbooks/test.yml")))

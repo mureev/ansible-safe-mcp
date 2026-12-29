@@ -1208,7 +1208,8 @@ else:
         (directory / "child.yml").write_text("- ansible.builtin.import_playbook: leaf.yml\n")
         leaf = directory / "leaf.yml"
         leaf.write_text("- hosts: web\n  name: First version\n")
-        digest = lambda: self.real_version_hash(self.server.cfg, "playbooks/test.yml", ["web"])
+        def digest():
+            return self.real_version_hash(self.server.cfg, "playbooks/test.yml", ["web"])
         baseline = digest()
         (directory / "other.yml").write_text("- hosts: web\n")
         self.assertNotEqual(baseline, digest())
@@ -1241,7 +1242,8 @@ else:
         cfg = SimpleNamespace(project=str(project), state=str(root / "state"))
         staged = asm.stage_project(cfg, "playbooks/test.yml", str(root / "captured"))
         staged_project = Path(staged.project)
-        digest = lambda stage: self.real_version_hash(stage, "playbooks/test.yml", ["web"])
+        def digest(stage):
+            return self.real_version_hash(stage, "playbooks/test.yml", ["web"])
         original = digest(staged)
         same_version = asm.stage_project(cfg, "playbooks/test.yml", str(root / "other-job"))
         self.assertEqual(original, digest(same_version))

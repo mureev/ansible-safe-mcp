@@ -14,10 +14,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "server"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import ansible_safe_mcp as asm
 
+HERE = Path(__file__).resolve().parent
 GUARD = HERE.parent / "server" / "openwrt_guard.sh"
 
 

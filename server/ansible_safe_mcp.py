@@ -5036,7 +5036,7 @@ def S(desc, **kw):
     return d
 
 
-def I(desc):
+def integer_field(desc):
     return {'type': 'integer', 'description': desc}
 
 
@@ -5074,7 +5074,7 @@ TOOLS = [
          'name': S('the host\'s name in the inventory (letters, digits, . _ -), e.g. web-1'),
          'new_name': S('rename: the host\'s new name'),
          'address': S('add: IP address or DNS name; 127.0.0.1 for a host behind a reverse tunnel on its jump'),
-         'port': I('add: SSH port. Default 22'),
+         'port': integer_field('add: SSH port. Default 22'),
          'kind': S('add: linux (default), macos, synology, routeros, openwrt, windows, or jump (a bastion that '
                    'only carries connections)', enum=list(KINDS)),
          'look_user': S('add: the account that only reads (no sudo; RouterOS: a read-only group)'),
@@ -5108,14 +5108,14 @@ TOOLS = [
          'command': S('a read-only shell command (PowerShell on Windows, RouterOS CLI on routers), run as the look '
                       'account'),
          'check': S('a check script name from checks/<kind>/, e.g. docker or estate-audit'),
-         'wait_s': I('check=: seconds to wait for the answer (the first run of a script version waits for the '
+         'wait_s': integer_field('check=: seconds to wait for the answer (the first run of a script version waits for the '
                      'user\'s dialog) before returning a job id (5-70). Default 60'),
          'unit': S('read=logs: a systemd unit, e.g. nginx'),
          'container': S('read=logs: a container name'),
          'since': S('read=logs: journalctl --since value, e.g. "1 hour ago"'),
          'grep': S('read=logs: keep lines matching this extended regex'),
-         'lines': I('read=logs: how many lines. Default 200'),
-         'timeout': I('seconds per host before giving up. Default 120 (check: 180); a call answers within ~80 s, so '
+         'lines': integer_field('read=logs: how many lines. Default 200'),
+         'timeout': integer_field('seconds per host before giving up. Default 120 (check: 180); a call answers within ~80 s, so '
                       'read slow hosts or long checks one or two at a time')}, 'required': ['hosts']},
      'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': True}},
     {'name': 'backup', 'title': 'Backup',
@@ -5161,7 +5161,7 @@ TOOLS = [
          'params': {'type': 'object', 'description': 'values for the playbook\'s declared asm_params'},
          'window': S('rollback window for exact approval IDs, matching apply. Default 10m'),
          'tags': TAGS, 'skip_tags': SKIP_TAGS,
-         'wait_s': I('seconds to wait for the answer before returning a job id (5-70). Default 60')},
+         'wait_s': integer_field('seconds to wait for the answer before returning a job id (5-70). Default 60')},
         'required': ['playbook']},
      'outputSchema': JOB_SUMMARY_SCHEMA,
      'annotations': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': True}},
@@ -5192,7 +5192,7 @@ TOOLS = [
          'paths': A('extra absolute paths to snapshot and restore on a revert (required on Windows, macOS, '
                     'Synology: the files and registry keys the commands change)'),
          'services': A('extra systemd units to restart after a revert'),
-         'wait_s': I('seconds to wait before returning a job id (up to 70). Default 55')}, 'required': ['playbook']},
+         'wait_s': integer_field('seconds to wait before returning a job id (up to 70). Default 55')}, 'required': ['playbook']},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False,
                      'openWorldHint': True}},
     {'name': 'hands', 'title': 'Remote hands',
@@ -5210,7 +5210,7 @@ TOOLS = [
          'services': A('systemd units to restart after a revert'),
          'window': S('time to confirm before the host reverts. Default 10m'),
          'checks': A('as in apply: ssh (default), service:NAME, port:N, url:URL or a command'),
-         'wait_s': I('seconds to wait before returning a job id (5-70). Default 60')},
+         'wait_s': integer_field('seconds to wait before returning a job id (5-70). Default 60')},
          'required': ['hosts', 'why', 'steps']},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False,
                      'openWorldHint': True}},
@@ -5222,7 +5222,7 @@ TOOLS = [
          'id': S('the job id an apply or plan returned'),
          'action': S('status (default), list, extend or revert', enum=['status', 'list', 'extend', 'revert']),
          'window': S('extend: the new time to confirm, e.g. 20m'),
-         'wait_s': I('status: seconds to wait for it to finish (up to 70). Default 0')}},
+         'wait_s': integer_field('status: seconds to wait for it to finish (up to 70). Default 0')}},
      'outputSchema': {'type': 'object', 'oneOf': [JOB_SUMMARY_SCHEMA, {
          'type': 'object', 'properties': {'jobs': {'type': 'array', 'items': JOB_SUMMARY_SCHEMA}},
          'required': ['jobs'],
@@ -5246,7 +5246,7 @@ TOOLS = [
                     'test. Contacts no hosts, runs no Ansible and records no permissions. The result reports '
                     'whether the client returned an explicit decision.',
      'inputSchema': {'type': 'object', 'properties': {
-         'timeout_s': I('seconds to wait for the card response, between 5 and 65. Default 60')}},
+         'timeout_s': integer_field('seconds to wait for the card response, between 5 and 65. Default 60')}},
      'annotations': {'readOnlyHint': True, 'idempotentHint': False, 'openWorldHint': False}},
 ]
 for _t in TOOLS:

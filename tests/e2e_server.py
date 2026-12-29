@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """End-to-end test of the MCP server over stdio, against a disposable SSH host on 127.0.0.1:2222 with accounts
 `look` (no sudo) and `change` (sudo) that accept the key in $ASM_TEST_KEY. Destructive to that host."""
-import json, os, re, shutil, subprocess, sys, time
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W = '/tmp/asm-e2e'
@@ -569,7 +576,6 @@ check('job left running by a stopped server: reported as interrupted', 'INTERRUP
 lines = open(W + '/state/audit.jsonl').read().splitlines()
 ok = True
 prev = '0' * 64
-import hashlib
 for line in lines:
     r = json.loads(line)
     h = r.pop('hash')

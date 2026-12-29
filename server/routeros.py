@@ -229,7 +229,7 @@ class SafeModeSession:
             if self.exited:
                 return False
             self._send('\r')
-            last = self._wait(lambda fresh, l: l if PROMPT.search(fresh) else None, timeout, 'the prompt')
+            last = self._wait(lambda fresh, line: line if PROMPT.search(fresh) else None, timeout, 'the prompt')
             return PROMPT.search(last).group(1) == '<SAFE>'
 
     def commit(self, expires):

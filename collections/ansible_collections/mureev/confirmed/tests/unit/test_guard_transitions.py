@@ -1,4 +1,5 @@
 """Exercise the POSIX guard with a fake scheduler, without system services or root."""
+import fcntl
 import importlib.util
 import os
 from pathlib import Path
@@ -118,12 +119,29 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         self.script.write_text(guard.GUARD_SH.replace(entry, FAKE_SCHEDULER + entry))
         # macOS provides flock(2) even when the flock command is absent.
         flock = self.state / "flock"
+        # Keep interpreter startup hooks out of the fake utility's timing.
         flock.write_text(
-            "#!/usr/bin/env python3\n"
+            "#!/bin/sh\n"
+            "exec python3 -I -S - \"$@\" <<'PY'\n"
             "import fcntl, sys\n"
-            "fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX)\n"
+            "flag, fd = sys.argv[1:]\n"
+            "fcntl.flock(int(fd), {'-x': fcntl.LOCK_EX, '-u': fcntl.LOCK_UN}[flag])\n"
+            "PY\n"
         )
         flock.chmod(0o700)
+
+    def test_lock_helper_releases_the_inherited_descriptor(self):
+        path = self.state / "test.lock"
+        with path.open("w") as owner, path.open("r+") as contender:
+            def invoke(flag):
+                subprocess.run([self.state / "flock", flag, str(owner.fileno())],
+                               pass_fds=(owner.fileno(),), check=True, timeout=5)
+
+            invoke("-x")
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            invoke("-u")
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def run_guard(self, *args, background=False, **env):
         command = ["/bin/sh", str(self.script), *map(str, args)]

@@ -32,6 +32,23 @@ class PendingGuardRead(unittest.TestCase):
                     path.unlink()
 
 
+    def test_guard_publication_preserves_a_pending_timer_script(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            def publish(body):
+                return subprocess.run(["sh", "-ec", asm.publish_guard_script(root, body)],
+                                      capture_output=True, text=True)
+            target = Path(root) / "guard.sh"
+            self.assertEqual(publish("original").returncode, 0)
+            before = target.stat()
+            self.assertEqual(publish("original").returncode, 0)
+            self.assertEqual(publish("replacement").returncode, 5)
+            self.assertEqual(target.read_text(), "original\n")
+            self.assertEqual(before.st_ino, target.stat().st_ino)
+            self.assertEqual(before.st_mtime_ns, target.stat().st_mtime_ns)
+            self.assertEqual(list(Path(root).iterdir()), [target])
+
+
 class ApprovalOrderTest(unittest.TestCase):
     def context(self, manager):
         value = manager.__enter__()
@@ -226,6 +243,17 @@ class ApprovalOrderTest(unittest.TestCase):
             for rc, text in ((1, good), (0, good + "error=bad"), (0, good + "id=job"),
                              (0, "state=idle\n" + good), (0, good.replace("job", "old")), (0, "state=" + state)):
                 self.assertFalse(asm.guard_receipt(rc, text, "job", state))
+
+    def test_approval_explains_uncertain_recovery(self):
+        with patch.object(asm, "ask", return_value=(False, "declined")) as ask:
+            type(self.server)._approve(self.server, "sample.yml", ["web"], "version", {}, 60, "")
+        self.assertIn("verify recovery independently", ask.call_args.args[2])
+
+    def test_windows_installer_respects_committed_cleanup(self):
+        installer = asm.windows.install_guard_script()
+        check = installer.index("Test-Path (Join-Path $D 'committed')")
+        self.assertLess(check, installer.index("throw 'guard active'"))
+        self.assertLess(check, installer.index("icacls.exe"))
 
     def test_other_platforms_revert_on_observer_denial(self):
         self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")

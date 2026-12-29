@@ -84,9 +84,22 @@ Check Task Scheduler, snapshot permissions and
 actual recovery on a disposable Windows machine before relying on this change.
 The Linux PowerShell fixture simulates scheduler and ACL calls.
 
+On macOS and Synology the SSH installer reuses an identical guard script and refuses
+a different version. Complete pending work before an administrator replaces the guard.
+On launchd and detached timers, a confirming marker may belong to a live worker.
+If confirmation was interrupted, preserve the snapshot, establish that the worker stopped
+and reconcile service state manually. Automatic recovery is unverified in this state.
+
+On Windows, a committed marker means the change was kept but cleanup is incomplete.
+After checking the job ID and host state, an administrator can finish cleanup by confirming
+the same job. The already-committed result cannot serve as a fresh confirmation.
+
 OpenWrt requires the same job ID for arm, cancel and revert. Finish older guards
 before upgrading any client. A failed reload retains the snapshot and reverting
-marker. Inspect them before retrying with the original ID. The controller checks
+marker. Unexpected paths after extraction also stop recovery before reload. Restored
+network settings may still be inactive, so arrange independent access before starting.
+Inspect the remaining files
+and resolve ownership before retrying with the original ID. The controller checks
 UCI before and after the operation. Matching UCI does not establish runtime or
 non-UCI restoration. The timer and snapshot are in RAM and cannot survive reboot.
 

@@ -382,6 +382,22 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         self.assertTrue((self.state / "reverting").exists())
         self.assertEqual((self.state / "schedules").read_text(), "120 current\n")
 
+    def test_interrupted_confirmation_is_not_idle_without_a_transition_lock(self):
+        for backend in ("launchd", "detached"):
+            with self.subTest(backend=backend):
+                self.assertEqual(self.run_guard("arm", backend, 120, self.request(backend)).returncode, 0)
+                (self.state / "backend").write_text(backend + "\n")
+                stopped = self.run_guard("confirm", backend, CANCEL_EXIT="after")
+                self.assertEqual(stopped.returncode, 98)
+                self.assertIn("state=confirming", self.run_guard("status").stdout)
+                self.assertEqual(guard.read_state(str(self.state))["state"], "confirming")
+                self.assertEqual(self.run_guard("confirm", backend).returncode, 5)
+                self.assertEqual(self.run_guard("revert", "manual", backend).returncode, 7)
+                self.assertTrue((self.state / "snap").exists())
+                # The fixture knows the original process has exited. Restore the fixture manually.
+                (self.state / "confirming").rename(self.state / "armed")
+                self.assertEqual(self.run_guard("revert", "manual", backend).returncode, 0)
+
     def test_interrupted_extension_is_visible_and_recoverable(self):
         for backend in ("detached", "launchd"):
             for phase in ("before", "after", "scheduling"):

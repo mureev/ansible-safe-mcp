@@ -10,12 +10,17 @@ function New-ScheduledTaskAction { param($Execute, $Argument) $global:scheduled 
 function New-ScheduledTaskTrigger { param($At) $global:nextRun = $At }
 function New-ScheduledTaskSettingsSet {}
 function New-ScheduledTaskPrincipal {}
-function Register-ScheduledTask {}
-function Unregister-ScheduledTask {}
+function Register-ScheduledTask { $global:registered = $true }
+function Unregister-ScheduledTask {
+    if ($scenario -eq 'retained') { return }
+    $global:registered = $false
+    if ($scenario -eq 'interrupt') { throw 'injected interruption' }
+}
 function Get-ScheduledTask {
+    if (-not $global:registered) { return }
     $triggers = @(@{Enabled=($scenario -ne 'disabled')})
     if ($scenario -eq 'missing') { $triggers = @() }
-    return @{State='Ready'; Actions=@(@{Execute=$program; Arguments=$scheduled}); Triggers=$triggers}
+    return @{TaskPath=$TaskPath; TaskName=$TaskName; State='Ready'; Actions=@(@{Execute=$program; Arguments=$scheduled}); Triggers=$triggers}
 }
 function Get-ScheduledTaskInfo {
     if ($scenario -eq 'late') { return @{NextRunTime=$nextRun.AddHours(1)} }
@@ -52,6 +57,30 @@ RunGuard revert current 'error=wrong change id'
 Set-Content /tmp/data confirmed
 RunGuard confirm next state=confirmed
 if ((Get-Content /tmp/data) -ne 'confirmed') { throw 'confirm failed' }
+RunGuard arm retained state=armed
+$scenario = 'retained'
+RunGuard confirm retained 'error=committed but timer cleanup incomplete'
+RunGuard status retained state=committed
+$scenario = 'ok'
+RunGuard confirm retained state=already-committed
+RunGuard arm cleanup state=armed
+Set-Content /tmp/data kept
+$scenario = 'interrupt'
+try {
+    RunGuard confirm cleanup state=confirmed
+    throw 'interruption was not injected'
+} catch {
+    if ($_.Exception.Message -ne 'injected interruption') { throw }
+}
+$scenario = 'ok'
+if ($global:registered -or (Test-Path "$base/armed")) { throw 'lost decision' }
+RunGuard status cleanup state=committed
+RunGuard revert cleanup 'error=change already committed'
+RunGuard arm other 'error=another change is armed here; confirm or revert it first'
+RunGuard confirm other 'error=wrong change id'
+RunGuard confirm cleanup state=already-committed
+RunGuard status cleanup state=idle
+if ((Get-Content /tmp/data) -ne 'kept') { throw 'late rollback after commit' }
 function Test-Path {
     param($LiteralPath, $ErrorAction)
     if ($LiteralPath -eq 'Registry::HKEY_LOCAL_MACHINE\Fixture') { return $global:exists }

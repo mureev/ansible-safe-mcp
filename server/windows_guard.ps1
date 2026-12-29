@@ -19,6 +19,7 @@ $D = Join-Path $env:ProgramData 'asm-guard'
 $Snap = Join-Path $D 'snap'
 $Armed = Join-Path $D 'armed'
 $Reverting = Join-Path $D 'reverting'
+$Committed = Join-Path $D 'committed'
 $TaskPath = '\ansible-safe\'
 $TaskName = 'asm-guard-revert'
 
@@ -65,7 +66,7 @@ switch ($Action) {
     try {
       try { $held = $Lock.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
       if (-not $held) { 'error=another arm is already in progress'; exit 3 }
-      if ((Test-Path -LiteralPath $Armed) -or (Test-Path -LiteralPath $Reverting)) {
+      if ((Test-Path -LiteralPath $Armed) -or (Test-Path -LiteralPath $Reverting) -or (Test-Path -LiteralPath $Committed)) {
         'error=another change is armed here; confirm or revert it first'; exit 3
       }
       if ($Id -notmatch '^[A-Za-z0-9_.-]{1,64}$') { 'error=bad id'; exit 2 }
@@ -146,18 +147,29 @@ switch ($Action) {
     try { $held = $Lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $held = $true }
     if (-not $held) { $Lock.Dispose(); 'error=another arm is in progress'; exit 3 }
     try {
-      if (-not (Test-Path -LiteralPath $Armed)) {
-        if (Test-Path -LiteralPath $Reverting) { 'error=too late: the host is reverting this change'; exit 5 }
-        'state=idle'; Last; exit 0
-      }
-      $record = (Get-Content -LiteralPath $Armed -Raw).Trim() -split ' '
+      $cleanup = Test-Path -LiteralPath $Committed
+      if ($cleanup -and (Test-Path -LiteralPath $Armed)) { 'error=ambiguous guard state'; exit 3 }
+      if (Test-Path -LiteralPath $Reverting) { 'error=too late: the host is reverting this change'; exit 5 }
+      $marker = if ($cleanup) { $Committed } else { $Armed }
+      if (-not (Test-Path -LiteralPath $marker)) { 'state=idle'; Last; exit 0 }
+      $record = (Get-Content -LiteralPath $marker -Raw).Trim() -split ' '
       $cur = $record[0]
       if (-not $Id -or $Id -cne $cur) { 'error=wrong change id'; exit 3 }
-      if ([datetime]::UtcNow -ge [datetime]::Parse($record[1]).ToUniversalTime()) { 'error=window expired'; exit 5 }
+      if (-not $cleanup) {
+        $limit = [datetime]::Parse($record[1]).ToUniversalTime()
+        if ([datetime]::UtcNow -ge $limit) { 'error=window expired'; exit 5 }
+        # The decision under the mutex precedes any slow scheduler cleanup.
+        [IO.File]::Move($Armed, $Committed)
+      }
       Unregister
-      Remove-Item -LiteralPath $Armed -Force
+      $remaining = Get-ScheduledTask -ErrorAction Stop | Where-Object {
+        $_.TaskPath -eq $TaskPath -and $_.TaskName -eq $TaskName
+      }
+      if ($remaining) { 'error=committed but timer cleanup incomplete'; exit 5 }
       if (Test-Path -LiteralPath $Snap) { Remove-Item -LiteralPath $Snap -Recurse -Force }
       Log "confirmed $cur"; Note ("confirmed " + (Stamp) + " $cur ")
+      Remove-Item -LiteralPath $Committed -Force
+      if ($cleanup) { 'state=already-committed'; "id=$cur"; Last; exit 0 }
       'state=confirmed'; "id=$cur"; Last
     } finally {
       [void]$Lock.ReleaseMutex()
@@ -170,6 +182,7 @@ switch ($Action) {
     $held = $false
     try {
       try { $held = $Lock.WaitOne() } catch [System.Threading.AbandonedMutexException] { $held = $true }
+      if (Test-Path -LiteralPath $Committed) { 'error=change already committed'; exit 5 }
       $record = $Armed
       if (Test-Path -LiteralPath $Reverting) {
         if (Test-Path -LiteralPath $Armed) { 'error=ambiguous guard state'; exit 3 }
@@ -218,6 +231,8 @@ switch ($Action) {
       $a = (Get-Content -LiteralPath $Armed -Raw).Trim() -split ' '
       'state=armed'; 'id=' + $a[0]; 'deadline_iso=' + ([datetime]::Parse($a[1]).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
       'timer_alive=' + $(if (TimerReady $a[0] ([datetime]::Parse($a[1]))) { 'yes' } else { 'no' })
+    } elseif (Test-Path -LiteralPath $Committed) {
+      'state=committed'; 'id=' + ((Get-Content -LiteralPath $Committed -Raw).Trim() -split ' ')[0]
     } elseif (Test-Path -LiteralPath $Reverting) { 'state=reverting' } else { 'state=idle' }
     Last
   }

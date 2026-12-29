@@ -397,8 +397,8 @@ confirm() {
       echo "error=an extension is active or interrupted; check the host"; return 5
     fi
     if [ -e "$D/reverting" ]; then echo "error=too late: the host is reverting this change"; return 5; fi
-    if [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
-      echo "error=confirmation was interrupted; the pending change can still be reverted"; return 5
+    if [ -e "$D/confirming" ]; then
+      echo "error=confirmation in progress or interrupted; inspect the host before recovery"; return 5
     fi
     if [ -n "$want" ] && grep -q "^reverted .* $want " "$D/last" 2>/dev/null; then
       echo "error=change $want was already reverted: $(cat "$D/last")"; return 6
@@ -454,7 +454,11 @@ revert() {
     if kill -0 "$owner" 2>/dev/null; then
       echo "error=extension still in progress"; return 7
     fi
-  elif [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
+  elif [ -e "$D/confirming" ]; then
+    # Only systemd transitions share a lock. Never steal a live confirmation.
+    if [ "$(backend)" != systemd ]; then
+      echo "error=confirmation unresolved; inspect the guard and snapshot on the host"; return 7
+    fi
     current="$D/confirming"
   elif [ "$(backend)" = systemd ] && [ -e "$D/reverting" ]; then
     current="$D/reverting"
@@ -606,7 +610,7 @@ status() {
     echo "state=confirmed"; echo "id=$(cut -d' ' -f1 "$D/committed")"
   elif pending=$(pending_extension); then
     echo "state=extending"; echo "id=$(cut -d' ' -f1 "$pending")"
-  elif [ "$(backend)" = systemd ] && [ -e "$D/confirming" ]; then
+  elif [ -e "$D/confirming" ]; then
     echo "state=confirming"; echo "id=$(cut -d' ' -f1 "$D/confirming")"
   else echo "state=idle"; fi
   last_out
@@ -729,7 +733,8 @@ def read_state(state_dir):
         except OSError:
             pass
         if read('backend') == 'systemd':
-            markers += (('committed', 'confirmed'), ('confirming', 'confirming'))
+            markers += (('committed', 'confirmed'),)
+        markers += (('confirming', 'confirming'),)
         for marker, state in markers:
             record = read(marker)
             if record:

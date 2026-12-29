@@ -123,7 +123,8 @@ def install_guard_script():
         "try { $held = $lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $held = $true }",
         "if (-not $held) { $lock.Dispose(); throw 'guard busy' }",
         "try {",
-        "if ((Test-Path (Join-Path $D 'armed')) -or (Test-Path (Join-Path $D 'reverting'))) { throw 'guard active' }",
+        "if ((Test-Path (Join-Path $D 'armed')) -or (Test-Path (Join-Path $D 'reverting')) "
+        "-or (Test-Path (Join-Path $D 'committed'))) { throw 'guard active' }",
         'New-Item -ItemType Directory -Force $D | Out-Null',
         # SIDs, not names: a Russian Windows calls Administrators "Администраторы"
         "& icacls.exe $D /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "

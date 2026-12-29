@@ -73,6 +73,36 @@ class OpenWrtGuardTest(unittest.TestCase):
             except (OSError, ValueError):
                 pass
 
+    def test_extra_guarded_files_prevent_a_false_restore_receipt(self):
+        self.addCleanup(self.stop_timer)
+
+        def call(*args):
+            return subprocess.run(["sh", str(self.guard_dir / "guard.sh"), *args],
+                                  env=self.env, capture_output=True, text=True, timeout=10)
+
+        (self.root / "sbin/reload_config").write_text('#!/bin/sh\ntouch "$R/reloaded"\n')
+        for folder in ("crontabs", "nftables.d"):
+            job = folder.replace(".", "-")
+            directory = self.root / "etc" / folder
+            directory.mkdir()
+            existing = directory / "original"
+            existing.write_text("before")
+            self.assertEqual(call("arm", "60", job).returncode, 0)
+            existing.write_text("changed")
+            extra = directory / "new entry"
+            extra.write_text("unowned")
+            result = call("revert", "manual", job)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("state=reverted", result.stdout)
+            self.assertEqual(existing.read_text(), "before")
+            self.assertEqual(extra.read_text(), "unowned")
+            self.assertTrue((self.guard_dir / "snapshot.tgz").exists())
+            self.assertTrue((self.guard_dir / "reverting").exists())
+            self.assertFalse((self.root / "reloaded").exists())
+            extra.unlink()
+            self.assertIn("state=reverted", call("revert", "manual", job).stdout)
+            (self.root / "reloaded").unlink()
+
     def test_only_the_current_job_can_cancel_or_restore_and_failed_reload_is_retryable(self):
         self.addCleanup(self.stop_timer)
         def call(*args):

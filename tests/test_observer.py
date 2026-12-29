@@ -22,7 +22,7 @@ class Observation(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.endpoint = os.path.join(directory.name, 'o')
-        self.scope = dict(job='job', host='web', version='v', kind='linux', plan='r', run='run')
+        self.scope = dict(job='job', host='web', version='v', kind='linux', plan='r', planJobId='attempt', run='run')
 
     def test_round_trip(self):
         replies = []
@@ -33,7 +33,7 @@ class Observation(unittest.TestCase):
             listener.settimeout(2)
 
             def serve():
-                for variant in ('pass', 'replay', 'extra', 'deny', 'replay', 'pass', 'timeout'):
+                for variant in ('pass', 'replay', 'extra', 'deny', 'other-plan', 'pass', 'replay', 'pass', 'timeout'):
                     with listener.accept()[0] as peer:
                         peer.settimeout(2)
                         # Wait for the client's write shutdown before replying and closing.
@@ -43,7 +43,10 @@ class Observation(unittest.TestCase):
                             return
                         requests.append(json.loads(body))
                         replies.append(b'PASS ' + hashlib.sha256(body).hexdigest().encode() + b'\n')
-                        if variant == 'timeout':
+                        if variant == 'other-plan':
+                            wrong = body.replace(b'"planJobId":"attempt"', b'"planJobId":"earlier"')
+                            peer.sendall(b'PASS ' + hashlib.sha256(wrong).hexdigest().encode() + b'\n')
+                        elif variant == 'timeout':
                             time.sleep(.15)
                         else:
                             peer.sendall({'replay': replies[0], 'extra': replies[-1] + b'x',
@@ -52,16 +55,19 @@ class Observation(unittest.TestCase):
             worker = threading.Thread(target=serve)
             worker.start()
             self.assertTrue(observer.request(self.endpoint, self.scope, 'prepare'))
-            for _ in range(3):
+            for _ in range(4):
                 self.assertFalse(observer.request(self.endpoint, self.scope, 'verify'))
+            self.assertTrue(observer.request(self.endpoint, self.scope, 'verify'))
             self.assertFalse(observer.request(self.endpoint, self.scope, 'settle'))
             self.assertTrue(observer.request(self.endpoint, self.scope, 'settle'))
             self.assertFalse(observer.request(self.endpoint, self.scope, 'verify', timeout=.05))
             worker.join(3)
             self.assertFalse(worker.is_alive())
-            self.assertEqual(len({r['nonce'] for r in requests}), 7)
-            self.assertEqual(requests[5]['phase'], 'settle')
-            self.assertEqual(requests[1]['scope'], self.scope)
+            self.assertEqual(len({r['nonce'] for r in requests}), 9)
+            self.assertEqual(requests[7]['phase'], 'settle')
+            for request in requests:
+                self.assertEqual(set(request['scope']), {'job', 'version', 'host', 'kind', 'plan', 'planJobId', 'run'})
+                self.assertEqual(request['scope'], self.scope)
         self.assertFalse(observer.request(self.endpoint, self.scope, 'verify'))
 
     def test_prior_confirmation_is_not_fresh_evidence(self):

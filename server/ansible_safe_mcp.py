@@ -88,6 +88,22 @@ def valid_address(address):
     return True
 
 
+def publish_guard_script(directory, script):
+    """The pending timer may still need the old script. Publish once without replacement."""
+    dest = shlex.quote(directory + '/guard.sh')
+    return "\n".join([
+        "target=" + dest,
+        'candidate=$(mktemp "$target.XXXXXX") || exit 5',
+        "trap 'rm -f \"$candidate\"' 0",
+        "cat > \"$candidate\" <<'ASM_GUARD_EOF'", script.rstrip("\n"), "ASM_GUARD_EOF",
+        'chmod 700 "$candidate"',
+        'if [ ! -e "$target" ] && [ ! -L "$target" ]; then ln "$candidate" "$target" 2>/dev/null || :; fi',
+        'if [ -L "$target" ] || [ ! -f "$target" ] || ! cmp -s "$candidate" "$target"; then',
+        '  echo "error=guard differs, resolve pending jobs and upgrade the installed guard separately"; exit 5',
+        'fi',
+    ])
+
+
 def collection_guard_sh(cfg):
     """The collection's guard script, sent as is to macOS hosts (which may have no Python for modules)."""
     import importlib.util
@@ -1618,7 +1634,7 @@ Rules: describe the change and its scope before apply. Declare inputs that chang
 vars.asm_params (e.g. asm_params: {client: {type: str, pattern: '^[a-z0-9-]+$'}}) so one approval covers them.
 Playbooks may not use lookups, delegate_to, localhost, connection/user variables, local plugins or check_mode: false:
 the lint guard refuses them because they run on the user's Mac. Never put secrets in playbooks. If apply says NOT
-CONFIRMED, the host will put itself back at the deadline: say so plainly, then look again after it."""
+CONFIRMED, report an unknown outcome. Verify recovery and service state before any retry."""
 
 
 MISSING_OBSERVER = 'observer mode required by shared state; use the configured controller'
@@ -3367,8 +3383,8 @@ class Server:
     def _approve(self, rel, targets, h, params, window, plan_txt):
         if self.approvals.approved(h, rel, targets):
             return True, False, ''
-        text = ('Run %s on %s\n\nversion %s%s\nIf the change can\'t be confirmed over a fresh connection it is undone '
-                '(window %s).\n\n%s' % (rel, ', '.join(targets), h[:12],
+        text = ('Run %s on %s\n\nversion %s%s\nIf confirmation fails, verify recovery independently. Rollback window '
+                '%s.\n\n%s' % (rel, ', '.join(targets), h[:12],
                                          ('\nparams: ' + json.dumps(params)) if params else '', fmt_window(window),
                                          plan_txt[:1800]))
         if getattr(self.cfg, 'approver', None):
@@ -3400,8 +3416,7 @@ class Server:
         req = '%s/req.%s' % (D, job_id)
         arm_script = '\n'.join([
             'set -e', 'umask 077', 'mkdir -p %s && chmod 755 %s' % (D, D),
-            "cat > %s/guard.sh <<'ASM_GUARD_EOF'" % D, guard_sh.rstrip('\n'), 'ASM_GUARD_EOF',
-            'chmod 700 %s/guard.sh' % D, 'mkdir -p %s' % req,
+            publish_guard_script(D, guard_sh), 'mkdir -p %s' % req,
             ': > %s/paths' % req] + ['printf "%%s\\n" %s >> %s/paths' % (q(p), req) for p in paths] + [
             ': > %s/services' % req] + ['printf "%%s\\n" %s >> %s/services' % (q(x), req) for x in services] + [
             'echo 0 > %s/firewall' % req,
@@ -3455,8 +3470,7 @@ class Server:
                     rc, out = guard_cmd('revert check-failed %s' % job_id)
                     ok = guard_receipt(rc, out, job_id, 'reverted')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
-                             detail='a check failed after the change' + ('' if ok else '; launchd reverts at the '
-                                                                                         'deadline'))
+                             detail='a check failed after the change' + ('' if ok else '; recovery unverified, inspect before retry'))
                 else:
                     rc, out = guard_cmd('confirm %s' % job_id)
                     if guard_receipt(rc, out, job_id, 'confirmed'):
@@ -3539,8 +3553,7 @@ class Server:
                     rc, out = ex(windows.guard_call('revert', Id=job_id, Why='check-failed'))
                     ok = guard_receipt(rc, out, job_id, 'reverted')
                     r.update(outcome='reverted-now' if ok else 'not-confirmed',
-                             detail='a check failed after the change' + ('' if ok else '; the scheduled task reverts '
-                                                                                         'at the deadline'))
+                             detail='a check failed after the change' + ('' if ok else '; recovery unverified, inspect before retry'))
                 else:
                     rc, out = ex(windows.guard_call('confirm', Id=job_id))
                     if guard_receipt(rc, out, job_id, 'confirmed'):
@@ -3873,7 +3886,7 @@ class Server:
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             raise ToolError('no such job: %s' % job_id)
         # a job runs in a thread of the server that started it; if that server is gone (restarted, the app quit),
-        # nobody will finish it: say so instead of "running" forever. The hosts' own timers still revert.
+        # nobody will finish it: say so instead of "running" forever. Verify recovery independently.
         stale = time.time() - job.get('started', time.time()) > window + 6 * 3600
         if job.get('status') in ('preparing', 'planning', 'awaiting-approval', 'running') and job.get('pid') \
                 and job['pid'] != os.getpid() and (stale or not pid_alive(job['pid'])):

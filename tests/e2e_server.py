@@ -141,7 +141,7 @@ motd = """- hosts: web
 t, e = tool('playbook', action='write', path='playbooks/motd.yml', content=motd)
 check('write a clean playbook with params', not e and 'Lint: clean' in t and 'Syntax: ok' in t and 'message' in t, t)
 t, e = tool('plan', playbook='playbooks/motd.yml', params={'message': 'hello'})
-check('plan: shows the diff, not approved yet', not e and '+hello' in t and 'not approved yet' in t
+check('plan: shows the diff, not approved yet', not e and '+hello' in t and 'local approval required' in t
       and '/etc/asm-motd' in t, t)
 check('plan changed nothing', not os.path.exists('/etc/asm-motd'))
 t, e = tool('apply', playbook='playbooks/motd.yml', params={'message': 'hello'}, window='30s')
@@ -258,17 +258,10 @@ tool('playbook', action='write', path='playbooks/mac-ok.yml', content=mac_ok)
 t, e = tool('apply', playbook='playbooks/mac-ok.yml', window='60s')
 check('macos path: refuses without paths', e and 'paths=' in t, t)
 t, e = tool('apply', playbook='playbooks/mac-ok.yml', window='60s', paths=['/etc/asm-mac'])
-check('macos path: guard sent over SSH, change confirmed', 'CONFIRMED' in t and open('/etc/asm-mac').read() == 'mac\n', t)
-mac_bad = """- hosts: macbox
-  become: true
-  gather_facts: false
-  tasks:
-    - ansible.builtin.raw: echo changed > /etc/asm-mac
-    - ansible.builtin.raw: exit 4
-"""
-tool('playbook', action='write', path='playbooks/mac-bad.yml', content=mac_bad)
-t, e = tool('apply', playbook='playbooks/mac-bad.yml', window='60s', paths=['/etc/asm-mac'])
-check('macos path: a failing command restores the file', 'REVERTED' in t and open('/etc/asm-mac').read() == 'mac\n', t)
+# This Linux fixture cannot supply a launchd receipt. The DSM block below
+# exercises successful POSIX delivery and rollback using a Linux timer.
+check('macos path: a Linux timer cannot authorize a macOS write',
+      'guard arm unverified' in t and not os.path.exists('/etc/asm-mac'), t)
 mac_mod = """- hosts: macbox
   become: true
   gather_facts: false

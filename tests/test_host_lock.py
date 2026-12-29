@@ -3,11 +3,13 @@
 import base64
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import ansible_safe_mcp as asm
@@ -98,6 +100,213 @@ class HostLockTest(unittest.TestCase):
         locks = asm.HostLocks(cfg)
         locks.acquire(["direct", "tunnel"])
         locks.release()
+
+
+class InventoryUpdateTest(unittest.TestCase):
+    """F2: enrollment updates must leave other hosts reachable and targeting accurate."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.pins = root / "known_hosts"
+        self.pins.touch()
+        self.inventory = root / "inventory" / "hosts.yml"
+        self.cfg = SimpleNamespace(state=tmp.name, inventory=str(self.inventory), known_hosts=str(self.pins))
+        self.server = asm.Server.__new__(asm.Server)
+        self.server.cfg = self.cfg
+        self.server.audit = Mock()
+        self.hosts = self.server.t_hosts
+        self.pin = "fixture"
+        for target, attribute, mock in [
+            (asm.subprocess, "run", Mock(side_effect=self.contact)),
+            (asm.routeros, "ssh_exec", Mock(return_value=(0, "reader"))),
+            (asm, "ask", Mock(return_value=(True, "approved"))),
+        ]:
+            replacement = patch.object(target, attribute, mock)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def contact(self, cmd, **kwargs):
+        if cmd[0] == "ssh-keygen":
+            return subprocess.CompletedProcess(cmd, 0, "256 SHA256:fixture", "")
+        self.assertEqual(cmd[0], "ssh")
+        kh = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("UserKnownHostsFile=")))
+        self.assertEqual(kh.parent.parent, self.pins.parent / "tmp")
+        address = cmd[-2].split("@")[1]
+        port = cmd[cmd.index("-p") + 1]
+        if port != "22":
+            address = f"[{address}]:{port}"
+        kh.write_text(f"{address} ssh-ed25519 {self.pin}\n")
+        return subprocess.CompletedProcess(cmd, 0, "reader", "")
+
+    def add(self, name, kind="openwrt", **options):
+        request = dict(action="add", name=name, kind=kind, address=name + ".example.test",
+                       look_user="reader", change_user="operator")
+        self.hosts({**request, **options})
+        asm.check_inventory(self.cfg)
+
+    def test_explicit_groups_replace_omission_preserves_and_kind_tracks_host(self):
+        self.add("one", groups=["fleet", "east"])
+        self.add("two", groups=["fleet"])
+        for _ in range(2):
+            self.add("one", groups=["west"])
+            self.assertEqual(self.server._resolve("fleet"), ["two"])
+            self.assertEqual(self.server._resolve("east"), [])
+            self.assertEqual(self.server._resolve("west"), ["one"])
+        self.assertIn("Replace extra groups with: west", asm.ask.call_args.args[2])
+        self.add("one", kind="synology")
+        self.assertEqual(self.server._resolve("openwrt"), ["two"])
+        self.assertEqual(self.server._resolve("synology,&west"), ["one"])
+        self.add("one", kind="synology", groups=[])
+        self.assertEqual(self.server._resolve("west"), [])
+        self.assertEqual(asm.groups_of(asm.load_inventory(self.cfg), "one"), ["synology"])
+
+    def test_malformed_group_list_cannot_clear_existing_membership(self):
+        self.add("one", groups=["fleet"])
+        for value in (None, "other", {}, [False]):
+            with self.subTest(value=value), self.assertRaisesRegex(asm.ToolError, "groups:"):
+                self.add("one", groups=value)
+        self.assertEqual(self.server._resolve("fleet"), ["one"])
+
+    def test_jump_cannot_be_removed_or_replaced_until_last_dependent_moves(self):
+        self.add("gate", kind="jump")
+        self.add("one", jump="gate")
+        self.add("two", jump="gate")
+        self.add("gate", kind="jump", groups=["bastions"])
+        self.hosts(dict(action="rename", name="gate", new_name="gateway"))
+        asm.check_inventory(self.cfg)
+        before = self.inventory.read_bytes(), self.pins.read_bytes()
+        self.pin = "replacement"
+        remove = dict(action="remove", name="gateway")
+        with self.assertRaisesRegex(asm.ToolError, "used by one, two"):
+            self.hosts(remove)
+        for replacement in [dict(kind="openwrt"), dict(kind="jump", port=2222), dict(kind="jump", look_user="alt"),
+                            dict(kind="jump", address="new.example.test")]:
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(asm.ToolError, "used by one, two"):
+                self.add("gateway", **{"address": "gate.example.test", **replacement})
+        self.assertEqual(before, (self.inventory.read_bytes(), self.pins.read_bytes()))
+        self.add("one")
+        with self.assertRaisesRegex(asm.ToolError, "used by two"):
+            self.hosts(remove)
+        self.hosts(dict(action="remove", name="two"))
+        self.hosts(remove)
+        asm.check_inventory(self.cfg)
+        self.assertEqual(self.server._resolve("all"), ["one"])
+
+    def test_restore_missing_jump_only_if_it_matches_existing_routes(self):
+        self.add("gate", kind="jump")
+        self.add("one", jump="gate")
+        inv = asm.load_inventory(self.cfg)
+        inv["all"]["hosts"].pop("gate")
+        inv["all"]["children"]["jump"]["hosts"].pop("gate")
+        asm.save_inventory(self.cfg, inv)
+        with self.assertRaisesRegex(asm.ToolError, "jump settings"):
+            asm.check_inventory(self.cfg)
+        with self.assertRaisesRegex(asm.ToolError, "used by one"):
+            self.add("gate", kind="jump", port=2222)
+        self.add("gate", kind="jump")
+        self.assertEqual(self.server._resolve("jump"), ["gate"])
+        with self.assertRaisesRegex(asm.ToolError, "itself"):
+            self.add("gate", jump="gate")
+
+    def test_jump_removed_while_waiting_for_approval(self):
+        self.add("gate", kind="jump")
+        pins = self.pins.read_bytes()
+
+        def remove_gate(*args, **kwargs):
+            self.hosts(dict(action="remove", name="gate"))
+            return True, "approved"
+
+        asm.ask.side_effect = remove_gate
+        with self.assertRaisesRegex(asm.ToolError, "changed during approval"):
+            self.add("one", jump="gate")
+        self.assertEqual(self.pins.read_bytes(), pins)
+        self.assertEqual(self.server._resolve("all"), [])
+        asm.check_inventory(self.cfg)
+
+    def test_pin_rotation_during_approval_including_another_inventory_alias(self):
+        for other in ("web", "alias"):
+            with self.subTest(other=other):
+                self.pin = "original"
+                self.add("web", port=2222)
+                self.pin = "pending"
+
+                def rotate_pin(*args, **kwargs):
+                    asm.ask.side_effect = None
+                    self.pin = "rotated"
+                    self.add(other, address="web.example.test", port=2222)
+                    return True, "approved"
+
+                asm.ask.side_effect = rotate_pin
+                with self.assertRaisesRegex(asm.ToolError, "pins changed during approval"):
+                    self.add("web", port=2222, groups=["pending"])
+                self.assertEqual(self.pins.read_text(), "[web.example.test]:2222 ssh-ed25519 rotated\n")
+                self.assertEqual(self.server._resolve("pending"), [])
+
+    def test_replacing_one_address_preserves_other_names_on_the_same_line(self):
+        self.pins.write_text("web.example.test,other.example.test ssh-ed25519 old\n")
+        self.add("web")
+        self.assertCountEqual(self.pins.read_text().splitlines(), [
+            "web.example.test ssh-ed25519 fixture", "other.example.test ssh-ed25519 old"])
+
+    def test_another_port_does_not_invalidate_approval(self):
+        def enroll_other_port(*args, **kwargs):
+            asm.ask.side_effect = None
+            self.pin = "other"
+            self.add("second", address="web.example.test", port=2222)
+            return True, "approved"
+
+        asm.ask.side_effect = enroll_other_port
+        self.add("web")
+        self.assertCountEqual(self.pins.read_text().splitlines(), [
+            "web.example.test ssh-ed25519 fixture", "[web.example.test]:2222 ssh-ed25519 other"])
+
+    def test_pending_add_cannot_overwrite_concurrent_entry_or_group_edits(self):
+        for name, changes in [("first", {}), ("second", {"groups": ["east"]}), ("third", {"look_user": "other"})]:
+            with self.subTest(name=name):
+                if name != "first":
+                    self.add(name, groups=["west"])
+                saved = []
+
+                def edit_same_host(*args, **kwargs):
+                    asm.ask.side_effect = None
+                    self.pin = "concurrent"
+                    self.add(name, **changes)
+                    saved.append((self.inventory.read_bytes(), self.pins.read_bytes()))
+                    return True, "approved"
+
+                self.pin = "pending"
+                asm.ask.side_effect = edit_same_host
+                with self.assertRaisesRegex(asm.ToolError, name + " changed during approval"):
+                    self.add(name, groups=["replacement"])
+                self.assertEqual((self.inventory.read_bytes(), self.pins.read_bytes()), saved[0])
+
+    def test_unrelated_add_during_approval_keeps_both_edits(self):
+        def edit_other_host(*args, **kwargs):
+            asm.ask.side_effect = None
+            self.add("two", groups=["fleet"])
+            return True, "approved"
+
+        asm.ask.side_effect = edit_other_host
+        self.add("one", groups=["fleet"])
+        self.assertEqual(self.server._resolve("fleet"), ["one", "two"])
+        self.assertEqual(len(self.pins.read_text().splitlines()), 2)
+
+    def test_new_dependent_while_replacing_jump(self):
+        self.add("gate", kind="jump")
+
+        def enroll_target(*args, **kwargs):
+            asm.ask.side_effect = None
+            self.add("one", jump="gate")
+            return True, "approved"
+
+        asm.ask.side_effect = enroll_target
+        with self.assertRaisesRegex(asm.ToolError, "used by one"):
+            self.add("gate", kind="jump", address="replacement.example.test")
+        self.assertNotIn("replacement", self.pins.read_text())
+        self.assertEqual(self.server._resolve("all"), ["gate", "one"])
+        asm.check_inventory(self.cfg)
 
 
 if __name__ == "__main__":

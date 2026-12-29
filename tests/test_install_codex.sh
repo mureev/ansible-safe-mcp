@@ -19,7 +19,7 @@ ASM_PROJECT = "/old"
 ASM_MASK_DOMAINS = "old.example"
 ASM_OBSERVER_SOCKET = ""
 ASM_ROLLBACK_ORDERS = '''[
-  "fixture"
+  ["web","playbooks/example.yml",["second.service","first.service"]]
 ]'''
 ASM_PHONE_APPROVALS = "1"
 ASM_CHAT_APPROVALS = "1"
@@ -38,7 +38,7 @@ import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
 assert env["ASM_OBSERVER_SOCKET"] == ""
-assert env["ASM_ROLLBACK_ORDERS"] == '[\n  "fixture"\n]'
+assert env["ASM_ROLLBACK_ORDERS"] == '[\n  ["web","playbooks/example.yml",["second.service","first.service"]]\n]'
 assert env["ASM_PROJECT"] == "/old" and env["ASM_MASK_DOMAINS"] == "old.example", env
 assert env["ASM_CHAT_APPROVALS"] == "1" and "ASM_PHONE_APPROVALS" not in env, env
 PY

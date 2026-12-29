@@ -122,12 +122,20 @@ p, act = os.environ["CODEX_CFG"], os.environ["ACTION"]
 old = open(p).read() if os.path.exists(p) else ""
 before = tomllib.loads(old)
 # drop our tables: [mcp_servers.ansible-safe] and [mcp_servers.ansible-safe.<sub>], up to the next other header
-out, skip = [], False
+out, skip, block = [], False, []
 for line in old.splitlines(keepends=True):
     h = re.match(r'^\s*\[+\s*([^\]]+?)\s*\]+\s*(#.*)?$', line)
     if h:
+        # A header-shaped line can be part of a multiline value, including JSON orders.
+        try:
+            tomllib.loads("".join(block))
+        except tomllib.TOMLDecodeError:
+            h = None
+    if h:
+        block.clear()
         name = h.group(1).replace('"', '')
         skip = name == "mcp_servers.ansible-safe" or name.startswith("mcp_servers.ansible-safe.")
+    block.append(line)
     if not skip and line.strip() != "# ansible-safe-mcp (written by its install.sh)":
         out.append(line)
 text = "".join(out).rstrip() + "\n"

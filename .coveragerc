@@ -1,0 +1,7 @@
+[run]
+source = server,collections/ansible_collections/mureev/confirmed/plugins,clients/dsh
+parallel = True
+patch = subprocess
+[report]
+include_namespace_packages = True
+precision = 2

@@ -155,7 +155,15 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 | A playbook disables the guard | Lint refuses changes to the guard's own timers, tasks and scheduler entries. |
 | Nobody notices a revert | The revert writes a note on the host. The next `look` or `status` reports it. |
 | Your keys | The server uses your SSH agent and never reads `~/.ssh` itself. |
-| Who did what | Every call is in an append-only, hash-chained audit log. |
+| Recent activity | The append-only, hash-chained audit log records operation types and selected outcomes. |
+
+Audit records (schema 2) contain UTC time, tool, optional event, job ID and version prefix, plus chain hashes.
+Job outcomes are combined across hosts. Commands, parameters, host names, paths and free text stay out of new
+records. Earlier entries may still contain private data. They stay on disk unchanged and only their timestamp
+and known tool name appear in recent activity. Appends check the last ten records and their links. A damaged
+tail blocks appends and appears in status. Writes check the tail before starting. Emergency job recovery stays
+available. A late audit failure warns separately from the result. Preserve the file for local inspection before repair. This checks
+the end of the log only and cannot establish completeness or prevent deliberate rewriting.
 
 **What a revert can't undo:** deleted data, calls to outside services (an API, a DNS provider, a payment), and package
 downgrades (new packages can be removed; an old version usually can't be restored cleanly). Back up data you can't

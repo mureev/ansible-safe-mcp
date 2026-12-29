@@ -1,6 +1,7 @@
 """Apply asks before remote work and arms the guard only after a successful dry run."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import shlex
@@ -421,7 +422,7 @@ class ApprovalOrderTest(unittest.TestCase):
         ]}))
         finish = asm.Server._finish.__get__(self.server)
         self.server._save_job = Mock()
-        self.server._load_job.return_value = {"targets": ["web"]}
+        self.server._load_job.return_value = {"id": "test-job", "targets": ["web"]}
         worker = Mock(returncode=2)
         observations = (
             ({"state": "idle", "last": "reverted 2026-01-01T00:00:00Z other (timeout)"}, "not-confirmed"),
@@ -465,6 +466,95 @@ class ApprovalOrderTest(unittest.TestCase):
                 findings = asm.lint.lint_yaml_text(task % value, "playbooks/job.yml", fenced=True)
                 self.assertTrue(any("positive poll interval" in item["rule"] for item in findings))
         self.assertEqual(asm.lint.lint_yaml_text(task % "5", "playbooks/job.yml", fenced=True), [])
+
+    def test_audit_projects_only_bounded_fields_on_disk_and_in_status(self):
+        log = asm.Audit(self.server.cfg)
+        marker = "private-fixture" * 10000
+        job = "01011234abcd"
+        log.write("apply", event="started", summary=marker, params={"value": marker},
+                  how=marker, job=job, version="ab" * 6)
+        log.finish(job, {marker: {"outcome": "revert-failed", "detail": marker}})
+        log.finish(job, {"one": {"outcome": "confirmed"}, marker: {"outcome": "not-confirmed"}})
+        log.write(marker, event=marker, job=marker, version=marker)
+        data = Path(log.path).read_text()
+        self.assertNotIn("private-fixture", data)
+        self.assertTrue(all(len(line) < 400 for line in data.splitlines()))
+        tail = log.tail()
+        self.assertIn(f"apply started {job} abababababab", tail[0])
+        self.assertIn(f"job revert-failed {job}", tail[1])
+        self.assertIn(f"job mixed {job}", tail[2])
+        self.assertTrue(tail[3].endswith(" unknown"))
+        self.assertNotIn("private-fixture", str(tail))
+
+    def test_long_legacy_audit_record_stays_private_and_linked(self):
+        log = asm.Audit(self.server.cfg)
+        path = Path(log.path)
+        entry = {"ts": "2025-01-01T00:00:00Z", "tool": "look", "prev": "0" * 64,
+                 "summary": "private-fixture" * 10000, "params": {"private": "fixture"}}
+        entry["hash"] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+        legacy = json.dumps(entry) + "\n"
+        path.write_text(legacy)
+        self.assertEqual(log.tail(), ["2025-01-01T00:00:00Z look"])
+        log.write("backup", event="failed")
+        self.assertTrue(path.read_text().startswith(legacy))
+        second = json.loads(path.read_text()[len(legacy):])
+        self.assertEqual(second["prev"], entry["hash"])
+        for _ in range(12):
+            log.write("look", event="command")
+        self.assertEqual(len(log.tail(100)), 10)
+        self.assertTrue(all(line.endswith(" look command") for line in log.tail()))
+
+    def test_audit_reports_corruption_and_never_resets_the_chain(self):
+        log = asm.Audit(self.server.cfg)
+        path = Path(log.path)
+        log.write("look")
+        log.write("plan")
+        valid = path.read_bytes()
+        for data in (valid[:-1], valid.replace(b"plan", b"look"), valid + b'{"hash":"fixture"}\n',
+                     valid + b"\xff\n", valid + b"[]\n", valid + b"\n", valid + valid):
+            path.write_bytes(data)
+            self.assertEqual(log.tail(), [asm.Audit.corrupt])
+            with self.assertRaisesRegex(asm.ToolError, "invalid audit tail"):
+                log.write("plan")
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_corrupt_audit_stops_playbook_mutation_and_late_error_warns(self):
+        server = self.server
+        server.audit = asm.Audit(server.cfg)
+        server._commit = Mock()
+        path = Path(server.cfg.project) / "checks/linux/example.sh"
+        path.parent.mkdir(parents=True)
+        path.write_text("before")
+        audit = Path(server.audit.path)
+        audit.write_text("broken\n")
+        args = {"path": "checks/linux/example.sh", "content": "after"}
+        for action in ("write", "delete"):
+            with self.assertRaisesRegex(asm.ToolError, "invalid audit tail"):
+                server.t_playbook(dict(args, action=action))
+            self.assertEqual(path.read_text(), "before")
+        server._commit.assert_not_called()
+        audit.unlink()
+        with patch.object(server.audit, "write", side_effect=OSError("private-fixture")):
+            reply = server.t_playbook(dict(args, action="write"))
+            self.assertIn(server.audit_warning, reply)
+            self.assertIn("Wrote", reply)
+            self.assertNotIn("private-fixture", reply)
+            self.assertEqual(path.read_text(), "after")
+
+    def test_finish_audit_failure_preserves_confirmed_result(self):
+        server = self.server
+        server.jobs_lock = threading.Lock()
+        job = dict(id="01011234abcd", playbook="example.yml", targets=["web"], window=600,
+                   status="done", results={"web": {"outcome": "confirmed"}})
+        Path(server.cfg.jobs, job["id"]).mkdir()
+        server.audit.finish.side_effect = asm.ToolError("private-fixture")
+        server._complete_job(job)
+        saved = asm.Server._load_job(server, job["id"])
+        self.assertEqual(saved["status"], "done")
+        reply = server._job_text(saved)
+        self.assertIn("CONFIRMED:", reply)
+        self.assertIn(server.audit_warning, reply)
+        self.assertNotIn("private-fixture", reply)
 
     def test_separate_audit_writers_share_the_current_chain_head(self):
         cfg = SimpleNamespace(state=self.server.cfg.project)

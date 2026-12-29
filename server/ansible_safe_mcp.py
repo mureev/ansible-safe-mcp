@@ -180,41 +180,116 @@ class Audit:
     def __init__(self, cfg):
         self.path = os.path.join(cfg.state, 'audit.jsonl')
 
-    def _last_hash(self):
+    tools = ('hosts', 'look', 'check-approval', 'playbook', 'plan', 'apply-approval', 'apply', 'job',
+             'backup', 'approval-cancel')
+    events = ('removed', 'renamed', 'setup-stopped', 'add-stopped', 'added', 'account-ready', 'account-failed',
+              'setup-complete', 'setup-failed', 'read', 'command', 'check', 'approved', 'stopped', 'deleted',
+              'written', 'chat', 'local', 'approver', 'started', 'extend', 'revert', 'saved', 'failed',
+              'withdrawn', 'lost', 'unprotected', 'confirmed', 'not-confirmed', 'not-armed', 'revert-failed', 'reverted-by-host',
+              'reverted-now', 'mixed', 'unknown')
+    corrupt = 'invalid audit tail; inspect and repair the local log before appending'
+
+    @staticmethod
+    def _digest(record):
+        return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _fields(tool, event=None, job=None, version=None):
+        fields = {'tool': tool if tool in Audit.tools else 'unknown'}
+        if event in Audit.events:
+            fields['event'] = event
+        if isinstance(job, str) and re.fullmatch('[0-9]{8}[a-f0-9]{4}', job):
+            fields['job'] = job
+        if isinstance(version, str) and re.fullmatch('[a-f0-9]{12}', version):
+            fields['version'] = version
+        return fields
+
+    @staticmethod
+    def _recent(f, count):
+        # Seek back by whole blocks until the requested lines fit, even for large legacy records.
+        pos = f.seek(0, os.SEEK_END)
+        if not pos:
+            return [], True
+        f.seek(pos - 1)
+        if f.read(1) != b'\n':
+            raise ToolError(Audit.corrupt)
+        while pos:
+            start = max(0, pos - 65536)
+            f.seek(start)
+            block = f.read(pos - start)
+            breaks = block.count(b'\n')
+            if breaks > count:
+                offset = len(block)
+                for _ in range(count + 1):
+                    offset = block.rfind(b'\n', 0, offset)
+                f.seek(start + offset + 1)
+                return f.readlines(), False
+            count -= breaks
+            pos = start
+        f.seek(0)
+        return f.readlines(), True
+
+    def _records(self, n):
         try:
             with open(self.path, 'rb') as f:
-                f.seek(0, 2)
-                size = f.tell()
-                f.seek(max(0, size - 65536))
-                tail = f.read().decode('utf-8', 'replace').strip().splitlines()
-            if tail:
-                return json.loads(tail[-1])['hash']
-        except (FileNotFoundError, KeyError, ValueError):
-            pass
-        return '0' * 64
+                lines, at_start = self._recent(f, n)
+        except FileNotFoundError:
+            return []
+        records = []
+        expected = '0' * 64 if at_start else None
+        try:
+            for line in lines:
+                record = json.loads(line.decode('utf-8'))
+                digest = record.pop('hash')
+                if (not re.fullmatch('[0-9a-f]{64}', record['prev']) or self._digest(record) != digest
+                        or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', record['ts'])
+                        or (expected is not None and record['prev'] != expected)):
+                    raise ValueError
+                record['hash'] = digest
+                expected = digest
+                records.append(record)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            raise ToolError(self.corrupt) from None
+        return records
 
-    def write(self, tool, **fields):
+    def preflight(self):
+        try:
+            with state_lock(self.path):
+                self._records(10)
+        except OSError:
+            raise ToolError('audit log unavailable') from None
+
+    def write(self, tool, *, event=None, job=None, version=None, **ignored):
         with state_lock(self.path):
-            rec = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'tool': tool, **fields,
-                   'prev': self._last_hash()}
-            rec['hash'] = hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode()).hexdigest()
+            tail = self._records(10)
+            rec = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'schema': 2,
+                   **self._fields(tool, event, job, version), 'prev': tail[-1]['hash'] if tail else '0' * 64}
+            rec['hash'] = self._digest(rec)
             with os.fdopen(os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), 'a') as f:
-                f.write(json.dumps(rec, default=str) + '\n')
+                f.write(json.dumps(rec) + '\n')
             os.chmod(self.path, 0o600)
+
+    def finish(self, job_id, results):
+        outcomes = {r.get('outcome') for r in results.values()}
+        event = outcomes.pop() if len(outcomes) == 1 else 'mixed' if outcomes else 'unknown'
+        self.write('job', job=job_id, event=event if event in self.events else 'unknown')
 
     def tail(self, n=10):
         try:
-            with open(self.path) as f:
-                lines = f.readlines()[-n:]
+            if n <= 0 or not os.path.exists(self.path):
+                return []
+            with state_lock(self.path):
+                records = self._records(min(n, 10))
+        except ToolError:
+            return [self.corrupt]
         except OSError:
-            return []
+            return ['audit log unavailable']
         out = []
-        for line in lines:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            out.append('%s %s %s' % (r.get('ts'), r.get('tool'), r.get('summary', '')))
+        for r in records:
+            fields = self._fields(r.get('tool'))
+            if r.get('schema') == 2:
+                fields = self._fields(r.get('tool'), r.get('event'), r.get('job'), r.get('version'))
+            out.append(' '.join([r['ts'], *fields.values()]))
         return out
 
 
@@ -1576,8 +1651,29 @@ class Server:
         self.jobs_lock = threading.Lock()
         self.host_locks = {}
 
+    audit_warning = 'WARNING: audit record could not be saved. Check the local log before further changes.'
+
+    def _record_result(self, tool, **fields):
+        try:
+            self.audit.write(tool, **fields)
+        except (ToolError, OSError):
+            self.audit_failed = True
+
+    def _mutate(self, method, args):
+        self.audit.preflight()
+        # One warning per request, including operations with several audit entries.
+        runner = copy(self)
+        runner.audit_failed = False
+        result = method(runner, args)
+        return (self.audit_warning + '\n' if runner.audit_failed else '') + result
+
     # ---- tool: hosts
     def t_hosts(self, a):
+        if a.get('action') in ('remove', 'rename', 'add', 'setup'):
+            return self._mutate(Server._hosts, a)
+        return self._hosts(a)
+
+    def _hosts(self, a):
         action = a.get('action', 'list')
         inv = load_inventory(self.cfg)
         hs = hosts_of(inv)
@@ -1607,7 +1703,7 @@ class Server:
                 for g in inv['all']['children'].values():
                     ((g or {}).get('hosts') or {}).pop(name, None)
                 save_inventory(self.cfg, inv)
-            self.audit.write('hosts', summary='removed %s' % name)
+            self._record_result('hosts', event='removed')
             return 'Removed %s from the inventory (its pinned host key stays in known_hosts).' % name
         if action == 'test':
             if name not in hs:
@@ -1636,7 +1732,7 @@ class Server:
                         hv['asm_jump'] = new
                         moved.append(hn)
                 save_inventory(self.cfg, inv)
-            self.audit.write('hosts', summary='renamed %s to %s' % (name, new))
+            self._record_result('hosts', event='renamed')
             return 'Renamed %s to %s%s. Approvals name hosts, so playbooks for it ask again once.' % (
                 name, new, ('; %s now go through %s' % (', '.join(moved), new)) if moved else '')
         if action == 'setup':
@@ -1652,7 +1748,7 @@ class Server:
                           'with visudo first; delete it to revoke.' % (LOOK_SUDOERS, name, hv['asm_look_user']))
             if not ok:
                 reason = approval_stop(how)
-                self.audit.write('hosts', summary='setup %s stopped (%s)' % (name, reason))
+                self._record_result('hosts', event='setup-stopped')
                 return 'Not changed: %s.' % reason
             check_request(self.cfg)
             return self._install_look_allowlist(name)
@@ -1782,7 +1878,7 @@ class Server:
         if not ok:
             shutil.rmtree(d, ignore_errors=True)
             reason = approval_stop(how)
-            self.audit.write('hosts', summary='add %s stopped (%s)' % (name, reason))
+            self._record_result('hosts', event='add-stopped')
             return 'Not added: %s.' % reason
         try:
             check_request(self.cfg)
@@ -1824,13 +1920,13 @@ class Server:
                 grp['hosts'][name] = None
                 inv['all']['children'][g] = grp
             save_inventory(self.cfg, inv)
-        self.audit.write('hosts', summary='added %s %s:%d kind=%s' % (name, address, port, kind), fingerprint=fp)
+        self._record_result('hosts', event='added')
         extra = ''
         if create_look:
             rc, out = routeros.ssh_exec(entry, change_u, self.cfg.known_hosts, 'sudo -n /bin/sh -s', key=change_key or None,
                                         timeout=60, stdin=create_look_script(look_u, change_u) + '\n')
             kv = routeros_kv(out)
-            self.audit.write('hosts', summary='look account on %s: %s' % (name, kv.get('look') or kv.get('error')))
+            self._record_result('hosts', event='account-failed' if rc or not kv.get('look') else 'account-ready')
             if rc != 0 or not kv.get('look'):
                 return 'Added %s, but the look account could not be set up: %s' % (name, (kv.get('error') or
                                                                                         out.strip()[-300:]))
@@ -1844,7 +1940,7 @@ class Server:
                                     key=hv.get('asm_change_key'), timeout=60,
                                     stdin=look_allowlist_script(hv['asm_look_user']) + '\n')
         state = routeros_kv(out).get('allowlist')
-        self.audit.write('hosts', summary='look allowlist on %s: %s' % (name, state or 'failed rc=%s' % rc))
+        self._record_result('hosts', event='setup-failed' if rc or not state else 'setup-complete')
         if rc != 0 or not state:
             return 'look allowlist: FAILED: %s' % out.strip()[-300:]
         if state == 'none':
@@ -2053,7 +2149,7 @@ class Server:
         if linux_left and (read == 'guard' or tasks):
             # only the Linux hosts: the other kinds were read above, over plain SSH
             per.update(self._look_ansible(','.join(linux_left), read, tasks, a))
-        self.audit.write('look', summary='%s %s' % (pattern, read or ('command: ' + command[:200])))
+        self.audit.write('look', event='read' if read else 'command')
         if not per:
             return 'No hosts matched %r.' % pattern
         return '\n\n'.join('== %s\n%s' % (h, redact.sanitize(hs.get(h, {}).get('asm_kind', 'linux'), per[h]))
@@ -2120,7 +2216,7 @@ class Server:
                         ok, how = False, 'request cancelled'
                 result = ('approved once in chat' if how == 'chat' else 'approved for this run' if how == 'approver'
                           else 'approved' if ok else approval_stop(how))
-                self.audit.write('check-approval', summary='%s %s %s' % (rel, v[:12], result))
+                self.audit.write('check-approval', event='approved' if ok else 'stopped', version=v[:12])
                 if not ok:
                     for h in hosts:
                         per[h] = 'not run: check %s (version %s): %s' % (rel, v[:12], result)
@@ -2193,7 +2289,7 @@ class Server:
             t.start()
         for t in threads:
             t.join()
-        self.audit.write('look', summary='%s check %s' % (pattern, name))
+        self.audit.write('look', event='check')
         return '\n\n'.join('== %s\n%s' % (h, redact.sanitize(hs.get(h, {}).get('asm_kind', 'linux'), per[h]))
                              for h in sorted(per))
 
@@ -2266,6 +2362,11 @@ class Server:
 
     # ---- tool: playbook
     def t_playbook(self, a):
+        if a.get('action') in ('delete', 'write'):
+            return self._mutate(Server._playbook, a)
+        return self._playbook(a)
+
+    def _playbook(self, a):
         action = a.get('action', 'list')
         cfg = self.cfg
         if action == 'list':
@@ -2302,7 +2403,7 @@ class Server:
                 raise ToolError('no such file: %s' % rel)
             os.remove(path)
             self._commit('delete %s' % rel)
-            self.audit.write('playbook', summary='deleted %s' % rel)
+            self._record_result('playbook', event='deleted')
             return 'Deleted %s.' % rel
         if action == 'lint':
             findings = lint.lint_tree(cfg.project, ('playbooks', 'roles', 'oneoffs'))
@@ -2324,7 +2425,7 @@ class Server:
                 f.write(content)
             os.replace(path + '.new', path)
             self._commit('write %s' % rel)
-            self.audit.write('playbook', summary='wrote %s' % rel, sha256=hashlib.sha256(content.encode()).hexdigest())
+            self._record_result('playbook', event='written')
             return ('Wrote %s. Run it with look(hosts=..., check="%s"); the first run of this version asks the user.'
                     % (rel, parts[2].rsplit('.', 1)[0]))
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2333,7 +2434,7 @@ class Server:
             f.write(content)
         os.replace(tmp, path)
         self._commit('write %s' % rel)
-        self.audit.write('playbook', summary='wrote %s' % rel, sha256=hashlib.sha256(content.encode()).hexdigest())
+        self._record_result('playbook', event='written')
         findings = lint.lint_tree(cfg.project, ('playbooks', 'roles', 'oneoffs'))
         mine = [f for f in findings if f['file'] == rel]
         msg = ['Wrote %s.' % rel]
@@ -2583,7 +2684,7 @@ class Server:
         summary = {'playbook': rel, 'targets': targets, 'version': h, 'planId': plan_id, 'windowSeconds': window}
         if kind in SERVER_GUARDED:
             approved = self.approvals.approved(h, rel, approval_targets)
-            self.audit.write('plan', summary='%s on %s' % (rel, ','.join(targets)), version=h[:12])
+            self.audit.write('plan', version=h[:12])
             text = '%s on %s\nversion %s: %s\nPlan ID: %s\n\n%s' % (
                 rel, ', '.join(targets), h[:12],
                 self._approval_summary(approved),
@@ -2594,8 +2695,7 @@ class Server:
             return Report(text, summary)
         plan = self._plan(path, limit, params, tag_args)
         approved = self.approvals.approved(h, rel, approval_targets)
-        self.audit.write('plan', summary='%s on %s%s' % (rel, ','.join(targets), (' ' + ' '.join(tag_args))
-                                                         if tag_args else ''), version=h[:12])
+        self.audit.write('plan', version=h[:12])
         scope = ('\napproval also covers one-host runs on: %s' % ', '.join(approval_targets)
                  if a.get('approval_limit') is not None else '')
         review = self._exact_review(rel, targets, approval_targets, kind, tag_args, h, params, window)
@@ -2613,6 +2713,7 @@ class Server:
     # ---- tool: apply
     def t_apply(self, a):
         """Start the guarded job. Chat approval resolves within the originating tool call."""
+        self.audit.preflight()
         try:
             wait = max(0, min(int(a.get('wait_s', 55)), 70))
         except (ValueError, TypeError, OverflowError) as e:
@@ -2729,8 +2830,7 @@ class Server:
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
             if chat_approved:
                 ok, asked, how = True, True, 'chat'
-                self.audit.write('apply-approval', summary='%s on %s approved once in chat (job %s)' %
-                                 (rel, targets[0], job_id), version=h[:12])
+                self.audit.write('apply-approval', event='chat', job=job_id, version=h[:12])
             elif getattr(self.cfg, 'ask_in_chat', None) is not None:
                 if not self.approvals.approved(h, rel, approval_targets):
                     raise ToolError('approval changed before the job started; submit a new apply')
@@ -2752,14 +2852,12 @@ class Server:
                     ok, asked, how = self._approve(rel, approval_targets, h, params, window, preview)
                 if ok and asked:
                     if how == 'approver':
-                        self.audit.write('apply-approval', summary='%s on %s approved for this run only '
-                                         '(approver, job %s)' % (rel, targets[0], job_id), version=h[:12])
+                        self.audit.write('apply-approval', event='approver', job=job_id, version=h[:12])
                     else:
-                        self.audit.write('apply-approval', summary='%s on %s approved once (%s)' %
-                                         (rel, targets[0], how), version=h[:12])
+                        self.audit.write('apply-approval', event='local', job=job_id, version=h[:12])
             if not ok:
                 self._set(job_id, status='declined', asked=True, error=how)
-                self.audit.write('apply', summary='%s stopped (%s)' % (rel, approval_stop(how)), version=h[:12])
+                self.audit.write('apply', event='stopped', job=job_id, version=h[:12])
                 return
 
             # A cancellation that landed after the approver exited must still stop the run before arming.
@@ -2790,8 +2888,7 @@ class Server:
             if not chat_approved and self._apply_needs_fresh_chat(review):
                 raise ToolError('the owner now requires a fresh chat approval; submit a new apply')
             self._set(job_id, status='running', asked=asked)
-            self.audit.write('apply', summary='%s on %s (job %s)' % (rel, ','.join(targets), job_id), version=h[:12],
-                             asked=asked, how=how or '', params=params)
+            self.audit.write('apply', event='started', job=job_id, version=h[:12])
             jd = os.path.join(self.cfg.jobs, job_id)
             vf = os.path.join(jd, 'vars.yml')
             if plan is None:
@@ -2977,9 +3074,7 @@ class Server:
             note('%s: %s' % (host, r['outcome']))
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._save_job(job)
-        self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
-                                                                    for h, r in sorted(results.items()))))
+        self._complete_job(job)
 
     def _run_windows(self, job_id, path, targets, checks, window, paths):
         """Windows: a snapshot of the listed paths and a one-time SYSTEM scheduled task that restores it."""
@@ -3061,9 +3156,7 @@ class Server:
                 r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._save_job(job)
-        self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
-                                                                    for h, r in sorted(results.items()))))
+        self._complete_job(job)
 
     def _run_openwrt(self, job_id, path, vf, targets, checks, window):
         """OpenWrt: the guard is a snapshot + timer on the device (openwrt_guard.sh, sent at arm time)."""
@@ -3159,9 +3252,7 @@ class Server:
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
-        self._save_job(job)
-        self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
-                                                                    for h, r in sorted(results.items()))))
+        self._complete_job(job)
 
     def _run_routeros(self, job_id, path, vf, targets, checks, window):
         jd = os.path.join(self.cfg.jobs, job_id)
@@ -3267,9 +3358,14 @@ class Server:
                     r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'
         job = self._load_job(job_id)
         job.update(status='done', finished=time.time(), results=results)
+        self._complete_job(job)
+
+    def _complete_job(self, job):
+        try:
+            self.audit.finish(job['id'], job['results'])
+        except (ToolError, OSError):
+            job['audit_failed'] = True
         self._save_job(job)
-        self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
-                                                                    for h, r in sorted(results.items()))))
 
     def _save_job(self, job):
         jd = os.path.join(self.cfg.jobs, job['id'])
@@ -3405,9 +3501,7 @@ class Server:
         if doc is None:
             with open(os.path.join(jd, 'stderr.log')) as f:
                 job['error'] = f.read()[-3000:]
-        self._save_job(job)
-        self.audit.write('job', summary='%s %s' % (job_id, ', '.join('%s=%s' % (h, r['outcome'])
-                                                                    for h, r in sorted(results.items()))))
+        self._complete_job(job)
 
     def _job_text(self, job):
         job_id = job['id']
@@ -3444,6 +3538,8 @@ class Server:
                 'Version %s was approved before: ran without asking. ' % v)
         lines = [head + 'Job %s: %s on %s, window %s.' % (job_id, job['playbook'], ', '.join(job['targets']),
                                                            fmt_window(job['window']))]
+        if job.get('audit_failed'):
+            lines.insert(0, self.audit_warning)
         if job['status'] != 'done':
             try:
                 with open(os.path.join(jd, 'progress.log')) as f:
@@ -3487,6 +3583,7 @@ class Server:
     # ---- tool: hands
     def t_hands(self, a):
         """A one-off change: the steps become a playbook in oneoffs/, then run like apply (asks, guarded)."""
+        self.audit.preflight()
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
             raise ToolError('hosts: a host, group or pattern from the inventory')
@@ -3624,7 +3721,12 @@ class Server:
                 doc, err, rc = run_playbook(job_cfg, pb, vf, timeout=120)
             finally:
                 shutil.rmtree(d, ignore_errors=True)
-            self.audit.write('job', summary='%s %s on %s' % (action, job_id, ','.join(hosts)))
+            # Emergency recovery must remain available even with a damaged log.
+            try:
+                self.audit.write('job', event=action, job=job_id)
+                warning = ''
+            except (ToolError, OSError):
+                warning = self.audit_warning + '\n'
             if doc is None:
                 raise ToolError(err[-1500:])
             out, action_outcomes = [], {}
@@ -3635,11 +3737,14 @@ class Server:
                     job['results'][h].update(outcome='reverted-now', detail=e.get('last', ''))
             if action == 'revert' and job['status'] == 'done':
                 self._save_job(job)
-            return Report('\n'.join(out), {**job_summary(job), 'action': action, 'actionOutcomes': action_outcomes})
+            return Report(warning + '\n'.join(out), {**job_summary(job), 'action': action, 'actionOutcomes': action_outcomes})
         raise ToolError('action must be status, list, extend or revert')
 
     # ---- tool: status
     def t_backup(self, a):
+        return self._mutate(Server._backup, a)
+
+    def _backup(self, a):
         """Pull a copy of config and files from hosts into the state folder (never the project repo). Reads only."""
         pattern = a.get('hosts', '')
         if not PATTERN_RE.match(pattern or '') or re.search(r'localhost|127\.|::1', pattern):
@@ -3757,10 +3862,10 @@ try {
                     digest = hashlib.sha256(data).hexdigest()
                     extra = ', %d lines' % data.decode('utf-8', 'replace').count('\n') if text else ''
                     lines.append('saved %s (%d bytes%s, sha256 %s)' % (fp, len(data), extra, digest[:16]))
-                    self.audit.write('backup', summary='%s %s %d bytes sha256 %s' % (h, name, len(data), digest))
+                    self._record_result('backup', event='saved')
             for e in errors:
                 lines.append('FAILED: ' + e)
-                self.audit.write('backup', summary='%s failed: %s' % (h, e[:200]))
+                self._record_result('backup', event='failed')
             out.append('\n'.join(lines))
         return '\n\n'.join(out)
 
@@ -4088,7 +4193,10 @@ def main():
                 chat.cancel(params.get('requestId'))
                 stopped = cancel_approvers(params.get('requestId'))
                 if stopped:
-                    server.audit.write('approval-cancel', summary='withdrew %d pending approval(s)' % stopped)
+                    try:
+                        server.audit.write('approval-cancel', event='withdrawn')
+                    except (ToolError, OSError):
+                        print(server.audit_warning, file=sys.stderr)
             continue
         if rid is None:
             continue  # notifications

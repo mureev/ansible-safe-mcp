@@ -119,6 +119,27 @@ else:
             session.commit.assert_not_called()
             self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], "unverified")
 
+    def test_router_undo_when_watchdog_setup_fails(self):
+        self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
+        for reason in ("log", "start"):
+            session = Mock(state="safe", exited=False)
+            with patch.object(asm.routeros, "SafeModeSession", return_value=session), \
+                    patch.object(asm.routeros, "ssh_base", return_value=[]), \
+                    patch.object(asm.routeros, "run_command", return_value=(True, "/system identity set name=test")), \
+                    patch.object(asm, "run_playbook") as run:
+                failure = patch.object(threading.Timer, "start", side_effect=RuntimeError())
+                if reason == "log":
+                    failure = patch.object(asm, "open", side_effect=OSError(), create=True)
+                def arm():
+                    failure.start()
+                    self.addCleanup(failure.stop)
+                session.open.side_effect = arm
+                with self.assertRaises((OSError, RuntimeError)):
+                    self.server._run_routeros("test-job", "test.yml", "vars", ["web"], [], 5)
+                session.revert.assert_called_once()
+                run.assert_not_called()
+                failure.stop()
+
     def test_router_writer_deadline(self):
         with patch.object(asm.subprocess, "Popen", self.real_popen):
             def run(seconds):

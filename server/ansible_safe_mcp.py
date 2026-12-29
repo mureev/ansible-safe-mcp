@@ -4005,21 +4005,25 @@ class Server:
                 r.update(outcome='not-armed', detail='could not enter Safe Mode, so nothing was changed: %s' % e)
                 note('%s: %s' % (host, r['detail']))
                 continue
-            note('%s: Safe Mode held' % host)
-            deadline = time.time() + window
-            r['deadline'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(deadline))
-            expires = time.monotonic() + window
-            finished = threading.Event()
+            try:
+                note('%s: Safe Mode held' % host)
+                deadline = time.time() + window
+                r['deadline'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(deadline))
+                expires = time.monotonic() + window
+                finished = threading.Event()
 
-            def watchdog(sess=sess, finished=finished):
-                # Allow bounded local cleanup. A stuck writer must not hold Safe Mode indefinitely.
-                finished.wait(1)
-                if sess.state == 'safe':
-                    sess.revert()
+                def watchdog(sess=sess, finished=finished):
+                    # Allow bounded local cleanup. A stuck writer must not hold Safe Mode indefinitely.
+                    finished.wait(1)
+                    if sess.state == 'safe':
+                        sess.revert()
 
-            timer = threading.Timer(window, watchdog)
-            timer.daemon = True
-            timer.start()
+                timer = threading.Timer(window, watchdog)
+                timer.daemon = True
+                timer.start()
+            except Exception:
+                sess.revert()
+                raise
             try:
                 doc, err, rc = run_playbook(self.cfg, path, vf, limit=host, timeout=window,
                                             writer_deadline=expires - min(2, window * 0.1))

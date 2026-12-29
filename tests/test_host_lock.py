@@ -113,6 +113,7 @@ class InventoryUpdateTest(unittest.TestCase):
         self.pins.touch()
         self.inventory = root / "inventory" / "hosts.yml"
         self.cfg = SimpleNamespace(state=tmp.name, inventory=str(self.inventory), known_hosts=str(self.pins))
+        asm.save_inventory(self.cfg, {"all": {"hosts": {}, "children": {}}})
         self.server = asm.Server.__new__(asm.Server)
         self.server.cfg = self.cfg
         self.server.audit = Mock()

@@ -3005,57 +3005,88 @@ class Server:
 
             def ex(script, user=cu, key=ck, timeout=180):
                 return windows.win_exec(hv, user, kh, script, key=key, timeout=timeout)
-            rc, before = ex(look_regs, lu, lk, 60)
+            before_rc, before = ex(look_regs, lu, lk, 60)
             rc, out = ex(windows.install_guard_script())
-            if rc != 0:
-                r.update(outcome='not-armed', detail='could not install the guard: %s' % out[-300:])
+            if rc != 0 or out.strip() != 'guard installed':
+                r.update(outcome='unknown', detail='guard installation unverified, no change commands sent')
                 continue
+            started = time.monotonic()
             rc, out = ex(windows.guard_call('arm', Id=job_id, Seconds=window, PathsB64=paths_b64))
-            data = routeros_kv(out)
-            if rc != 0 or data.get('state') != 'armed':
-                r.update(outcome='not-armed', detail='the guard did not arm, so nothing was changed: %s' % (
-                    data.get('error') or out.strip()[-300:]))
+            data = windows.guard_receipt(rc, out, job_id, 'armed')
+            if not data or data.get('backend') != 'scheduled-task' or windows.seconds_left(data) <= 0:
+                r.update(outcome='unknown', detail='arm unverified, no change commands sent. Inspect the host guard')
                 note('%s: %s' % (host, r['detail']))
                 continue
-            r['deadline'] = data.get('deadline_iso')
+            r['deadline'] = data['deadline_iso']
+            expires = started + window
+
+            def budget(limit):
+                # Leave time for a decision. A controller timeout cannot kill a remote process.
+                remaining = min(int(expires - time.monotonic()), windows.seconds_left(data))
+                return min(limit, remaining - 5)
+
             note('%s: guard armed (scheduled task until %s)' % (host, r['deadline']))
             failed = None
+            uncertain = False
             for name, c in cmds:
-                crc, cout = ex("$ErrorActionPreference = 'Stop'\n" + c, timeout=max(30, min(window, 600)))
+                remaining = budget(60)
+                if remaining <= 0:
+                    failed = 'rollback window exhausted'
+                    break
+                rc, out = ex(windows.guard_call('status'), timeout=remaining)
+                current = windows.guard_receipt(rc, out, job_id, 'armed')
+                remaining = budget(600)
+                if not current or current.get('deadline_iso') != r['deadline'] or remaining <= 0:
+                    failed = 'rollback window or task no longer verified'
+                    break
+                crc, cout = ex("$ErrorActionPreference = 'Stop'\n" + c, timeout=remaining)
                 if crc != 0:
-                    failed = '%s: exit %s%s' % (name or c[:60], crc, (': ' + cout.strip()[-400:]) if cout.strip() else '')
+                    uncertain = crc in (124, 255) or crc < 0
+                    failed = '%s: exit %s' % (name or 'command', crc)
                     break
                 r['changed'] += 1
             if failed:
-                rc, out = ex(windows.guard_call('revert', Why='failed'))
-                r.update(outcome='reverted-now' if routeros_kv(out).get('state') == 'reverted' else 'not-confirmed',
-                         failed_task=failed.split(':', 1)[0], detail=failed)
+                r['failed_task'] = failed.split(':', 1)[0]
             else:
-                rc, fresh = ex('whoami', lu, lk, 60)
-                r['checks'] = [{'check': 'ssh', 'ok': rc == 0, 'detail': 'fresh login as %s' % lu if rc == 0
-                                else fresh.strip()[-200:]}]
-                bad = rc != 0
-                for c in checks:
-                    if c in ('ssh', 'ping') or bad:
-                        continue
-                    crc, cout = ex("$ErrorActionPreference = 'Stop'\n" + c, timeout=120)
-                    r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
-                    bad = bad or crc != 0
-                if bad:
-                    rc, out = ex(windows.guard_call('revert', Why='check-failed'))
-                    ok = routeros_kv(out).get('state') == 'reverted'
-                    r.update(outcome='reverted-now' if ok else 'not-confirmed',
-                             detail='a check failed after the change' + ('' if ok else '; the scheduled task reverts '
-                                                                                         'at the deadline'))
-                else:
-                    rc, out = ex(windows.guard_call('confirm', Id=job_id))
-                    if routeros_kv(out).get('state') == 'confirmed':
-                        r['outcome'] = 'confirmed'
+                r['checks'] = []
+                for c in ['ssh'] + [check for check in checks if check not in ('ssh', 'ping')]:
+                    remaining = budget(60 if c == 'ssh' else 120)
+                    if remaining <= 0:
+                        failed = 'rollback window exhausted before checks completed'
+                        break
+                    if c == 'ssh':
+                        rc, out = ex('whoami', lu, lk, remaining)
+                        if not rc and not out.strip():
+                            rc = 'missing login response'
                     else:
-                        r.update(outcome='not-confirmed', detail='could not confirm: %s' % out.strip()[-200:])
+                        rc, out = ex("$ErrorActionPreference = 'Stop'\n" + c, timeout=remaining)
+                    r['checks'].append({'check': c, 'ok': rc == 0, 'detail': 'exit %s' % rc})
+                    if rc:
+                        failed = 'a check failed after the change'
+                        break
+            if not failed and budget(60) <= 0:
+                failed = 'rollback window exhausted before confirmation'
+            if failed:
+                why = 'failed' if 'failed_task' in r else 'check-failed'
+                rc, out = ex(windows.guard_call('revert', Id=job_id, Why=why))
+                ok = windows.guard_receipt(rc, out, job_id, 'reverted')
+                if uncertain:
+                    failed += '. Remote command may still be running'
+                    ok = False
+                r.update(outcome='reverted-now' if ok else 'not-confirmed',
+                         detail=failed + ('' if ok else '. Recovery unverified, inspect before retry'))
+            else:
+                rc, out = ex(windows.guard_call('confirm', Id=job_id))
+                if windows.guard_receipt(rc, out, job_id, 'confirmed'):
+                    r['outcome'] = 'confirmed'
+                else:
+                    r.update(outcome='not-confirmed', detail='confirmation unverified, inspect before retry')
             note('%s: %s' % (host, r['outcome']))
             if regs:
                 rc, after = ex(look_regs, lu, lk, 60)
+                if before_rc or rc:
+                    r['export_diff'] = '(registry comparison unavailable)'
+                    continue
                 import difflib as _d
                 diff = list(_d.unified_diff(before.splitlines(), after.splitlines(), 'before', 'after', lineterm='', n=0))
                 r['export_diff'] = '\n'.join(diff[:80]) if diff else '(no difference)'

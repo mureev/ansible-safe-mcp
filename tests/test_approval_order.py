@@ -48,6 +48,64 @@ class ApprovalOrderTest(unittest.TestCase):
         self.launch = self.context(patch.object(asm.subprocess, "Popen", side_effect=self.start))
         self.context(patch.object(asm, "ansible_env", return_value={}))
 
+    def test_windows_job_receipts(self):
+        self.inventory["pc"] = dict(asm_kind="windows", asm_look_user="reader", asm_change_user="admin")
+        self.server._save_job = Mock()
+        path = Path(self.server.cfg.project) / "windows.yml"
+        path.write_text("- hosts: pc\n  tasks:\n    - raw: change-one\n    - raw: change-two\n")
+        live = "state=armed\nid=test-job\ntimer_alive=yes\ndeadline_iso=2099-01-01T00:00:00Z"
+        confirmed = (0, "state=confirmed\nid=test-job\nlast=confirmed now test-job")
+        reverted = (0, "state=reverted\nid=test-job")
+        actions = []
+
+        def run(**overrides):
+            actions.clear()
+            replies = {"install": (0, "guard installed"), "arm": (0, live + "\nbackend=scheduled-task"),
+                       "status": (0, live), "confirm": confirmed, "revert": reverted}
+            replies.update(overrides)
+
+            def execute(host, user, kh, script, key, timeout):
+                if "guard installed" in script:
+                    action = "install"
+                elif "-Action " in script:
+                    action = script.split("-Action ")[1].split()[0]
+                    if action != "status":
+                        self.assertIn("-Id 'test-job'", script)
+                else:
+                    action = script.splitlines()[-1]
+                    if action.startswith("change"):
+                        self.assertLessEqual(timeout, 25)
+                actions.append(action)
+                return replies.get(action, (0, "ok"))
+
+            with patch.object(asm.windows, "win_exec", side_effect=execute):
+                self.server._run_windows("test-job", path, ["pc"], ["verify"], 30, [r"C:\sample"])
+            return self.server._save_job.call_args.args[0]["results"]["pc"]["outcome"]
+
+        self.assertEqual(run(), "confirmed")
+        self.assertEqual(actions[3:], ["status", "change-one", "status", "change-two", "whoami", "verify", "confirm"])
+        for response in ((124, live), (0, live.replace("yes", "no")), (0, live.replace("2099", "2000")),
+                         (0, live.replace("test-job", "other")), (0, live + "\nid=test-job"), (0, "state=armed")):
+            self.assertEqual(run(arm=(response[0], response[1] + "\nbackend=scheduled-task")), "unknown")
+            self.assertNotIn("change-one", actions)
+        self.assertEqual(run(install=(0, "")), "unknown")
+        self.assertNotIn("arm", actions)
+        self.assertEqual(run(status=(0, live.replace("yes", "no"))), "reverted-now")
+        self.assertNotIn("change-one", actions)
+        for response in ((0, confirmed[1] + "\ntimer_alive=yes"),
+                         (0, "state=confirmed\nid=test-job\nlast=reverted now test-job"),
+                         (0, "state=confirmed\nid=test-job\nlast=confirmed now other"),
+                         (1, confirmed[1]), (0, "state=confirmed\nid=other"), (0, confirmed[1] + "\n!! error")):
+            self.assertEqual(run(confirm=response), "not-confirmed")
+        self.assertEqual(run(whoami=(0, "")), "reverted-now")
+        self.assertEqual(run(verify=(1, "failed")), "reverted-now")
+        self.assertEqual(run(verify=(1, ""), revert=(1, reverted[1])), "not-confirmed")
+        self.assertEqual(run(**{"change-one": (124, "")}), "not-confirmed")
+        self.assertNotIn("change-two", actions)
+        with patch.object(asm.time, "monotonic", side_effect=[0, 0, 0, 26]):
+            self.assertEqual(run(), "reverted-now")
+            self.assertNotIn("change-two", actions)
+
     def approve(self, *args):
         self.assertTrue(self.ready.is_set())
         self.assertIn("Publish a config", args[-1])

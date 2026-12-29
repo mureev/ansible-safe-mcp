@@ -355,14 +355,62 @@ def load_inventory(cfg):
     return inv
 
 
-def save_inventory(cfg, inv):
+def _stage_file(stack, path, data):
+    """Stage private bytes beside their destination on the same filesystem."""
+    directory = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(path)))
+    staged = os.path.join(directory, 'pending')
+    with open(staged, 'xb') as f:
+        f.write(data)
+        mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
+        os.fchmod(f.fileno(), mode)
+    return staged
+
+
+def save_inventory(cfg, inv, pins=None):
+    """The inventory writer lock covers both replacements and ordinary failure recovery."""
     os.makedirs(os.path.dirname(cfg.inventory), exist_ok=True)
-    tmp = cfg.inventory + '.new'
-    with open(tmp, 'w') as f:
-        f.write('# Managed by ansible-safe-mcp (tool: hosts). Hand edits are kept, but add hosts with the tool:\n'
-                '# it pins the host key and checks both accounts.\n')
-        yaml.safe_dump(inv, f, sort_keys=False, default_flow_style=False)
-    os.replace(tmp, cfg.inventory)
+    data = ('# Managed by ansible-safe-mcp (tool: hosts). Hand edits are kept, but add hosts with the tool:\n'
+            '# it pins the host key and checks both accounts.\n'
+            + yaml.safe_dump(inv, sort_keys=False, default_flow_style=False)).encode()
+    with ExitStack() as stack:
+        inventory = _stage_file(stack, cfg.inventory, data)
+        if pins is not None:
+            path = cfg.known_hosts
+            staged = _stage_file(stack, path, pins.encode())
+            with open(path, 'rb') as previous:
+                original = previous.read()
+                mode = stat.S_IMODE(os.fstat(previous.fileno()).st_mode)
+            backup = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix='.recover-', delete=False)
+            try:
+                with backup:
+                    backup.write(original)
+                    os.fchmod(backup.fileno(), mode)
+                os.replace(staged, path)
+            except OSError:
+                os.unlink(backup.name)
+                raise
+            except BaseException as exc:
+                print(type(exc).__name__, 'Compare inventory and pins with', backup.name, file=sys.stderr)
+                raise
+        try:
+            os.replace(inventory, cfg.inventory)
+        except OSError:
+            if pins is not None:
+                try:
+                    os.replace(backup.name, path)
+                except OSError as exc:
+                    raise ToolError('inventory save and pin restore failed. Recover original pins from '
+                                    + backup.name) from exc
+            raise
+        except BaseException as exc:
+            if pins is not None:
+                print(type(exc).__name__, 'Compare inventory and pins with', backup.name, file=sys.stderr)
+            raise
+        if pins is not None:
+            try:
+                os.unlink(backup.name)
+            except OSError as exc:
+                raise ToolError('inventory and pins saved. Setup and tests did not run. Remove retained copy ' + backup.name) from exc
 
 
 HOST_KEYS = {'ansible_host', 'ansible_port', 'ansible_ssh_common_args', 'ansible_network_os', 'asm_kind',
@@ -2354,13 +2402,6 @@ class Server:
             raise
         with open(kh) as f:
             new_keys = f.read()
-        # replace only this address:port's pins (a bare address means port 22)
-        host_tag = address if port == 22 else '[%s]:%d' % (address, port)
-        with open(self.cfg.known_hosts) as f:
-            kept = [line for line in f if host_tag not in line.split(' ', 1)[0].split(',')]
-        with open(self.cfg.known_hosts, 'w') as f:
-            f.writelines(kept)
-            f.write(new_keys)
         shutil.rmtree(d, ignore_errors=True)
         entry = {'ansible_host': address, 'ansible_port': port, 'asm_kind': kind, 'asm_look_user': look_u,
                  'asm_change_user': change_u}
@@ -2386,7 +2427,11 @@ class Server:
                     grp['hosts'] = {}
                 grp['hosts'][name] = None
                 inv['all']['children'][g] = grp
-            save_inventory(self.cfg, inv)
+            # replace only this address:port's pins (a bare address means port 22)
+            host_tag = address if port == 22 else '[%s]:%d' % (address, port)
+            with open(self.cfg.known_hosts) as f:
+                kept = [line for line in f if host_tag not in line.split(' ', 1)[0].split(',')]
+            save_inventory(self.cfg, inv, ''.join(kept) + new_keys)
         self._record_result('hosts', event='added')
         extra = ''
         if create_look:

@@ -66,6 +66,70 @@ class HostJourneys(unittest.TestCase):
                     look_user="reader", change_user="operator")
         return self.hosts({**args, **kwargs})
 
+    def test_pin_replace_interrupted(self):
+        replace = asm.os.replace
+        original = self.pins.read_bytes()
+
+        def interrupt(source, destination):
+            replace(source, destination)
+            if destination == self.cfg.known_hosts:
+                raise KeyboardInterrupt()
+
+        with patch.object(asm.os, "replace", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.add()
+        backup, = self.root.glob(".recover-*")
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertNotEqual(self.pins.read_bytes(), original)
+        self.assertEqual(self.inventory.read_bytes(), self.empty_inventory)
+        self.ssh.assert_not_called()
+
+    def test_saved_files_with_pin_cleanup_failure(self):
+        unlink = asm.os.unlink
+        original = self.pins.read_bytes()
+
+        def fail(path, **kwargs):
+            if Path(path).name.startswith(".recover-"):
+                raise PermissionError()
+            unlink(path, **kwargs)
+
+        with patch.object(asm.os, "unlink", side_effect=fail), self.assertRaisesRegex(
+                asm.ToolError, "Setup and tests did not run"):
+            self.add()
+        backup, = self.root.glob(".recover-*")
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(self.pins.read_text(), "web.example.test ssh-ed25519 fixture\n")
+        self.assertEqual(asm.hosts_of(asm.load_inventory(self.cfg))["web"]["ansible_host"], "web.example.test")
+        self.ssh.assert_not_called()
+        self.play.assert_not_called()
+
+    def test_enrollment_write_failures(self):
+        replace = asm.os.replace
+        original = self.pins.read_bytes()
+        self.pins.chmod(0o600)
+        for failure in ("pins", "inventory", "recovery"):
+            def fail(source, destination):
+                if destination == self.cfg.inventory or (destination == self.cfg.known_hosts and (
+                        failure == "pins" or failure == "recovery" and Path(source).name.startswith(".recover-"))):
+                    raise OSError("storage failure")
+                replace(source, destination)
+
+            with self.subTest(failure=failure), patch.object(asm.os, "replace", side_effect=fail):
+                if failure == "recovery":
+                    with self.assertRaisesRegex(asm.ToolError, "Recover original pins"):
+                        self.add()
+                    backup, = self.root.glob(".recover-*")
+                    self.assertEqual(backup.read_bytes(), original)
+                    backup.replace(self.pins)
+                else:
+                    with self.assertRaisesRegex(OSError, "storage failure"):
+                        self.add()
+                self.assertEqual(self.pins.read_bytes(), original)
+                self.assertEqual(self.pins.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(self.inventory.read_bytes(), self.empty_inventory)
+                self.assertEqual(list(self.root.glob(".recover-*")), [])
+                self.ssh.assert_not_called()
+                self.play.assert_not_called()
+
     def test_linux_create_probe_and_replay(self):
         self.assertIn("No hosts yet", self.hosts({}))
         self.banner = "operator\nSUDO-OK"

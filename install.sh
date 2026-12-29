@@ -83,6 +83,9 @@ if action == "set":
     env = {"ASM_PROJECT": os.environ.get("PROJECT") or old_env.get("ASM_PROJECT")
            or os.path.expanduser("~/ansible-safe"),
            "ASM_COLLECTIONS": f"{app}/collections", "ASM_ANSIBLE_BIN": f"{venv}/bin"}
+    for key in ("ASM_OBSERVER_SOCKET", "ASM_ROLLBACK_ORDERS"):
+        if key in old_env:
+            env[key] = old_env[key]
     masks = os.environ.get("ASM_MASK_DOMAINS") or old_env.get("ASM_MASK_DOMAINS", "")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks
@@ -114,7 +117,7 @@ edit_codex() {  # edit_codex set|remove
   mkdir -p "$(dirname "$CODEX_CFG")"
   CODEX_CFG="$CODEX_CFG" ACTION="$1" APP="$APP" VENV="$VENV" PROJECT="$PROJECT" \
     PROJECT_OVERRIDE="${PROJECT_OVERRIDE:-}" "$VENV/bin/python" -I - <<'PY'
-import os, re, tomllib
+import json, os, re, tomllib
 p, act = os.environ["CODEX_CFG"], os.environ["ACTION"]
 old = open(p).read() if os.path.exists(p) else ""
 before = tomllib.loads(old)
@@ -130,11 +133,14 @@ for line in old.splitlines(keepends=True):
 text = "".join(out).rstrip() + "\n"
 if act == "set":
     def q(v):
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return json.dumps(v, ensure_ascii=False).replace(chr(127), r"\u007f")
     previous = before.get("mcp_servers", {}).get("ansible-safe", {}).get("env", {})
     project = os.environ.get("PROJECT_OVERRIDE") or previous.get("ASM_PROJECT") or os.environ["PROJECT"]
     env = {"ASM_PROJECT": project, "ASM_COLLECTIONS": os.environ["APP"] + "/collections",
            "ASM_ANSIBLE_BIN": os.environ["VENV"] + "/bin"}
+    for key in ("ASM_OBSERVER_SOCKET", "ASM_ROLLBACK_ORDERS"):
+        if key in previous:
+            env[key] = previous[key]
     masks = os.environ.get("ASM_MASK_DOMAINS") or previous.get("ASM_MASK_DOMAINS")
     if masks:
         env["ASM_MASK_DOMAINS"] = masks

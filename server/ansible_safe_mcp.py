@@ -3576,6 +3576,7 @@ class Server:
 
             note('%s: guard armed (%s)' % (host, data.get('backend')))
             failed = None
+            writer_unknown = False
             for name, c in routeros_commands(path):
                 budget = remaining()
                 if budget <= 0:
@@ -3584,6 +3585,8 @@ class Server:
                 crc, cout = routeros.ssh_exec(hv, cu, kh, 'sudo -n /bin/sh -c %s' % q(c), key=ck,
                                               timeout=min(budget, 600))
                 if crc != 0:
+                    # An SSH timeout, transport failure or signal does not stop a remote writer.
+                    writer_unknown = crc in (124, 255) or crc < 0
                     failed = '%s: exit %s%s' % (name or c[:60], crc, (': ' + cout.strip()[-400:]) if cout.strip() else '')
                     break
                 r['changed'] += 1
@@ -3595,6 +3598,9 @@ class Server:
                 ok = posix_receipt(rc, out, job_id, 'reverted', D, 'failed')
                 r.update(outcome='reverted-now' if ok else 'not-confirmed',
                          failed_task=failed.split(':', 1)[0], detail=failed)
+                if writer_unknown:
+                    r.update(outcome='unknown', detail='Remote task may still be running. Stop it and verify '
+                             'restored state before retrying. ' + failed)
             else:
                 bad = False
                 r['checks'] = []

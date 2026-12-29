@@ -188,6 +188,29 @@ class ApprovalOrderTest(unittest.TestCase):
                     result = self.run_posix([(0, self.arm), *tasks, (1, "failure"), (rc, reply)])
                     self.assertEqual(result["outcome"], expected)
 
+    def test_posix_lost_writer_can_outlive_rollback_receipt(self):
+        for rc in (124, 255, -9):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as root:
+                target = Path(root, "fixture")
+                target.write_text("before")
+                release = threading.Event()
+
+                def writer():
+                    if release.wait(5):
+                        target.write_text("late write")
+
+                with ThreadPoolExecutor(1) as pool:
+                    task = pool.submit(writer)
+                    try:
+                        result = self.run_posix([(0, self.arm), (rc, "lost"), (0, self.revert)])
+                        self.assertIn("revert failed", self.calls[-1].args[3])
+                    finally:
+                        release.set()
+                    task.result(timeout=5)
+                self.assertEqual(target.read_text(), "late write")
+                self.assertEqual(result["outcome"], "unknown")
+                self.assertIn("still be running", result["detail"])
+
     def test_posix_window_cannot_restart_per_command_or_at_confirmation(self):
         result = self.run_posix([(0, self.arm), (0, ""), (0, self.revert)], commands=2, elapsed=[0, 55, 61])
         self.assertEqual(result["changed"], 1)

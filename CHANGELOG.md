@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- OpenWrt keeps the snapshot and blocks new changes if configuration reload fails during
+  rollback. Finish any pending guard before upgrading. An administrator must inspect
+  the guard status and preserve the recovery files in /tmp/asm-guard before reboot.
+  Confirm the files, reload configuration and verify the service independently before
+  clearing that recovery state. A repeated cancel or revert without an armed change
+  now fails. The guard cannot identify stale requests after a new change starts.
+
 - Administrators can require an independent service check for single-target Linux changes.
   With the observer configured, plan and apply reject other platforms. Without enrollment,
   the normal confirmation flow remains available. See [observer setup](docs/observer.md).

@@ -1528,7 +1528,7 @@ READS = {
         'disk': 'df -h; echo; du -sh /overlay/upper 2>/dev/null',
         'updates': '(opkg list-upgradable 2>/dev/null || apk list --upgradable 2>/dev/null) | head -50',
         'logs': 'logread | tail -n 200',
-        'guard': 'sh "$R"/tmp/asm-guard/guard.sh status 2>/dev/null || echo "asm-guard: not armed"',
+        'guard': 'sh "$R"/tmp/asm-guard/guard.sh status 2>/dev/null || echo "asm-guard: status unknown"',
     },
     'synology': {
         'overview': 'hostname; cat /etc.defaults/VERSION 2>/dev/null | grep -E "productversion|buildnumber"; uptime; '
@@ -3578,10 +3578,18 @@ class Server:
 
             def guard_cmd(action):
                 return routeros.ssh_exec(hv, cu, kh, '%s %s' % (gx, action), key=ck, timeout=60)
+
+            def restore(reason, detail):
+                rc, reply = guard_cmd('revert ' + reason)
+                if rc == 0 and reply.strip() == 'asm-guard: reverted (%s)' % reason:
+                    r.update(outcome='reverted-now', detail=detail)
+                else:
+                    r.update(outcome='unknown', detail='Restore unverified. Inspect the guard and snapshot for manual '
+                             'recovery before retrying. ' + detail)
+
             if failed:
-                rc, out = guard_cmd('revert failed')
-                r.update(outcome='reverted-now' if 'reverted' in out else 'not-confirmed',
-                         failed_task=failed.split(':', 1)[0], detail=failed)
+                r['failed_task'] = failed.split(':', 1)[0]
+                restore('failed', failed)
             else:
                 rc, fresh = routeros.ssh_exec(hv, lu, kh, 'true', key=lk, timeout=30)
                 r['checks'] = [{'check': 'ssh', 'ok': rc == 0, 'detail': 'fresh login as %s' % lu if rc == 0
@@ -3594,18 +3602,13 @@ class Server:
                     r['checks'].append({'check': c, 'ok': crc == 0, 'detail': cout.strip()[-200:]})
                     bad = bad or crc != 0
                 if bad:
-                    rc, out = guard_cmd('revert check-failed')
-                    if 'reverted' in out:
-                        r.update(outcome='reverted-now', detail='a check failed after the change')
-                    else:
-                        r.update(outcome='not-confirmed', detail='a check failed and the device could not be reached '
-                                                                 'to revert now; it reverts at its deadline')
+                    restore('check-failed', 'a check failed after the change')
                 else:
                     rc, out = guard_cmd('cancel')
-                    if 'cancelled' in out:
+                    if rc == 0 and out.strip() == 'asm-guard: cancelled: the change stays':
                         r['outcome'] = 'confirmed'
                     else:
-                        r.update(outcome='not-confirmed', detail='could not cancel the guard: %s' % out.strip()[-200:])
+                        r.update(outcome='unknown', detail='Cancellation unverified. Check the guard and service.')
             note('%s: %s' % (host, r['outcome']))
             if before is not None:
                 time.sleep(2 if r['outcome'] == 'reverted-now' else 0)

@@ -2,10 +2,9 @@
 
 ## Unreleased
 
-- Finish pending guards before upgrading. Windows and OpenWrt require matching job IDs.
-  On macOS and Synology, upgrade the installed guard separately while idle if the script differs.
-- Interrupted confirmation stays visible on launchd and detached timers. Windows records its
-  decision before removing the timer. OpenWrt keeps recovery data on unexpected guarded paths.
+- Administrators can require an independent service check for single-target Linux changes.
+  With the observer configured, plan and apply reject other platforms. Without enrollment,
+  the normal confirmation flow remains available. See [observer setup](docs/observer.md).
 
 - Observer requests include `planJobId` so policy can distinguish repeated plans with identical inputs.
 

@@ -42,7 +42,7 @@ The approval binds the captured project files, inventory and declared external a
 execution use the same captured files. Playbooks use relative paths for controller-side assets in the project
 or declared in `approve_also`. Controller isolation is a separate area of work.
 
-For single-host changes, an administrator can also require an [independent observer](docs/observer.md)
+For single-host Linux changes, an administrator can also require an [independent observer](docs/observer.md)
 before arming, before confirmation and again after the host commits. If the last check fails,
 the host may keep the change. The server holds further work for investigation. This mode
 requires a separately managed local service.

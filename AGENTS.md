@@ -99,7 +99,7 @@ already-running services or through external APIs need their own recovery proced
 
 **Remote hands, for the one-off job outside observer mode**
 
-In [observer mode](docs/observer.md), hands and project edits are disabled. Prepare the saved
+In [observer mode](docs/observer.md), plan and apply require Linux. Hands and project edits are disabled. Prepare the saved
 play separately. Bind the exact plan attempt (`planJobId`) and digest to the reviewed policy.
 Verify the final settle result even after the host confirms. If recovery is uncertain, check
 the guard and service independently before any retry.
@@ -148,7 +148,7 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 
 | Risk | What stops it |
 |---|---|
-| Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. Windows and OpenWrt also prepare a snapshot under a device-side lock and activate it by rename. An inherited lock can outlive the server until the last worker closes its descriptor. Check the guard independently. |
+| Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. An inherited lock can outlive the server until the last worker closes its descriptor. Check the guard independently. |
 | A change locks you out | The on-host revert timer. Confirmation needs a **new** connection, not a reused one: Ansible keeps SSH connections open, and an old connection can survive a firewall change that blocks every new one. |
 | Claude changes things you didn't approve | Use separate accounts where supported. Some platforms can share an administrator account. Observer mode restricts look to shipped reads. For separate accounts: on Linux no sudo beyond a short list of read commands (`/etc/sudoers.d/ansible-safe-look`: docker ps/logs/inspect/images/stats, journalctl `--no-pager`), checked with `visudo` before it is installed, and not in the `docker` group (Docker's socket is root in disguise); a read-only group on RouterOS. Testing connections, planning and backups can also use change credentials. Protect them independently. |
 | Approving so often you stop reading | A saved local approval binds the playbook version, including tracked inputs, roles and exact hosts. That approved scope can rerun without asking. A Codex card authorizes one operation. On Linux confirmation precedes the remote dry run. Parameter values declared in `asm_params` are checked against the declaration, forbid template braces, and reach Ansible marked `!unsafe`. |

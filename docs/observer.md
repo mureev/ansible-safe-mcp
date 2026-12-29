@@ -3,12 +3,13 @@
 An administrator can set `ASM_OBSERVER_SOCKET` in the MCP server launch environment to the absolute
 path of a trusted Unix stream socket. Configure every client and restart the servers. Unset preserves
 the usual confirmation flow only in a state directory that has never been enrolled. Empty, unreachable or refusing endpoints stop observed jobs. This option
-covers single-target apply, including saved approvals. It does not govern standalone Ansible,
+covers single-target Linux apply, including saved approvals. With this mode enabled,
+plan and apply refuse other platforms before approval or remote work. It does not govern standalone Ansible,
 clients with separate state, or changes made outside MCP.
 
 Pass `planId` and `jobId` from the same reviewed plan as `plan_id` and `plan_job_id` on every observed apply.
 The controller checks that retained attempt before approval and again under lock. Linux requires successful
-outcomes for every target. Other platforms provide only a preview. The apply record returns `planJobId`.
+outcomes for every target. The apply record returns `planJobId`.
 This identifies the selected attempt without proving who reviewed it or whether the service works.
 Omission stops before staging, including for previously approved versions. The server
 recomputes the ID before approval and again before observer preparation. A caller
@@ -54,7 +55,8 @@ execution. Observed jobs record the ID before dispatch and block every target.
 Old pending records also hold all targets. Host confirmation and a fresh successful
 settle response are both required before clearing the records. Even a launch error, a reported
 rollback, or loss of the controller can leave a hold. There is no expiry or MCP
-override. Job status and emergency revert remain available.
+override. Job status and emergency revert remain available. Enrolled controllers refuse
+window extensions, even without the socket. The reviewed plan fixes the deadline interval.
 
 For manual reconciliation, stop new dispatch across clients. Check for surviving
 workers, match the exact job to host guard and recovery evidence, verify the intended
@@ -63,46 +65,6 @@ administrator archive the pending files for that exact ID outside the pending
 directory. Preserve damaged records for investigation. Never clear the directory.
 This assumes protected persistent state. Older clients, separate state directories,
 other writers and failures after confirmation require separate controls.
-
-RouterOS requires a readable terse export with configuration commands before
-Safe Mode, a successful target command and playbook exit, an acknowledged release
-and a readable final export. This also applies without an observer. Inspect the
-actual diff against the intended change. A matching export after undo covers only
-exported configuration. Verify runtime separately. An unverified release may have
-kept changes. Never repeat it blindly. In observer mode a literal `make-static`
-in the command preview stops the run because lease conversion can survive undo.
-This check cannot detect commands constructed at runtime or hidden in imports.
-
-The Windows, macOS and Synology controller requires a matching job ID, successful
-exit and unambiguous guard response, including timer liveness at arm. On Windows,
-finish any older guard before upgrading all clients. Use the exact job ID for
-confirm and revert. The scheduled action carries that ID and claims rollback under
-the same mutex as confirmation. Retry an incomplete restoration only with its
-original ID after checking the retained snapshot. HKCU and HKCR cannot be used
-for guarded registry paths because the timeout task runs as SYSTEM.
-Check Task Scheduler, snapshot permissions and
-actual recovery on a disposable Windows machine before relying on this change.
-The Linux PowerShell fixture simulates scheduler and ACL calls.
-
-On macOS and Synology the SSH installer reuses an identical guard script and refuses
-a different version. Complete pending work before an administrator replaces the guard.
-On launchd and detached timers, a confirming marker may belong to a live worker.
-If confirmation was interrupted, preserve the snapshot, establish that the worker stopped
-and reconcile service state manually. Automatic recovery is unverified in this state.
-
-On Windows, a committed marker means the change was kept but cleanup is incomplete.
-After checking the job ID and host state, an administrator can finish cleanup by confirming
-the same job. The already-committed result cannot serve as a fresh confirmation.
-
-OpenWrt requires the same job ID for arm, cancel and revert. Finish older guards
-before upgrading any client. A failed reload retains the snapshot and reverting
-marker. The guard checks for extra or missing paths before and after reload. A mismatch
-keeps the snapshot for inspection. This check compares names only. Restored
-network settings may still be inactive, so arrange independent access before starting.
-Inspect the remaining files
-and resolve ownership before retrying with the original ID. The controller checks
-UCI before and after the operation. Matching UCI does not establish runtime or
-non-UCI restoration. The timer and snapshot are in RAM and cannot survive reboot.
 
 When configured, the server disables hands and limits playbook to list, read and lint.
 Stage and review changes separately, including one-offs, then use apply. Protect the
@@ -150,7 +112,7 @@ A host receipt alone cannot establish that the consumer passed.
 
 After approval, preflight and host locking, before arming, the controller sends one prepare request.
 After the change, a fresh login and the ordinary checks, the controller sends a verify request before
-confirmation. Linux uses the matching collection action plugin. Other platforms use the server.
+confirmation. The matching Linux collection action plugin performs this check.
 For observed Linux jobs only, the server runs arm and the change without the observer
 environment. The arm task requires a live timer and matching ID before work. A clean
 exit and a successful target task beyond fact gathering are required before the

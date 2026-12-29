@@ -127,13 +127,19 @@ class ActionModule(ActionBase):
                 r = self._module('mureev.confirmed.revert',
                                  {'id': st.get('id'), 'why': 'check failed: %s' % failed[0], 'state_dir': sd},
                                  task_vars)
-                if r.get('state') == 'reverted':
+                reverted = r.get('state') == 'reverted'
+                if args.get('require_observer'):
+                    reverted = bool(reverted and want and r.get('id') == want and not r.get('failed')
+                                    and not r.get('unreachable') and not r.get('skipped'))
+                    if reverted:
+                        result['id'] = want
+                if reverted:
                     outcome = 'reverted now'
                 elif r.get('state') == 'revert-failed':
                     outcome = 'needs a restore retry, snapshot retained'
                 else:
                     outcome = 'rollback outcome could not be verified (%s)' % r.get('msg', '')
-                result.update(failed=True, confirmed=False, reverted=r.get('state') == 'reverted',
+                result.update(failed=True, confirmed=False, reverted=reverted,
                               state=r.get('state'),
                               msg='NOT CONFIRMED: check %s failed; change %s %s.' % (', '.join(failed), st.get('id'),
                                                                                      outcome))

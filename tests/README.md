@@ -1,5 +1,14 @@
 # Tests
 
+## Python quality checks
+
+From the repository root with the [test dependencies](../.github/workflows/offline-tests.yml)
+installed, run `bash tests/python-quality.sh` before `bash tests/python-coverage.sh`.
+Use `python -m ruff format .` for formatting. CI requires Ruff 0.14.10 and checks both
+lint and formatting in every Python job.
+
+## SSH integration suites
+
 Both suites need a disposable Linux box they may break, with sshd on 127.0.0.1:2222 and the key in `$ASM_TEST_KEY`
 (default `/root/.ssh/asm_test`) accepted by these accounts:
 

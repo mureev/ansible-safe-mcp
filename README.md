@@ -1,3 +1,7 @@
+---
+last_reviewed: 2026-12-30
+---
+
 <div align="center">
 
 # Ansible Safe MCP
@@ -21,6 +25,54 @@ https://github.com/mureev/ansible-safe-mcp
 </div>
 
 ---
+
+## Purpose
+
+Use a local MCP client to inspect hosts and submit reviewed changes. If a change breaks access,
+the device can attempt recovery without waiting for the client to reconnect.
+A healthy management connection alone cannot establish that an application works.
+
+## Consumers & Dependencies
+
+The [clients](clients/README.md) start a Python server over standard input and output.
+The server uses Ansible, SSH and the [collection](collections/ansible_collections/mureev/confirmed/README.md).
+The project holds inventory and playbooks. Local state holds approvals, pinned hosts, jobs and backups.
+Keep both directories private. See [installation and configuration](AGENTS.md#install),
+[tool contracts](AGENTS.md#tools) and [approval responses](docs/chat-approval.md).
+
+## Main flows
+
+| ID | Actor and trigger | Result to verify | Failure to check |
+|---|---|---|---|
+| F1 | Operator requests a plan, apply or one-off change | Check the selected targets, decision, final job outcome and the result through the intended client | Decline stops dispatch. Loss of access leaves recovery to verify. |
+| F2 | Administrator adds, tests, renames or removes a host | Check inventory membership, pinned identity and required accounts | After approval, account setup may fail with the inventory and pins already saved. Stop using the host, repair setup and repeat the connection test. |
+| F3 | Operator requests a read or a saved check | Check the intended target, execution account and masked result | An unavailable target gives no evidence about the service. |
+| F4 | Author edits a playbook or check | Read back the saved file, inspect lint and confirm the Git scope | A failed syntax check may leave an edited file. Inspect before using it. |
+| F5 | Operator requests a backup | Verify the expected files and test restoration on an isolated target | A partial transfer or a hash alone cannot establish recoverability. |
+| F6 | Operator follows a job or requests recovery | Match the job to the guard and verify the resulting service | Lost or conflicting evidence requires reconciliation before retry. |
+
+## Run locally
+
+From the checkout with Python, PyYAML and Ansible installed, run this isolated handshake in a subshell.
+It must return the server name and version for request 1. It contacts no managed host.
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  export ASM_PROJECT="$scratch/project" ASM_STATE="$scratch/state"
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' |
+    python3 -B server/ansible_safe_mcp.py
+)
+```
+
+[Offline checks](.github/workflows/offline-tests.yml) run on disposable inputs.
+The [SSH integration suites](tests/README.md) require a dedicated disposable environment.
+
+## Operations
+
+Start with [the recovery guide](docs/runbook.md) for deployment, job evidence and uncertain outcomes.
 
 ## Why it's safe
 

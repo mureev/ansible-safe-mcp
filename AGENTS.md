@@ -16,7 +16,7 @@ on every Save & Apply. Linux, Windows and macOS don't have it at all.
 
 This project brings commit-confirmed to everything Ansible manages, and gives Claude an MCP server built around it:
 
-1. **Look** with shipped reads. Account privileges depend on enrollment. Observer mode refuses commands and custom checks.
+1. **Look** with the configured account. Check [effective privileges](docs/runbook.md#accounts) first. Observer mode restricts look to shipped reads.
 2. **Plan** freely when you want a separate diff. On Linux, `apply` runs its own `--check --diff` after approval.
 3. **Change** with your yes, under a timer on the host. Kept only after the agent proves,
    over a brand-new connection, that the host still answers and still works.
@@ -38,7 +38,7 @@ approve_also: [../stacks]
 
 On Linux confirmation follows local validation of the requested playbook and hosts and precedes the remote
 dry run. Agents can pass `why` to describe the purpose. The dry run must pass before the guard is armed.
-If you want to see the remote diff before you decide, run the read-only `plan` first.
+To preview supported changes, review the playbook and its privileges before running `plan`.
 
 For a reusable local approval of a Linux playbook you want to run on one host at a time, send `approval_limit`
 with the entire agreed set and `limit` with just the current host. The dialog names both the current host and the
@@ -114,7 +114,7 @@ the guard and service independently before any retry.
 | Tool | Does | Asks you? |
 |---|---|---|
 | `hosts` | List, add, test and remove hosts. Adding connects once, shows you the host key's fingerprint, pins it, and checks both accounts (look, change); `rename` renames. On Linux it also gives the look account `docker ps/logs/inspect` and `journalctl` through sudo, nothing else; `setup` does that for a host added earlier; `create_look` makes the look account on a Linux host that has none. | adding a host, `setup` |
-| `look` | Read state: shipped reads (services, containers, logs, disk, updates, router status, interfaces) or a one-off read command, run as the configured look account; or `check=<name>`, a script of your own from `checks/<kind>/` (see [Checks](#checks)). Output is masked. | A script can use a saved local approval. A Codex card authorizes one operation. |
+| `look` | Read state: shipped reads (services, containers, logs, disk, updates, router status, interfaces) or a one-off read command, run as the configured look account (which may be privileged); or `check=<name>`, a script of your own from `checks/<kind>/` (see [Checks](#checks)). Output is masked. | A script can use a saved local approval. A Codex card authorizes one operation. |
 | `backup` | Pull a copy of config into the server's state folder (not the project repo): RouterOS `/export terse`, OpenWrt `sysupgrade -b` and `uci export`, the paths you list on Linux, macOS and Windows (registry keys as `.reg`). Files are 0600; the tool returns path, size and sha256, never the contents. | no |
 | `playbook` | Create, edit and list playbooks in the project folder (a git repo). Lint runs on every save. | no |
 | `plan` | `--check --diff` for a playbook and a host list: what would change, per host. | no |
@@ -124,6 +124,8 @@ the guard and service independently before any retry.
 | `status` | Pending windows, recent reverts, what the lint guard refused, and the audit log. | no |
 
 ## Checks
+
+For RouterOS apply checks and Windows timeout recovery see [platform recovery](docs/runbook.md#platform-recovery).
 
 A check is a read-only script you keep in the project, for the reads the look account can't do: firewall rules, a
 panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, macos, synology, openwrt), `.rsc`
@@ -150,7 +152,7 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 |---|---|
 | Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. An inherited lock can outlive the server until the last worker closes its descriptor. Check the guard independently. |
 | A change locks you out | The on-host revert timer. Confirmation needs a **new** connection, not a reused one: Ansible keeps SSH connections open, and an old connection can survive a firewall change that blocks every new one. |
-| Claude changes things you didn't approve | Use separate accounts where supported. Some platforms can share an administrator account. Observer mode restricts look to shipped reads. For separate accounts: on Linux no sudo beyond a short list of read commands (`/etc/sudoers.d/ansible-safe-look`: docker ps/logs/inspect/images/stats, journalctl `--no-pager`), checked with `visudo` before it is installed, and not in the `docker` group (Docker's socket is root in disguise); a read-only group on RouterOS. Testing connections, planning and backups can also use change credentials. Protect them independently. |
+| Unintended privileged operations | Use separate accounts where supported. Enrollment, checks, plans and backups may use privileged credentials. Review [effective privileges](docs/runbook.md#accounts) and the [check execution model](#checks). |
 | Approving so often you stop reading | A saved local approval binds the playbook version, including tracked inputs, roles and exact hosts. That approved scope can rerun without asking. A Codex card authorizes one operation. On Linux confirmation precedes the remote dry run. Parameter values declared in `asm_params` are checked against the declaration, forbid template braces, and reach Ansible marked `!unsafe`. |
 | Someone else edits the approvals | Each saved local approval is signed with a key kept in the macOS Keychain, which sandboxed shells can't read. Only approvals signed by this server verify. |
 | Someone else edits the inventory | The server refuses to run if the inventory holds anything its `hosts` tool wouldn't write: a connection variable, a jump command that differs from the one it would generate. Your own variables may sit in `inventory/group_vars` and `host_vars`, but no `ansible_*` or `asm_*` key there. |
@@ -168,7 +170,7 @@ records. Earlier entries may still contain private data. They stay on disk uncha
 and known tool name appear in recent activity. Appends check the last ten records and their links. A damaged
 tail blocks appends and appears in status. Writes check the tail before starting. Emergency job recovery stays
 available. A late audit failure warns separately from the result. Preserve the file for local inspection before repair. This checks
-the end of the log only and cannot establish completeness or prevent deliberate rewriting.
+the end of the log only and cannot establish completeness, prove the service outcome or prevent deliberate rewriting.
 
 **What a revert can't undo:** deleted data, calls to outside services (an API, a DNS provider, a payment), and package
 downgrades (new packages can be removed; an old version usually can't be restored cleanly). Back up data you can't

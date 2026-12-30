@@ -17,6 +17,10 @@ command = "/old/python"
 [mcp_servers.ansible-safe.env]
 ASM_PROJECT = "/old"
 ASM_MASK_DOMAINS = "old.example"
+ASM_OBSERVER_SOCKET = ""
+ASM_ROLLBACK_ORDERS = '''[
+  ["web","playbooks/example.yml",["second.service","first.service"]]
+]'''
 ASM_PHONE_APPROVALS = "1"
 ASM_CHAT_APPROVALS = "1"
 
@@ -33,6 +37,8 @@ python3 - "$t/config.toml" <<'PY' || bad "set: existing settings"
 import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
+assert env["ASM_OBSERVER_SOCKET"] == ""
+assert env["ASM_ROLLBACK_ORDERS"] == '[\n  ["web","playbooks/example.yml",["second.service","first.service"]]\n]'
 assert env["ASM_PROJECT"] == "/old" and env["ASM_MASK_DOMAINS"] == "old.example", env
 assert env["ASM_CHAT_APPROVALS"] == "1" and "ASM_PHONE_APPROVALS" not in env, env
 PY
@@ -64,9 +70,34 @@ python3 - "$t/config.toml" <<'PY' || bad "set: defaults"
 import sys, tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 env = d["mcp_servers"]["ansible-safe"]["env"]
+assert "ASM_OBSERVER_SOCKET" not in env and "ASM_ROLLBACK_ORDERS" not in env
 assert env["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and "ASM_MASK_DOMAINS" not in env, env
 PY
 ok "new entry uses the installer fallback project"
+
+printf '%s\n' 'model = "fixture"' > "$CODEX_CFG"
+edit_codex set >/dev/null
+cp "$CODEX_CFG" "$t/sole.toml"
+edit_codex remove --check >/dev/null
+cmp "$CODEX_CFG" "$t/sole.toml" || bad "preflight changed the configuration"
+edit_codex remove >/dev/null
+edit_codex remove >/dev/null
+python3 - "$CODEX_CFG" <<'CHECK' || bad "remove: only server"
+import sys, tomllib
+with open(sys.argv[1], "rb") as config:
+    assert tomllib.load(config) == {"model": "fixture"}
+CHECK
+ok "removing the only server twice preserves unrelated settings"
+
+printf '%s\n' "[mcp_servers.'ansible-safe']" 'command = "fixture"' > "$CODEX_CFG"
+edit_codex remove >/dev/null
+grep -q 'ansible-safe' "$CODEX_CFG" && bad "literal quoted server remains" || ok "literal quoted server removed"
+
+printf '%s\n' 'mcp_servers = { ansible-safe = { command = "fixture" } }' > "$CODEX_CFG"
+cp "$CODEX_CFG" "$t/inline.toml"
+if edit_codex remove --check >/dev/null 2>&1; then bad "unsupported preflight passed"; fi
+if edit_codex remove >/dev/null 2>&1; then bad "false success removing inline server"; fi
+cmp "$CODEX_CFG" "$t/inline.toml" || bad "unsupported inline configuration changed"
 
 eval "$(sed -n '/^matches_install_copy() {/,/^}/p' "$here/install.sh")"
 HERE="$t/source" APP="$t/installed"

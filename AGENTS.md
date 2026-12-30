@@ -16,7 +16,7 @@ on every Save & Apply. Linux, Windows and macOS don't have it at all.
 
 This project brings commit-confirmed to everything Ansible manages, and gives Claude an MCP server built around it:
 
-1. **Look** freely. Reads run as an unprivileged account that can't change the system.
+1. **Look** with the configured account. Check [effective privileges](docs/runbook.md#accounts) first. Observer mode restricts look to shipped reads.
 2. **Plan** freely when you want a separate diff. On Linux, `apply` runs its own `--check --diff` after approval.
 3. **Change** with your yes, under a timer on the host. Kept only after the agent proves,
    over a brand-new connection, that the host still answers and still works.
@@ -38,7 +38,7 @@ approve_also: [../stacks]
 
 On Linux confirmation follows local validation of the requested playbook and hosts and precedes the remote
 dry run. Agents can pass `why` to describe the purpose. The dry run must pass before the guard is armed.
-If you want to see the remote diff before you decide, run the read-only `plan` first.
+To preview supported changes, review the playbook and its privileges before running `plan`.
 
 For a reusable local approval of a Linux playbook you want to run on one host at a time, send `approval_limit`
 with the entire agreed set and `limit` with just the current host. The dialog names both the current host and the
@@ -92,12 +92,17 @@ already-running services or through external APIs need their own recovery proced
 > **You:** Move the router's management to VLAN 99 and stop SSH on the LAN.
 >
 > **Claude:** *(plan)* 3 changes on edge-router. Approve? → applied under a 10-minute window → a fresh SSH
-> connection times out, so I can't confirm. The router will undo this at 21:14.
+> connection times out, so I can't confirm. The rollback is due at 21:14. I will check the result then.
 >
 > *(ten minutes later)* edge-router is reachable again and reports change `7f3a` reverted at 21:14. The plan had no
 > untagged port for this Mac on VLAN 99. Here is the fixed plan.
 
-**Remote hands, for the one-off job**
+**Remote hands, for the one-off job outside observer mode**
+
+In [observer mode](docs/observer.md), plan and apply require Linux. Hands and project edits are disabled. Prepare the saved
+play separately. Bind the exact plan attempt (`planJobId`) and digest to the reviewed policy.
+Verify the final settle result even after the host confirms. If recovery is uncertain, check
+the guard and service independently before any retry.
 
 > **You:** The NAS ran out of space. Find what grew and clear the Docker build cache.
 >
@@ -109,7 +114,7 @@ already-running services or through external APIs need their own recovery proced
 | Tool | Does | Asks you? |
 |---|---|---|
 | `hosts` | List, add, test and remove hosts. Adding connects once, shows you the host key's fingerprint, pins it, and checks both accounts (look, change); `rename` renames. On Linux it also gives the look account `docker ps/logs/inspect` and `journalctl` through sudo, nothing else; `setup` does that for a host added earlier; `create_look` makes the look account on a Linux host that has none. | adding a host, `setup` |
-| `look` | Read state: shipped reads (services, containers, logs, disk, updates, router status, interfaces) or a one-off read command, run as the unprivileged look account; or `check=<name>`, a script of your own from `checks/<kind>/` (see [Checks](#checks)). Output is masked. | A script can use a saved local approval. A Codex card authorizes one operation. |
+| `look` | Read state: shipped reads (services, containers, logs, disk, updates, router status, interfaces) or a one-off read command, run as the configured look account (which may be privileged); or `check=<name>`, a script of your own from `checks/<kind>/` (see [Checks](#checks)). Output is masked. | A script can use a saved local approval. A Codex card authorizes one operation. |
 | `backup` | Pull a copy of config into the server's state folder (not the project repo): RouterOS `/export terse`, OpenWrt `sysupgrade -b` and `uci export`, the paths you list on Linux, macOS and Windows (registry keys as `.reg`). Files are 0600; the tool returns path, size and sha256, never the contents. | no |
 | `playbook` | Create, edit and list playbooks in the project folder (a git repo). Lint runs on every save. | no |
 | `plan` | `--check --diff` for a playbook and a host list: what would change, per host. | no |
@@ -120,15 +125,18 @@ already-running services or through external APIs need their own recovery proced
 
 ## Checks
 
+For RouterOS apply checks and Windows timeout recovery see [platform recovery](docs/runbook.md#platform-recovery).
+
 A check is a read-only script you keep in the project, for the reads the look account can't do: firewall rules, a
 panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, macos, synology, openwrt), `.rsc`
 (routeros) or `.ps1` (windows); `checks/<kind>/_lib.<ext>` is prepended to every check of that kind. Write them with
 `playbook action=write path=checks/linux/firewall.sh`, run them with `look hosts=web check=firewall`.
 
 - They run as **root** on Linux, macOS and Synology (`sudo -n bash`, script on stdin), as the device's account on
-  OpenWrt, as the read-only account on RouterOS and as the administrator on Windows. So each **script version** is
-  eligible for a saved local approval, like a playbook version. A Codex card approves one operation. Keep them
-  to reading.
+  OpenWrt, as the read-only account on RouterOS and as the administrator on Windows. So a saved local approval covers the exact project, script
+  and library version, execution role and selected inventory records for that platform. Earlier platform-wide
+  approvals must be renewed. A Codex card approves one operation. Observer mode disables project checks.
+  Keep checks read-only. The controller cannot enforce that inside a privileged script.
 - RouterOS checks are blocks, one SSH exec each: `## title` starts a block (each command runs under `:do ...
   on-error`, so a missing menu fails only its block), `## title [raw]` sends one command as it is (an export must be
   one), `## title [tail=N]` keeps the last N lines, `#> label` names the next command.
@@ -142,10 +150,9 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 
 | Risk | What stops it |
 |---|---|
-| Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. Windows and OpenWrt also prepare a snapshot under a device-side lock and activate it by rename. The kernel releases the lock if the server dies; a child that
-  outlives it is still covered by the host's own revert timer. |
+| Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. An inherited lock can outlive the server until the last worker closes its descriptor. Check the guard independently. |
 | A change locks you out | The on-host revert timer. Confirmation needs a **new** connection, not a reused one: Ansible keeps SSH connections open, and an old connection can survive a firewall change that blocks every new one. |
-| Claude changes things you didn't approve | Two accounts per host. `look` uses one that can't change the system: on Linux no sudo beyond a short list of read commands (`/etc/sudoers.d/ansible-safe-look`: docker ps/logs/inspect/images/stats, journalctl `--no-pager`), checked with `visudo` before it is installed, and not in the `docker` group (Docker's socket is root in disguise); a read-only group on RouterOS. Only `apply` and `hands` use the change account, and only with your yes. |
+| Unintended privileged operations | Use separate accounts where supported. Enrollment, checks, plans and backups may use privileged credentials. Review [effective privileges](docs/runbook.md#accounts) and the [check execution model](#checks). |
 | Approving so often you stop reading | A saved local approval binds the playbook version, including tracked inputs, roles and exact hosts. That approved scope can rerun without asking. A Codex card authorizes one operation. On Linux confirmation precedes the remote dry run. Parameter values declared in `asm_params` are checked against the declaration, forbid template braces, and reach Ansible marked `!unsafe`. |
 | Someone else edits the approvals | Each saved local approval is signed with a key kept in the macOS Keychain, which sandboxed shells can't read. Only approvals signed by this server verify. |
 | Someone else edits the inventory | The server refuses to run if the inventory holds anything its `hosts` tool wouldn't write: a connection variable, a jump command that differs from the one it would generate. Your own variables may sit in `inventory/group_vars` and `host_vars`, but no `ansible_*` or `asm_*` key there. |
@@ -155,7 +162,15 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 | A playbook disables the guard | Lint refuses changes to the guard's own timers, tasks and scheduler entries. |
 | Nobody notices a revert | The revert writes a note on the host. The next `look` or `status` reports it. |
 | Your keys | The server uses your SSH agent and never reads `~/.ssh` itself. |
-| Who did what | Every call is in an append-only, hash-chained audit log. |
+| Recent activity | The append-only, hash-chained audit log records operation types and selected outcomes. |
+
+Audit records (schema 2) contain UTC time, tool, optional event, job ID and version prefix, plus chain hashes.
+Job outcomes are combined across hosts. Commands, parameters, host names, paths and free text stay out of new
+records. Earlier entries may still contain private data. They stay on disk unchanged and only their timestamp
+and known tool name appear in recent activity. Appends check the last ten records and their links. A damaged
+tail blocks appends and appears in status. Writes check the tail before starting. Emergency job recovery stays
+available. A late audit failure warns separately from the result. Preserve the file for local inspection before repair. This checks
+the end of the log only and cannot establish completeness, prove the service outcome or prevent deliberate rewriting.
 
 **What a revert can't undo:** deleted data, calls to outside services (an API, a DNS provider, a payment), and package
 downgrades (new packages can be removed; an old version usually can't be restored cleanly). Back up data you can't
@@ -225,8 +240,12 @@ else in it changes), with `tool_timeout_sec = 120`; reconnect the MCP server to 
 (`AGENTS.md`) too. The default approval is a local dialog. With `ASM_CHAT_APPROVALS=1`, Codex shows each
 required Ansible Safe confirmation in chat, including T2, while Claude stays on local approval. A decision in
 the MCP form authorizes one operation. `--check` reports the installed copy. [In-chat approvals](docs/chat-approval.md)
-`--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` (a git repo: every file
-the agent writes is a commit), or in `ASM_PROJECT`; state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
+`--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` or in `ASM_PROJECT`. In a standalone project with its own
+`.git` directory, each changed playbook, check or one-off gets a separate commit. Resolve any local edits to that
+file first and avoid editing it during the operation. Git can include a concurrent edit to the same path.
+The server verifies committed bytes before reporting success. On a mismatch or Git failure, inspect status
+and history before retrying. Other staged files
+stay staged. Projects inside a larger repo leave commits to you. Find state, approvals and the audit log in `~/.local/state/ansible-safe-mcp`.
 
 Run `bash install.sh --app-only` between jobs to update an existing installation. It validates the staged copy,
 keeps the previous copy for rollback, and preserves the Python environment and client settings. Before starting

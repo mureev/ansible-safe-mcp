@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26-intel]
         ansible: ["2.17.14", "2.21.6"]
     steps:
       - name: Check out the source
@@ -31,30 +31,31 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: >-
-          python -m pip install --only-binary=:all: PyYAML==6.0.3 ansible-core==${{ matrix.ansible }}
-      - name: Test approvals, MCP protocol and output masking
-        run: |
-          python -B tests/test_approval_order.py
-          python -B tests/test_approval_channel.py
-          python -B tests/test_host_lock.py
-          python -B tests/test_openwrt_guard.py
-          python -B tests/test_chat_approval.py
-          python -B tests/test_dsh_approver.py
-          python -B tests/test_approval_scope.py
-          python -B tests/test_tool_contract.py
-          python -B tests/test_project_in_repo.py
-          python -B tests/test_redact.py
-      - name: Test captured inputs with Ansible
-        run: python -B tests/test_staged_ansible.py
+          python -m pip install --only-binary=:all: coverage==7.10.7 PyYAML==6.0.3 ansible-core==${{ matrix.ansible }}
+      - name: Test Python suites and enforce line coverage
+        run: bash tests/python-coverage.sh
       - name: Test the DeepSeek Harness plugin
         run: node --test tests/test_dsh_plugin.mjs
-      - name: Test SSH jump forwarding
-        run: python -B tests/test_ssh_proxy.py
-      - name: Test rollback guard transitions
-        run: python -B -m unittest discover -s collections/ansible_collections/mureev/confirmed/tests/unit
       - name: Test installer configuration handling
         run: |
           bash -n install.sh
           bash tests/test_install_codex.sh
           bash tests/test_install_app.sh
           bash tests/test_dsh_configure.sh
+
+  powershell-fixture:
+    name: Windows guard simulation on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Simulate the scheduler and registry in a disposable container
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD/server/windows_guard.ps1:/tmp/guard.ps1:ro" \
+            -v "$PWD/tests/windows_guard_fixture.ps1:/tmp/fixture.ps1:ro" \
+            --entrypoint pwsh \
+            mcr.microsoft.com/powershell@sha256:62300a213a9293916333df2b014cd3a8f22fb0b0b65f2bb446aaf436bcf8c868 \
+            -NoLogo -NoProfile -NonInteractive -File /tmp/fixture.ps1

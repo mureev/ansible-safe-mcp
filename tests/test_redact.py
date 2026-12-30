@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for server/redact.py: what is hidden, what stays, and that hostile input stays fast (linear)."""
+"""Unit tests for server/redact.py: masking, preservation and the CPU budget for hostile inputs."""
 import os
 import sys
 import time
@@ -46,11 +46,14 @@ check('URL paths on ASM_MASK_DOMAINS hidden, others kept', '/very/secret' not in
 for label, bad in [('a= run', 'a=' * 400000), ('one long token', 'x' * 1000000), ('quotes', '"' + 'a=b ' * 200000),
                    ('serial keys', 'serial: ' * 100000), ('script keys', 'source=' * 100000),
                    ('base64ish', 'Ab1+' * 250000), ('uci lines', "option key 'x\n" * 60000)]:
-    t = time.time()
+    # Both sanitizers run in this process. Report scheduling delays separately on shared runners.
+    start = time.perf_counter()
+    cpu_start = time.process_time()
     redact.sanitize('routeros', bad)
     redact.sanitize('openwrt', bad)
-    dt = time.time() - t
-    check('hostile input (%s) stays fast: %.2fs' % (label, dt), dt < 8, dt)
+    cpu = time.process_time() - cpu_start
+    elapsed = time.perf_counter() - start
+    check('hostile input (%s): %.2fs CPU, %.2fs elapsed' % (label, cpu, elapsed), cpu < 8, cpu)
 
 print('redact: %d failed' % fails if fails else 'redact: all passed')
 sys.exit(1 if fails else 0)

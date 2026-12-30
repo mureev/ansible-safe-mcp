@@ -13,6 +13,7 @@ base64 of its UTF-8 bytes, decoded here. Errors become "!! line N: message"; `ex
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import os
 import re
 import subprocess
@@ -118,19 +119,63 @@ def install_guard_script():
         body = f.read()
     return '\n'.join([
         "$D = Join-Path $env:ProgramData 'asm-guard'",
+        "$ErrorActionPreference = 'Stop'",
+        "$lock = New-Object System.Threading.Mutex($false, 'Global\\ansible-safe-guard-arm')",
+        "try { $held = $lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $held = $true }",
+        "if (-not $held) { $lock.Dispose(); throw 'guard busy' }",
+        "try {",
+        "if ((Test-Path (Join-Path $D 'armed')) -or (Test-Path (Join-Path $D 'reverting')) "
+        "-or (Test-Path (Join-Path $D 'committed'))) { throw 'guard active' }",
         'New-Item -ItemType Directory -Force $D | Out-Null',
         # SIDs, not names: a Russian Windows calls Administrators "Администраторы"
         "& icacls.exe $D /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "
         "'*S-1-5-32-545:(OI)(CI)RX' | Out-Null",
+        "if ($LASTEXITCODE -ne 0) { throw 'cannot protect guard directory' }",
         "$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'))" % b64(body),
         # Write beside the live script and rename: a concurrent arm never executes a half-written file.
         "$tmp = Join-Path $D 'guard.ps1.new'",
         "[IO.File]::WriteAllText($tmp, $t, (New-Object Text.UTF8Encoding $true))",
         "Move-Item -LiteralPath $tmp -Destination (Join-Path $D 'guard.ps1') -Force",
         "'guard installed'",
+        "} finally { $lock.ReleaseMutex(); $lock.Dispose() }",
     ])
 
 
 def guard_call(action, **kw):
     args = ' '.join('-%s %s' % (k, ps_quote(v)) for k, v in kw.items())
     return "& (Join-Path $env:ProgramData 'asm-guard\\guard.ps1') -Action %s %s" % (action, args)
+
+
+def guard_receipt(rc, text, job_id, state):
+    """Reject ambiguous output, including a success line mixed with a PowerShell error."""
+    if rc:
+        return None
+    data = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition('=')
+        if not sep or key in data or key not in ('state', 'id', 'timer_alive', 'deadline_iso', 'backend', 'last'):
+            return None
+        data[key] = value
+    if data.get('id') != job_id or data.get('state') != state:
+        return None
+    if state == 'armed':
+        if data.get('timer_alive') != 'yes' or data.get('backend', 'scheduled-task') != 'scheduled-task':
+            return None
+        if 'backend' in data and 'last' in data:
+            return None
+    else:
+        if data.keys() - {'state', 'id', 'last'}:
+            return None
+        if 'last' in data:
+            fields = data['last'].split()
+            if len(fields) < 3 or fields[0] != state or fields[2] != job_id:
+                return None
+    return data
+
+
+def seconds_left(data):
+    try:
+        deadline = datetime.strptime(data['deadline_iso'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    except (KeyError, ValueError):
+        return 0
+    return int((deadline - datetime.now(timezone.utc)).total_seconds())

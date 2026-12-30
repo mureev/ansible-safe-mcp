@@ -160,6 +160,7 @@ class ChatApprovalTest(unittest.TestCase):
         self.send(id=6, method='tools/call', params={'name': 'job', 'arguments': {'id': job, 'wait_s': 5}})
         response = self.receive()
         self.assertIn('fixture stopped before SSH', response['result']['content'][0]['text'])
+        self.assertNotIn('planId', response['result']['structuredContent'])
 
         self.send(id=7, method='tools/call', params=apply)
         retry = self.receive()
@@ -218,6 +219,20 @@ class ChatApprovalTest(unittest.TestCase):
         self.send(id=card['id'], result={'action': 'decline'})
         self.assertIn('nothing ran', self.receive()['result']['content'][0]['text'])
         self.assertEqual(len(list((self.state / 'jobs').iterdir())), 1)  # Only the read-only plan.
+
+        self.send(id=10, method='tools/call', params={'name': 'apply', 'arguments': reviewed})
+        request = self.receive()
+        self.send(id=request['id'], result={'action': 'accept', 'content': {'decision': 'Approve once'}})
+        result = self.receive()['result']
+        job = re.search(r'Job ([a-f0-9]+)', result['content'][0]['text'])[1]
+        self.send(id=11, method='tools/call', params={'name': 'job', 'arguments': {'id': job, 'wait_s': 5}})
+        saved = self.receive()['result']['structuredContent']
+        self.assertEqual(saved['kind'], 'apply')
+        self.assertEqual(saved['planId'], plan_id)
+        self.assertEqual(saved['status'], 'failed')
+        self.send(id=12, method='tools/call', params={'name': 'job', 'arguments': {'action': 'list'}})
+        jobs = self.receive()['result']['structuredContent']['jobs']
+        self.assertEqual([item for item in jobs if item['jobId'] == job], [saved])
 
     def test_plan_and_apply_reject_the_same_invalid_inputs_before_approval_or_remote_plan(self):
         self.start({'elicitation': {'form': {}}}, apply_fixture=True)
@@ -323,6 +338,8 @@ def run_apply_fixture():
                     '- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
             host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
                     'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
+            self.cfg.known_hosts = str(Path(self.cfg.state) / 'fixture-pins')
+            Path(self.cfg.known_hosts).write_text('fixture.invalid ssh-ed25519 fixture\n')
             mac = {**host, 'ansible_host': 'fixture-mac.invalid', 'asm_kind': 'macos'}
             asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host, 'fixture-mac': mac}}})
             for kind in ('linux', 'macos'):

@@ -58,10 +58,12 @@ target 'set -eu
 ansible_command ansible-playbook scenarios.yml --tags keep
 # Start this wait after confirmation, so it crosses the original 20s window.
 sleep 21
-target 'set -eu
-  printf "kept\n" | cmp - /var/tmp/rollbacktimer-fixture/value
-  sudo -n test ! -e /var/lib/ansible-confirmed/armed
-  sudo -n grep -Ex "confirmed [^ ]+ labkeep *" /var/lib/ansible-confirmed/last'
+verify() {
+  local reply
+  reply=$(target "sudo -n /usr/bin/python3 -I -B - $1" < "$lab/verify.py") || return 1
+  [[ $reply == "verified $1" ]]
+}
+verify keep
 echo 'PASS keep after the deadline'
 
 ansible_command ansible-playbook scenarios.yml --tags lock
@@ -91,12 +93,7 @@ grep -Eq 'Permission denied \(([^,()]*,)*publickey(,[^,()]*)*\)\.' during-ssh.lo
 cat during-ssh.log
 
 attempts=0
-until recovery=$(target 'set -eu
-  test "$(cat /etc/rollbacktimer-disposable)" = rollbacktimer-lab
-  printf "kept\n" | cmp - /var/tmp/rollbacktimer-fixture/value
-  sudo -n test ! -e /etc/ssh/sshd_config.d/91-rollbacktimer-lab.conf
-  sudo -n test ! -e /var/lib/ansible-confirmed/armed
-  sudo -n grep -Ex "reverted [^ ]+ lablock [(]timeout[)] *" /var/lib/ansible-confirmed/last' 2>&1); do
+until recovery=$(verify lock 2>&1); do
   attempts=$((attempts + 1))
   if [[ $attempts -gt 30 ]]; then
     printf 'Timeout recovery was not verified. %s\n' "$recovery" >&2
@@ -110,6 +107,6 @@ echo 'PASS fresh SSH refused and restored after timeout'
 for scenario in application observer; do
   target true
   ansible_command ansible-playbook scenarios.yml --tags refusal -e "scenario=$scenario"
-  target true
+  verify "$scenario"
   echo "PASS $scenario refusal and immediate restore"
 done

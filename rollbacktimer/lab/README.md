@@ -61,9 +61,13 @@ bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.1.0.tar.gz "$lab_dir/la
 | F3 · Application fails | The test HTTP service returns 404 while SSH works. Confirmation refuses `probe 2` and restores health and contents for `labapplication`. |
 | F4 · Evidence missing | SSH and HTTP both pass. With no observer configured, confirmation refuses `independent observer` and restores the contents for `labobserver`. |
 
-An expected confirmation failure appears in the Ansible log for the last
-two cases. Each is followed by assertions for the exact ID, failed probe
-and restored state. A run succeeds only if all four PASS lines appear
+The first case deliberately attempts a second arm and checks its rejection.
+The last two cases log an expected confirmation failure. Each is followed by assertions for the exact ID, failed probe
+and restored state. A separate HTTP request observes the 404. The confirmation
+result identifies the failed URL check without recording its HTTP status.
+Before each PASS, a fresh SSH connection verifies the entire guard record,
+the absence of an armed change and the exact bytes of both files. A skipped
+play cannot pass on the previous case’s record. A run succeeds only if all four PASS lines appear
 and the command exits successfully. Inspect the positive checks and the
 remote history in the output if it stops early. If access does not
 return, use the VM console to inspect `/var/lib/ansible-confirmed/guard.log`

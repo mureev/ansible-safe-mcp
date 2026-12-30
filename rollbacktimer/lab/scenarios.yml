@@ -91,6 +91,11 @@
             dest: "{{ fixture }}/value"
             content: "unverified\n"
             mode: "0644"
+        - name: Read back the candidate before testing restoration
+          ansible.builtin.slurp:
+            src: "{{ fixture }}/value"
+          register: candidate
+          failed_when: candidate.content | b64decode != 'unverified\n'
         - name: Make the endpoint return 404
           ansible.builtin.file:
             path: "{{ fixture }}/health"
@@ -111,10 +116,16 @@
           ansible.builtin.assert:
             that:
               - refusal is failed
+              - refusal.state == 'reverted'
               - refusal.confirmed is false
               - refusal.reverted is true
               - refusal.id == job
+              - refusal.checks | length == (3 if observer_required else 2)
+              - refusal.checks[0].check == 'probe 1'
               - refusal.checks[0].ok is true
+              - refusal.checks[1].check == 'probe 2'
+              - refusal.checks[1].detail == ('passed' if observer_required else 'failed')
+              - refusal.checks[-1].detail == ('refused' if observer_required else 'failed')
               - refusal.checks[1].ok == observer_required
               - refusal.checks[-1].check == failed_probe
               - refusal.checks[-1].ok is false

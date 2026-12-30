@@ -4,6 +4,15 @@ Read the [operating limits](../AGENTS.md) before installation or host work.
 
 ## Project setup
 
+For a read, use a built-in inspection or saved check. For a change, look for an existing
+playbook with the same effect, targets and recovery steps. For example, when asked to
+update one service, avoid a play that updates every service. If a recurring task differs
+only by a service name, consider a validated parameter. Keep operations with different
+privileges or recovery steps separate.
+
+The server checks whether a saved approval covers the request. Keep the requested scope
+and checks intact. Follow any fresh approval prompt. A chat approval covers one operation.
+
 Ready-made playbooks for common chores are in [`examples/`](../examples/README.md).
 
 **Your project in your own repo.** Point `ASM_PROJECT` at a folder of your infra repo (`ASM_PROJECT=~/example/project

@@ -6,20 +6,12 @@ last_reviewed: 2026-12-30
 
 # Ansible Safe MCP
 
-**Run approved Ansible changes from Claude or Codex under a rollback timer.**
+**Run Ansible with a rollback timer on the host. Use a playbook directly or work through Claude or Codex.**
 
-![Status](https://img.shields.io/badge/status-0.4%20preview-d29922)
 ![Ansible](https://img.shields.io/badge/ansible--core-2.17%2B-EE0000)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 <img src="docs/hero.svg" width="760" alt="On the host's clock: arm at 21:04, apply, SSH lost at 21:05, deadline at 21:14. With block/rescue the undo waits on the controller and the host is still changed at the deadline. With ansible-safe-mcp the undo was armed on the host for a 10-minute window, and the host is restored at the deadline.">
-
-Claude or Codex writes the playbook and can show you a diff. On Linux, confirmation comes before the remote dry run and the change runs under a timer that lives on the host.<br>
-To install it, give your agent this link:
-
-```
-https://github.com/mureev/ansible-safe-mcp
-```
 
 </div>
 
@@ -29,14 +21,19 @@ https://github.com/mureev/ansible-safe-mcp
 
 | Product | Use it for | Start here |
 |---|---|---|
-| RollbackTimer | Manually run ordinary Ansible playbooks with a host-local Linux rollback timer. | [Install the collection and try the SSH lab](collections/ansible_collections/rollbacktimer/guard/README.md) |
-| Ansible Safe MCP | Review and approve Ansible plans and changes from an MCP client. | [Install the server](docs/task-guide.md#install) |
+| RollbackTimer | Guard a Linux playbook without an AI client or MCP server. | [Install the collection and try the SSH lab](collections/ansible_collections/rollbacktimer/guard/README.md) |
+| Ansible Safe MCP | Use existing playbooks with scoped approvals from an MCP client. | [Install the server](docs/task-guide.md#install) |
 
 ## Purpose
 
-Use a local MCP client to inspect hosts and submit reviewed changes. If a change breaks access,
-the device can attempt recovery without waiting for the client to reconnect.
-A healthy management connection alone cannot establish that an application works.
+RollbackTimer snapshots selected paths on the Linux host before a change. If SSH breaks,
+the host can attempt recovery on its own. A service restart cannot undo database writes
+or external side effects. Include an application check when access alone is insufficient.
+
+Ansible Safe MCP manages the guard for Linux changes. Start with the narrowest existing
+playbook that fits the request. Review its targets and [approval scope](docs/task-guide.md#how-a-change-runs)
+before applying. If the result is uncertain, [reconcile the job](docs/runbook.md#reconcile-a-missing-result)
+before retrying.
 
 ## Consumers & Dependencies
 

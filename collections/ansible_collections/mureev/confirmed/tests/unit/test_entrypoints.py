@@ -210,7 +210,11 @@ class ConfirmationTests(CollectionTests):
             return self.action.run(task_vars={})
 
     def test_checks_follow_reset_and_only_then_confirm_observed_id(self):
-        self.responses.update(command={"rc": 0}, wait_for={}, uri={"status": 204})
+        self.responses.update(
+            command={"rc": 0},
+            wait_for=dict(state="started", port=54321),
+            uri={"status": 204},
+        )
         self.reply(
             "state=confirmed\nid=deploy\nlast=confirmed 2030-01-01T00:00:00Z deploy"
         )
@@ -248,6 +252,57 @@ class ConfirmationTests(CollectionTests):
             [c["check"] for c in result["checks"] if c["ok"]],
             ["probe %d" % n for n in range(1, 6)],
         )
+
+    def test_port_requires_started_receipt_for_requested_port(self):
+        self.reply("state=confirmed\nid=deploy")
+        for response in (
+            {},
+            dict(port=1),
+            dict(state="started"),
+            dict(state="stopped", port=1),
+            dict(state="started", port=2),
+            dict(state="started", port=True),
+            dict(state="started", port="1"),
+            dict(state="started", port=1, skipped=True),
+        ):
+            self.responses["wait_for"] = response
+            result = self.run_action(checks="port:1", revert_on_failure=False)
+            self.assertTrue(result.get("failed"), "accepted invalid port receipt")
+            self.assertFalse(result["confirmed"])
+        self.command.assert_not_called()
+
+    def test_transitions_require_changed_and_matching_history(self):
+        for state in ("confirmed", "reverted"):
+            probe = dict(rc=0 if state == "confirmed" else 1)
+            valid = dict(id="deploy", state=state, changed=True)
+            note = f"{state} 2030-01-01T00:00:00Z deploy"
+            if state == "reverted":
+                note += " (check failed: probe 1)"
+            for receipt in (
+                dict(id="deploy", state=state),
+                dict(valid, changed=False),
+                dict(valid, changed=1),
+                dict(valid, last=None),
+                dict(valid, last=note.replace("deploy", "other")),
+                dict(valid, last=note.replace(state, "revert-failed")),
+                dict(valid, last=note + " PRIVATE"),
+                dict(valid, last=f"{state} 2030-01-01T00:00:00Z deploy (timeout)"),
+            ):
+                self.action._module = Mock(
+                    side_effect=[
+                        dict(state="armed", id="deploy"),
+                        dict(ping="pong"),
+                        probe,
+                        receipt,
+                    ]
+                )
+                result = self.run_action(checks="test -s ready")
+                self.assertEqual(
+                    result.get("state"), "unknown", "accepted conflicting transition"
+                )
+                self.assertFalse(result["confirmed"])
+                self.assertFalse(result.get("reverted"))
+                self.assertNotIn("PRIVATE", str(result))
 
     def test_preview_and_wrong_job_never_reset_or_confirm(self):
         self.assertTrue(self.run_action(check=True)["skipped"])
@@ -336,7 +391,7 @@ class ConfirmationTests(CollectionTests):
                     dict(state="armed", id="deploy"),
                     dict(ping="pong"),
                     dict(rc=1, msg="PRIVATE"),
-                    dict(state="reverted", msg="PRIVATE", **receipt),
+                    dict(state="reverted", changed=True, msg="PRIVATE", **receipt),
                 ]
             )
             result = self.run_action(checks="echo PRIVATE")
@@ -351,7 +406,9 @@ class ConfirmationTests(CollectionTests):
         self.responses.update(
             ping=dict(ping="pong"), uri=dict(status=204), command=dict(rc=0)
         )
-        self.reply("state=confirmed\nid=deploy\nlast=PRIVATE")
+        self.reply(
+            "state=confirmed\nid=deploy\nlast=confirmed 2030-01-01T00:00:00Z deploy "
+        )
         result = self.run_action(
             checks=[
                 "service:PRIVATE",

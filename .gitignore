@@ -1,5 +1,5 @@
 __pycache__/
 *.pyc
-collections/ansible_collections/mureev/confirmed/tests/output/
+collections/ansible_collections/rollbacktimer/guard/tests/output/
 .DS_Store
 *.tar.gz

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2026 Constantine Mureev
 # MIT License (see LICENSE)
-"""Shared code for the mureev.confirmed modules.
+"""Shared code for the rollbacktimer.guard modules.
 
 The real work happens in GUARD_SH, a POSIX sh script installed on the host. It has to be sh, not Python: the
 revert runs from a timer long after Ansible has gone, possibly after a reboot, and must need nothing but the host.

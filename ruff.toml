@@ -2,4 +2,4 @@ target-version = "py310"
 
 # Ansible modules publish DOCUMENTATION, EXAMPLES and RETURN before their imports.
 [lint.per-file-ignores]
-"collections/ansible_collections/mureev/confirmed/plugins/modules/{arm,confirm,extend,revert,status}.py" = ["E402"]
+"collections/ansible_collections/rollbacktimer/guard/plugins/modules/{arm,confirm,extend,revert,status}.py" = ["E402"]

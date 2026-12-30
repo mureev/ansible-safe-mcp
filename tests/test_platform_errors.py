@@ -19,11 +19,11 @@ with (
     import lint
     import routeros
     import windows
-    from ansible_collections.mureev.confirmed.plugins.module_utils import (
+    from ansible_collections.rollbacktimer.guard.plugins.module_utils import (
         guard,
         observer,
     )
-    from ansible_collections.mureev.confirmed.plugins.modules import arm
+    from ansible_collections.rollbacktimer.guard.plugins.modules import arm
 
 
 MARK = "PRIVATE_FIXTURE"

@@ -742,13 +742,14 @@ else:
             self.assertNotIn("--tags", cmd)
             self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
             self.assertTrue(
-                plays[0]["tasks"][0]["mureev.confirmed.confirm"]["require_observer"]
+                plays[0]["tasks"][0]["rollbacktimer.guard.confirm"]["require_observer"]
             )
         else:
             self.assertLess(
-                wrapper.index("mureev.confirmed.arm"), wrapper.index("import_playbook:")
+                wrapper.index("rollbacktimer.guard.arm"),
+                wrapper.index("import_playbook:"),
             )
-            self.assertTrue(plays[0]["tasks"][0]["mureev.confirmed.arm"]["fence"])
+            self.assertTrue(plays[0]["tasks"][0]["rollbacktimer.guard.arm"]["fence"])
             self.assertEqual(plays[1]["vars"]["ansible_connection"], "ssh")
             self.assertTrue(Path(plays[1]["vars"]["ansible_ssh_executable"]).is_file())
             if getattr(self.server.cfg, "observer_socket", None):
@@ -757,7 +758,7 @@ else:
                 job = Path(cmd[1]).parent.name
                 kwargs["stdout"].write("ASM_JSON:" + json.dumps(self.change_doc(job)))
             else:
-                self.assertIn("mureev.confirmed.confirm", wrapper)
+                self.assertIn("rollbacktimer.guard.confirm", wrapper)
                 self.assertIn("ControlMaster=no -o ControlPath=none", wrapper)
                 self.assertNotIn("ansible_ssh_executable", plays[2]["vars"])
         # The real subprocess owns duplicates of these handles.
@@ -772,7 +773,7 @@ else:
         )
         return {
             "tasks": [
-                dict(action="mureev.confirmed.arm", hosts={"web": arm}),
+                dict(action="rollbacktimer.guard.arm", hosts={"web": arm}),
                 dict(action="copy", hosts={"web": {"status": "changed"}}),
             ]
         }
@@ -787,7 +788,7 @@ else:
             doc["tasks"][0]["hosts"]["web"][key] = False
             self.assertFalse(asm.observed_change(doc, "job", "web"))
         for action in (
-            "mureev.confirmed.confirm",
+            "rollbacktimer.guard.confirm",
             "gather_facts",
             "ansible.builtin.setup",
         ):
@@ -1004,7 +1005,7 @@ else:
         Path(cfg.ansible_cfg).write_text(
             f"[defaults]\ncallback_plugins={callbacks}\ncollections_path={root}/collections\n"
         )
-        plugins = root / "collections/ansible_collections/mureev/confirmed/plugins"
+        plugins = root / "collections/ansible_collections/rollbacktimer/guard/plugins"
         for folder in ("action", "modules"):
             (plugins / folder).mkdir(parents=True)
         for action, result in (
@@ -1077,7 +1078,7 @@ else:
             self.assertNotEqual(job["rc"], 0)
             doc = asm.parse_json_output((root / "test-job/stdout.log").read_text())
             self.assertEqual(
-                [task["action"] for task in doc["tasks"]], ["mureev.confirmed.arm"]
+                [task["action"] for task in doc["tasks"]], ["rollbacktimer.guard.arm"]
             )
             return
         self.assertEqual(self.launch.call_count, 2, job)
@@ -2007,7 +2008,7 @@ else:
                 {
                     "tasks": [
                         {
-                            "action": "mureev.confirmed.arm",
+                            "action": "rollbacktimer.guard.arm",
                             "hosts": {
                                 "web": {"status": "changed", "deadline_iso": "soon"}
                             },
@@ -2030,7 +2031,7 @@ else:
             return {
                 "tasks": [
                     dict(
-                        action="mureev.confirmed.status",
+                        action="rollbacktimer.guard.status",
                         hosts={"web": {"status": "ok", "changed": False, **entry}},
                     )
                 ]
@@ -2109,7 +2110,7 @@ else:
         self.server._load_job.return_value = job
         entry = dict(status="changed", changed=True, state="reverted", id="other")
         doc = {
-            "tasks": [{"action": "mureev.confirmed.revert", "hosts": {"web": entry}}]
+            "tasks": [{"action": "rollbacktimer.guard.revert", "hosts": {"web": entry}}]
         }
         with patch.object(asm, "run_playbook", return_value=(doc, "", 0)) as run:
             self.server.cfg.observer_socket = "/example/observer"
@@ -2182,7 +2183,9 @@ else:
             ):
                 change = self.change_doc("test-job")["tasks"]
                 receipt = dict(entry, observer_plan=plan)
-                task = dict(action="mureev.confirmed.confirm", hosts={"web": receipt})
+                task = dict(
+                    action="rollbacktimer.guard.confirm", hosts={"web": receipt}
+                )
                 log = jd / ("confirm.log" if plan else "stdout.log")
                 log.write_text(
                     "ASM_JSON:"
@@ -2202,6 +2205,40 @@ else:
                         observation=observation,
                     )
                     self.assertEqual(result["web"]["outcome"], expected)
+
+    def test_linux_confirmation_requires_canonical_action(self):
+        self.server._save_job = Mock()
+        self.server._load_job.return_value = dict(targets=["web"])
+        log = Path(self.server.cfg.jobs, "test-job", "stdout.log")
+        receipt = dict(
+            status="changed",
+            changed=True,
+            state="confirmed",
+            confirmed=True,
+            id="test-job",
+        )
+        for action in ("mureev.confirmed.confirm", "other.guard.confirm", "confirm"):
+            with (
+                self.subTest(action=action),
+                patch.object(asm, "run_playbook", return_value=(None, "", 1)),
+            ):
+                change = self.change_doc("test-job")["tasks"]
+                change.append(dict(action=action, hosts={"web": receipt}))
+                log.write_text("ASM_JSON:" + json.dumps(dict(tasks=change)))
+
+                result = asm.Server._finish(self.server, "test-job", Mock(returncode=0))
+
+                self.assertNotEqual(result["web"]["outcome"], "confirmed")
+
+                change.insert(
+                    -1,
+                    dict(action="rollbacktimer.guard.confirm", hosts={"web": receipt}),
+                )
+                log.write_text("ASM_JSON:" + json.dumps(dict(tasks=change)))
+
+                result = asm.Server._finish(self.server, "test-job", Mock(returncode=0))
+
+                self.assertEqual(result["web"]["outcome"], "confirmed")
 
     def test_linux_mid_apply_revert_and_scratch_cleanup(self):
         self.server._save_job = Mock()
@@ -2233,7 +2270,9 @@ else:
                 ),
             ):
                 doc = dict(
-                    tasks=[dict(action="mureev.confirmed.revert", hosts={"web": entry})]
+                    tasks=[
+                        dict(action="rollbacktimer.guard.revert", hosts={"web": entry})
+                    ]
                 )
                 with patch.object(
                     asm, "run_playbook", side_effect=[(doc, "", rc), (None, "", 1)]
@@ -2259,7 +2298,7 @@ else:
         entry = dict(
             status="failed", state="reverted", id="other", msg="already reverted"
         )
-        task = dict(action="mureev.confirmed.confirm", hosts={"web": entry})
+        task = dict(action="rollbacktimer.guard.confirm", hosts={"web": entry})
         log = Path(self.server.cfg.jobs) / "test-job" / "confirm.log"
         for flag in (True, False):
             entry["reverted"] = flag
@@ -2320,7 +2359,7 @@ else:
                 state=state,
                 observer_plan=receipt,
             )
-            task = dict(action="mureev.confirmed.confirm", hosts={"web": entry})
+            task = dict(action="rollbacktimer.guard.confirm", hosts={"web": entry})
             log = Path(self.server.cfg.jobs) / "test-job" / "confirm.log"
             log.write_text("ASM_JSON:" + json.dumps(dict(tasks=[task])))
             scope = dict(job="test-job", host="web", plan="bound")
@@ -2402,6 +2441,16 @@ else:
         with patch.object(asm, "list_targets", return_value=["web"]):
             with self.assertRaisesRegex(asm.ToolError, "outside the guarded job"):
                 self.server._prepare({"playbook": "playbooks/job.yml"})
+
+    def test_project_playbooks_cannot_call_either_guard_namespace(self):
+        for name in ("rollbacktimer.guard", "mureev.confirmed"):
+            with self.subTest(name=name):
+                findings = asm.lint.lint_yaml_text(
+                    "- hosts: web\n  tasks:\n    - %s.arm: {}\n" % name,
+                    "playbooks/job.yml",
+                    fenced=True,
+                )
+                self.assertTrue(any("safety net" in item["rule"] for item in findings))
 
     def test_linux_guard_requires_async_tasks_to_wait_for_completion(self):
         task = "- hosts: web\n  tasks:\n    - ansible.builtin.command: /usr/bin/true\n      async: 60\n      poll: %s\n"

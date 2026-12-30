@@ -1,0 +1,15 @@
+namespace: rollbacktimer
+name: guard
+version: 0.1.0
+readme: README.md
+authors:
+  - Constantine Mureev (@mureev)
+description: Host-local rollback timers for Linux changes made with Ansible.
+license: [MIT]
+tags: [linux, rollback, safety, networking, ssh]
+dependencies: {}
+repository: https://github.com/mureev/ansible-safe-mcp
+documentation: https://github.com/mureev/ansible-safe-mcp/tree/main/collections/ansible_collections/rollbacktimer/guard
+issues: https://github.com/mureev/ansible-safe-mcp/issues
+
+build_ignore: [tests]

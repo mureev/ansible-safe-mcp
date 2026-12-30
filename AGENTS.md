@@ -188,15 +188,13 @@ lose before a change that touches it; the plan says when a playbook does.
 
 ## The collection: rollback for any Ansible user
 
-The timers are a normal Ansible collection, [`mureev.confirmed` on Galaxy](https://galaxy.ansible.com/ui/repo/published/mureev/confirmed/)
-(`ansible-galaxy collection install mureev.confirmed`; source in
-[`collections/`](collections/ansible_collections/mureev/confirmed)). It works in any playbook, with or without Claude:
+Install [RollbackTimer from its collection archive](collections/ansible_collections/rollbacktimer/guard/README.md). It works in any Linux playbook with Ansible and SSH.
 
 ```yaml
 - hosts: web
   become: true
   tasks:
-    - mureev.confirmed.arm:
+    - rollbacktimer.guard.arm:
         window: 10m
         paths: [/etc/ssh/sshd_config.d/50-hardening.conf]
         services: [ssh]
@@ -204,7 +202,7 @@ The timers are a normal Ansible collection, [`mureev.confirmed` on Galaxy](https
         src: 50-hardening.conf
         dest: /etc/ssh/sshd_config.d/50-hardening.conf
     - ansible.builtin.service: {name: ssh, state: reloaded}
-    - mureev.confirmed.confirm:
+    - rollbacktimer.guard.confirm:
         checks: [ssh, service:nginx]   # over a fresh connection; a failed check reverts at once
 ```
 
@@ -265,9 +263,6 @@ MCP elicitation needs its own adapter: see [clients/](clients/README.md). DeepSe
 
 ## Tests
 
-- `collections/ansible_collections/mureev/confirmed/tests/e2e/`: the collection against a real SSH host: a confirmed
-  change stays; a failed check reverts at once; a second arm is refused; and a `DenyUsers` change that locks Ansible
-  out is put back by the host at the deadline.
 - `tests/test_redact.py`: the output masking, including hostile input that must stay fast.
 - `tests/test_dsh_approver.py`: the DeepSeek Harness bridge command against a stand-in socket (approve, decline,
   missing bridge, malformed input, the log's permissions). No hosts, no Ansible.
@@ -293,7 +288,7 @@ MCP elicitation needs its own adapter: see [clients/](clients/README.md). DeepSe
   command undoing the whole change), and OpenWrt against a stand-in account (confirm with a uci diff; a lockout the
   device reverts by itself; a failing command undone at once).
 
-Both need a disposable host they may break: see [tests/README.md](tests/README.md). `ansible-test sanity` passes on
+The MCP SSH suite needs its own [disposable host](tests/README.md). `ansible-test sanity` passes on
 the collection.
 
 **On real hardware** (November 2026):
@@ -313,7 +308,7 @@ the collection.
 | Version | Adds |
 |---|---|
 | **0.1** ✓ | The collection for Linux; the MCP server with `hosts`, `look`, `playbook`, `plan`, `apply`, `job`, `status`; approval once per playbook version, with declared parameters; lint guard; audit log; RouterOS changes under Safe Mode held by the server |
-| **0.2** ✓ | `hands` (one-off changes); OpenWrt; apply as a job that answers while you decide; the collection on Galaxy |
+| **0.2** ✓ | `hands` (one-off changes); OpenWrt; apply as a job that answers while you decide; the Linux collection |
 | **0.3** | Windows and macOS hosts; jump hosts |
 | 0.4 | Every run inside a macOS sandbox (the [mac-terminal](https://github.com/mureev/mac-terminal-mcp) fence); Touch ID approvals |
 | **0.5** ✓ | One guarded run per host across clients; the external-approver contract; the DeepSeek Harness adapter |

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2026 Constantine Mureev
 # MIT License (see LICENSE)
-"""Action plugin for mureev.confirmed.confirm: fresh connection, checks, then keep the change."""
+"""Action plugin for rollbacktimer.guard.confirm: fresh connection, checks, then keep the change."""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ class ActionModule(ActionBase):
             )
             return result
 
-        st = self._module("mureev.confirmed.status", {"state_dir": sd}, task_vars)
+        st = self._module("rollbacktimer.guard.status", {"state_dir": sd}, task_vars)
         if not _success(st):
             return dict(
                 result, failed=True, confirmed=False, msg="guard status unavailable"
@@ -198,7 +198,7 @@ class ActionModule(ActionBase):
         result["checks"] = results
 
         if not failed and args.get("require_observer"):
-            from ansible_collections.mureev.confirmed.plugins.module_utils import (
+            from ansible_collections.rollbacktimer.guard.plugins.module_utils import (
                 observer,
             )
 
@@ -233,7 +233,7 @@ class ActionModule(ActionBase):
                 reason = "check failed: %s" % failed[0]
                 try:
                     r = self._module(
-                        "mureev.confirmed.revert",
+                        "rollbacktimer.guard.revert",
                         {
                             "id": st.get("id"),
                             "why": reason,
@@ -288,7 +288,9 @@ class ActionModule(ActionBase):
             return result
 
         r = self._module(
-            "mureev.confirmed.confirm", {"id": st.get("id"), "state_dir": sd}, task_vars
+            "rollbacktimer.guard.confirm",
+            {"id": st.get("id"), "state_dir": sd},
+            task_vars,
         )
         if (
             not _success(r)

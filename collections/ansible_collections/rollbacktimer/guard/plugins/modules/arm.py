@@ -9,7 +9,7 @@ module: arm
 short_description: Snapshot what a change will touch and start a revert timer on the host
 description:
   - Commit-confirmed for Linux hosts. Takes a snapshot of O(paths) (and the firewall ruleset with O(firewall)), then
-    starts a timer on the host itself. Unless M(mureev.confirmed.confirm) runs before the deadline, the host restores
+    starts a timer on the host itself. Unless M(rollbacktimer.guard.confirm) runs before the deadline, the host restores
     the snapshot and restarts O(services) on its own, even if Ansible, the SSH connection or the controller is gone.
   - Uses a C(systemd-run) timer plus a boot check when systemd is running; otherwise a detached process (which a reboot
     inside the window loses; RV(survives_reboot) says which).
@@ -61,7 +61,7 @@ EXAMPLES = r"""
   hosts: web
   become: true
   tasks:
-    - mureev.confirmed.arm:
+    - rollbacktimer.guard.arm:
         window: 10m
         paths: [/etc/ssh/sshd_config.d/50-hardening.conf]
         services: [ssh]
@@ -71,7 +71,7 @@ EXAMPLES = r"""
     - ansible.builtin.service:
         name: ssh
         state: reloaded
-    - mureev.confirmed.confirm:
+    - rollbacktimer.guard.confirm:
         checks: [ssh]
 """
 
@@ -104,7 +104,7 @@ import tempfile
 import uuid
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible_collections.mureev.confirmed.plugins.module_utils import guard
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import guard
 
 
 def main():
@@ -171,6 +171,9 @@ def main():
     finally:
         try:
             shutil.rmtree(req)
+        except FileNotFoundError:
+            # The guard consumes the staged request when it takes the snapshot.
+            pass
         except OSError as exc:
             module.warn("Guard request cleanup failed (%s)" % type(exc).__name__)
     if rc != 0 or data.get("state") != "armed":

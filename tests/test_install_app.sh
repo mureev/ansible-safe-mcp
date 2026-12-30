@@ -17,6 +17,9 @@ sed -n '/^claude_running() /p' "$here/install.sh" > "$fixture/process.sh"
 
 export ANSIBLE_LOCAL_TEMP="$fixture/ansible-local"
 mkdir -p "$fixture/source/server" "$fixture/source/collections" "$fixture/target/app" "$fixture/runtime/bin"
+mkdir -p "$fixture/source/collections/ansible_collections/"{rollbacktimer/guard,mureev/confirmed}
+touch "$fixture/source/collections/ansible_collections/rollbacktimer/guard/galaxy.yml"
+touch "$fixture/source/collections/ansible_collections/mureev/confirmed/galaxy.yml"
 export ASM_FIXTURE_PYTHON="$(command -v python3)"
 cat > "$fixture/runtime/bin/python" <<'SH'
 #!/usr/bin/env bash
@@ -101,6 +104,8 @@ print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {
 PY
 install_fixture "$fixture/target"
 test -f "$fixture/target/app/server/ansible_safe_mcp.py"
+test -f "$fixture/target/app/collections/ansible_collections/rollbacktimer/guard/galaxy.yml"
+test ! -e "$fixture/target/app/collections/ansible_collections/mureev"
 test "$(cat "$fixture/target"/app.previous.*/version)" = old
 mkdir "$fixture/fresh"
 install_fixture "$fixture/fresh"

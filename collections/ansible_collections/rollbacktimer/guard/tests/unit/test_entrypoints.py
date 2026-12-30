@@ -13,8 +13,10 @@ with patch.dict(os.environ, ANSIBLE_LOCAL_TEMP=tempfile.gettempdir()):
     from ansible.plugins.action import ActionBase
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[5]), *sys.path]):
-    from ansible_collections.mureev.confirmed.plugins.action.confirm import ActionModule
-    from ansible_collections.mureev.confirmed.plugins.modules import (
+    from ansible_collections.rollbacktimer.guard.plugins.action.confirm import (
+        ActionModule,
+    )
+    from ansible_collections.rollbacktimer.guard.plugins.modules import (
         arm,
         confirm,
         extend,
@@ -189,7 +191,7 @@ class ConfirmationTests(CollectionTests):
     def execute_module(self, module_name, module_args, task_vars):
         namespace, name = module_name.rsplit(".", 1)
         self.events.append(name)
-        if namespace == "mureev.confirmed":
+        if namespace == "rollbacktimer.guard":
             self.assertEqual(module_args["state_dir"], str(self.sd))
             return self.invoke(
                 {"status": status, "confirm": confirm, "revert": revert}[name],

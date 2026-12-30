@@ -106,7 +106,7 @@ class RecoveryJourneys(unittest.TestCase):
             (play,) = yaml.safe_load(Path(playbook).read_text())
             self.assertEqual(play["hosts"], "web")
             (task,) = play["tasks"]
-            self.assertEqual(task["mureev.confirmed.revert"]["id"], job_id)
+            self.assertEqual(task["rollbacktimer.guard.revert"]["id"], job_id)
             if restored:
                 snapshot.replace(page)
             return doc, "", rc
@@ -117,7 +117,7 @@ class RecoveryJourneys(unittest.TestCase):
 
             callback = CallbackModule()
         callback.progress = None
-        action = "mureev.confirmed.revert"
+        action = "rollbacktimer.guard.revert"
         callback.v2_playbook_on_task_start(Mock(action=action), False)
         result = Mock()
         result._host.get_name.return_value = "web"
@@ -202,7 +202,9 @@ class RecoveryJourneys(unittest.TestCase):
         receipt = dict(state="reverted", status="changed", changed=True, id="abc12345")
 
         def outcomes(entries, rc=0):
-            doc = {"tasks": [{"action": "mureev.confirmed.revert", "hosts": entries}]}
+            doc = {
+                "tasks": [{"action": "rollbacktimer.guard.revert", "hosts": entries}]
+            }
             results = asm.revert_receipts(doc, hosts, "abc12345", rc)
             return {h: e["state"] for h, e in results.items()}
 

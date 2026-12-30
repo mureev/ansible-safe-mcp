@@ -19,7 +19,7 @@ author: Constantine Mureev (@mureev)
 """
 
 EXAMPLES = r"""
-- mureev.confirmed.status:
+- rollbacktimer.guard.status:
   register: guard
 - ansible.builtin.debug:
     msg: "{{ guard.last | default('no change recorded') }}"
@@ -37,7 +37,7 @@ last:
 """
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible_collections.mureev.confirmed.plugins.module_utils import guard
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import guard
 
 
 def main():

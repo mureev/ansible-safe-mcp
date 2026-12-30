@@ -2126,7 +2126,7 @@ else:
     def test_missing_phase_report_keeps_diagnostic(self):
         self.server._save_job = Mock()
         jd = Path(self.server.cfg.jobs, "test-job")
-        (jd / "stderr.log").write_text("missing report")
+        (jd / "stderr.log").write_text("private-marker")
         for verifying in (False, True):
             self.server._load_job.return_value = {
                 "targets": ["web"],
@@ -2141,8 +2141,10 @@ else:
                 verifying=verifying,
             )
             self.assertEqual(
-                self.server._save_job.call_args.args[0]["error"], "missing report"
+                self.server._save_job.call_args.args[0]["error"],
+                "ansible-playbook returned no valid ASM_JSON report (exit 1)",
             )
+            self.assertNotIn("private-marker", str(self.server._save_job.call_args))
 
     def test_confirmation_requires_matching_observer_plan(self):
         self.server._save_job = Mock()

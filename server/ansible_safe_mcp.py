@@ -874,6 +874,10 @@ def observed_change(doc, job_id, host):
     return work
 
 
+def _missing_report(rc):
+    return "ansible-playbook returned no valid ASM_JSON report (exit %d)" % rc
+
+
 def run_playbook(
     cfg,
     playbook,
@@ -909,9 +913,9 @@ def run_playbook(
         _diagnose("run playbook", exc)
         return None, "ansible-playbook timed out after %ds" % timeout, -1
     doc = parse_json_output(p.stdout)
-    err = (p.stderr or "").strip()
     if doc is None:
-        err = (err + "\n" + (p.stdout or "").strip()).strip()
+        return None, _missing_report(p.returncode), p.returncode
+    err = "ansible-playbook failed (exit %d)" % p.returncode if p.returncode else ""
     return doc, err, p.returncode
 
 
@@ -947,8 +951,7 @@ def list_targets(cfg, playbook, limit):
         _remove_scratch(d)
     if p.returncode != 0:
         raise ToolError(
-            "could not list the hosts: %s"
-            % (p.stderr.strip() or p.stdout.strip())[-1500:]
+            "could not list the hosts: ansible-playbook failed (exit %d)" % p.returncode
         )
     hosts, grab = set(), False
     for line in p.stdout.splitlines():
@@ -4704,12 +4707,14 @@ class Server:
 
     def _plan(self, path, limit, params, tag_args=(), *, require_success=False):
         d = scratch(self.cfg, "plan")
-        vf = os.path.join(d, "vars.yml")
-        write_vars(vf, "change", params)
-        doc, err, rc = run_playbook(
-            self.cfg, path, vf, limit=limit, check=True, timeout=600, extra=tag_args
-        )
-        _remove_scratch(d)
+        try:
+            vf = os.path.join(d, "vars.yml")
+            write_vars(vf, "change", params)
+            doc, err, rc = run_playbook(
+                self.cfg, path, vf, limit=limit, check=True, timeout=600, extra=tag_args
+            )
+        finally:
+            _remove_scratch(d)
         if doc is None:
             raise ToolError("the plan could not run: %s" % err[-2500:])
         plan = summarize_plan(doc)
@@ -6757,8 +6762,7 @@ class Server:
         job["finished"] = time.time()
         job["results"] = results
         if missing_report:
-            with open(os.path.join(jd, "stderr.log")) as f:
-                job["error"] = f.read()[-3000:]
+            job["error"] = _missing_report(proc.returncode)
         self._complete_job(job_id, job)
         return results
 

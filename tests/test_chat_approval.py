@@ -338,6 +338,8 @@ def run_apply_fixture():
                     '- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
             host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
                     'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
+            self.cfg.known_hosts = str(Path(self.cfg.state) / 'fixture-pins')
+            Path(self.cfg.known_hosts).write_text('fixture.invalid ssh-ed25519 fixture\n')
             mac = {**host, 'ansible_host': 'fixture-mac.invalid', 'asm_kind': 'macos'}
             asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host, 'fixture-mac': mac}}})
             for kind in ('linux', 'macos'):

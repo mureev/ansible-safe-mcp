@@ -52,6 +52,12 @@ class ResolutionTest(unittest.TestCase):
         self.assertEqual(len(runs), 9)
         self.assertEqual(runs["collection-2.22.1"], ["ansible-core==2.22.1"])
         for bad in (
+            expanded.replace(
+                "matrix.ansible }}", "matrix.ansible }}\n          extra==1.0.0"
+            ),
+            expanded.replace(
+                "matrix.core }}", "matrix.core }}\n\n          extra==1.0.0"
+            ),
             expanded.replace("2.22.1", "2.21.7"),
             expanded.replace("3.13", "3.12"),
             expanded.replace("ruff==", "--option=="),

@@ -35,9 +35,22 @@ def inputs(installer, workflow):
         'else "$VENV/bin/python" -m pip install -q ' + rule[0] + "; fi",
     ]:
         raise ValueError("review installer inputs")
-    commands = [
-        row.strip() for row in workflow.splitlines() if re.search(r"\bpip\d*\b", row)
-    ]
+    # Only the reviewed, single-line folded run blocks are supported.
+    commands = []
+    rows = workflow.splitlines()
+    for i, row in enumerate(rows):
+        if not re.search(r"\bpip\d*\b", row):
+            continue
+        if (
+            i == 0
+            or rows[i - 1] not in ("        run: >-", "      - run: >-")
+            or not row.startswith("          python ")
+        ):
+            raise ValueError("review pip block")
+        following = next((line for line in rows[i + 1 :] if line.strip()), "")
+        if following.startswith("          "):
+            raise ValueError("review continued install command")
+        commands.append(row.strip())
     matrices = [
         row.strip()
         for row in workflow.splitlines()

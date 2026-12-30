@@ -2,33 +2,40 @@
 last_reviewed: 2026-12-30
 ---
 
-<div align="center">
+# RollbackTimer + Ansible Safe MCP
 
-# Ansible Safe MCP
+**What if your playbook cuts off SSH?** Before the change, the Linux host snapshots selected paths and starts a timer. If confirmation never arrives, the host attempts recovery on its own.
 
-**Run Ansible with a rollback timer on the host. Use a playbook directly or work through Claude or Codex.**
+**RollbackTimer** · Guard a Linux playbook without AI or MCP.<br>
+[Build & install archive](collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive) · [Example](collections/ansible_collections/rollbacktimer/guard/README.md#usage) · [SSH lab](rollbacktimer/lab/README.md)
 
-![Ansible](https://img.shields.io/badge/ansible--core-2.17%2B-EE0000)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+**Ansible Safe MCP** · Let an AI agent preview existing playbooks. You approve changes for specific targets.<br>
+[Local test](#run-locally) · [Install server](docs/task-guide.md#install) · [Agent guide](AGENTS.md)
 
-<img src="docs/hero.svg" width="760" alt="On the host's clock: arm at 21:04, apply, SSH lost at 21:05, deadline at 21:14. With block/rescue the undo waits on the controller and the host is still changed at the deadline. With ansible-safe-mcp the undo was armed on the host for a 10-minute window, and the host is restored at the deadline.">
+## Test [RollbackTimer](rollbacktimer/lab/README.md) on a disposable Ubuntu VM
 
-</div>
+Use a fresh Ubuntu 24.04 VM with console access. The lab temporarily blocks SSH for its test account.
 
----
+| Lab scenario | What happens |
+|---|---|
+| **Checks pass** | The lab verifies the confirmed change after the deadline. |
+| **SSH denied** | The host attempts recovery at timeout. The lab verifies a new login and file contents. |
+| **HTTP 404** | SSH still works. An explicit URL check blocks confirmation and requests immediate recovery. |
 
-## Choose a product
+The fourth case blocks confirmation when required observer evidence is missing.
+Look for four `PASS` lines and a zero exit code.
 
-| Product | Use it for | Start here |
-|---|---|---|
-| RollbackTimer | Guard a Linux playbook without an AI client or MCP server. | [Install the collection and try the SSH lab](collections/ansible_collections/rollbacktimer/guard/README.md) |
-| Ansible Safe MCP | Use existing playbooks with scoped approvals from an MCP client. | [Install the server](docs/task-guide.md#install) |
+By default, confirmation tests Ansible connectivity. Add a URL check for application health.
+The target runs this check, so `127.0.0.1` in the example refers to the target.
+Database writes and external effects need [separate recovery](collections/ansible_collections/rollbacktimer/guard/README.md#recovery-limits).
 
 ## Purpose
 
-RollbackTimer snapshots selected paths on the Linux host before a change. If SSH breaks,
-the host can attempt recovery on its own. A service restart cannot undo database writes
-or external side effects. Include an application check when access alone is insufficient.
+Ansible runs `rescue` after a task fails, but [an unreachable host does not trigger it](https://docs.ansible.com/projects/ansible/latest/playbook_guide/playbooks_blocks.html#handling-errors-with-blocks).
+RollbackTimer puts the recovery work on the host **before** the risky task. The timer can run
+even if the controller loses contact. Restoring a configuration can fix a lockout, but a
+physical outage needs separate repair. Only include paths you can safely restore. Verify the
+result through a fresh connection and check the application itself.
 
 Ansible Safe MCP manages the guard for Linux changes. Start with the narrowest existing
 playbook that fits the request. Review its targets and [approval scope](docs/task-guide.md#how-a-change-runs)
@@ -56,7 +63,7 @@ Keep both directories private. See [installation and configuration](docs/task-gu
 
 ## Run locally
 
-From the checkout with Python, PyYAML and Ansible installed, run this isolated handshake in a subshell.
+From the repository root with Python, PyYAML and ansible-core 2.17 or newer, run this isolated MCP handshake.
 It must return the server name and version for request 1. It contacts no managed host.
 
 ```sh
@@ -77,18 +84,15 @@ The [SSH integration suites](tests/README.md) require a dedicated disposable env
 
 Start with [the recovery guide](docs/runbook.md) for deployment, job evidence and uncertain outcomes.
 
-## Why it's safe
+## How MCP protects a change
 
-The fear that stops people from letting an agent near their servers is specific: *it changes something, loses the
-connection, and nobody can get back in.* Ansible's own safety net can't catch that, because the rescue runs on the
-machine that just lost the connection. Network gear solved this long ago with *commit confirmed*: apply, start a
-timer on the device, and roll back unless someone reconnects and says "keep it". This brings that to every host
-Ansible can reach (Linux: a systemd timer; Windows: a SYSTEM task; macOS: a LaunchDaemon; RouterOS: Safe Mode;
-OpenWrt: a timer in RAM), and puts four more gates in front of it:
+[Review the playbook and targets](docs/task-guide.md#how-a-change-runs). A saved approval can
+cover a matching version and scope when policy permits. A chat card authorizes one operation.
+On Linux, the server runs a dry run after approval and arms the timer before applying the change.
 
-<img src="docs/gates.svg" width="760" alt="Five steps: inspect through the look account, validate the playbook, approve its version, arm an on-host snapshot and timer, then verify the change. If verification fails, the guard attempts to restore the snapshot.">
-
-The timer restores the files and settings covered by the platform's snapshot. Linux MCP apply uses systemd
+[Recovery varies by platform](docs/runbook.md#platform-recovery). RouterOS uses Safe Mode.
+Windows uses a scheduled task, macOS a LaunchDaemon and OpenWrt a timer in RAM.
+Recovery can fail. Linux MCP apply uses systemd
 and cgroup v2 to stop the job's own workers before restoring files. Keep mutating workers in the foreground
 so they stay with the job. Package changes, existing services, external calls and data outside the snapshot
 need their own recovery procedure. Leave enough window for the longest step and its verification.
@@ -103,13 +107,6 @@ For single-host Linux changes, an administrator can also require an [independent
 before arming, before confirmation and again after the host commits. If the last check fails,
 the host may keep the change. The server holds further work for investigation. This mode
 requires a separately managed local service.
-
-## Is it for you?
-
-You run a few servers, routers or PCs over SSH and want Claude to do the chores: patch, fix, look into why the disk
-filled up. It works on **Linux, Windows, macOS, MikroTik RouterOS and OpenWrt**, directly or through a jump host,
-from the Claude desktop app (chat or Cowork) or OpenAI Codex on a Mac. If you have Ansible Automation Platform, Red Hat's own MCP server fits better
-([the other options](docs/task-guide.md#why-not-the-standard-options)).
 
 ## For agents
 

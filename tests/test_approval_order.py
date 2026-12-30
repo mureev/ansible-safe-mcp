@@ -1508,7 +1508,14 @@ else:
             return "approved"
 
         self.server.cfg.ask_in_chat = confirm
-        _, ready = self.server._start_apply(args, None)
+        occupied = Path(self.server.cfg.jobs, "01010000abcd")
+        occupied.mkdir()
+        with patch.object(
+            asm, "_job_candidate", side_effect=[occupied.name, "01010000abce"]
+        ):
+            job_id, ready = self.server._start_apply(args, None)
+        self.assertEqual(job_id, "01010000abce")
+        self.assertEqual(list(occupied.iterdir()), [])
         self.assertTrue(ready.wait(2))
         self.assertEqual(self.order, ["chat", "plan", "run"])
         self.server._approve.assert_not_called()

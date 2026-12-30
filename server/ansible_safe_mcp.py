@@ -1036,6 +1036,23 @@ def run_playbook(
     return doc, err, p.returncode
 
 
+def _job_candidate():
+    return time.strftime("%m%d%H%M") + secrets.token_hex(2)
+
+
+def reserve_job(root):
+    """Retry only the exclusive directory reservation, never approval or dispatch."""
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    for _ in range(8):
+        job_id = _job_candidate()
+        try:
+            os.mkdir(os.path.join(root, job_id), mode=0o700)
+        except FileExistsError:
+            continue
+        return job_id
+    raise ToolError("unable to reserve a unique job ID after eight attempts")
+
+
 def scratch(cfg, prefix):
     d = os.path.join(
         cfg.state, "tmp", "%s-%d-%s" % (prefix, int(time.time()), secrets.token_hex(3))
@@ -5016,8 +5033,7 @@ class Server:
     def _background(self, kind, label, fn, a, still, *, wait_for_result=True):
         """Run fn in a thread; answer within wait_s, else a job id (a desktop call waits ~80 s at most)."""
         wait = max(5, min(int(a.get("wait_s", 60) or 60), 70)) if wait_for_result else 0
-        job_id = time.strftime("%m%d%H%M") + secrets.token_hex(2)
-        os.makedirs(os.path.join(self.cfg.jobs, job_id), mode=0o700)
+        job_id = reserve_job(self.cfg.jobs)
         job = {
             "id": job_id,
             "type": kind,
@@ -5262,9 +5278,8 @@ class Server:
                 raise ToolError("%s; nothing ran" % approval_stop(how))
             chat_approved = True
         check_request(self.cfg)
-        job_id = time.strftime("%m%d%H%M") + secrets.token_hex(2)
+        job_id = reserve_job(self.cfg.jobs)
         job_directory = os.path.join(self.cfg.jobs, job_id)
-        os.makedirs(job_directory, mode=0o700)
         if kind == "linux":
             job_cfg = copy(self.cfg)
             job_cfg.inventory = os.path.join(job_directory, "inventory.yml")

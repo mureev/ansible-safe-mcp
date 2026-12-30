@@ -2155,6 +2155,8 @@ else:
                 (kept, 1, "unverified"),
                 (dict(kept, id="other"), 0, "unverified"),
                 (dict(kept, status="failed"), 0, "unverified"),
+                (dict(kept, status="ok"), 0, "unverified"),
+                (dict(kept, changed=False), 0, "unverified"),
                 (dict(kept, confirmed=None), 0, "unverified"),
                 (dict(kept, state="idle"), 0, "unverified"),
                 (dict(kept, reverted=True), 0, "unverified"),
@@ -2305,6 +2307,7 @@ else:
         ):
             entry = dict(
                 status="changed",
+                changed=True,
                 confirmed=True,
                 id="test-job",
                 state=state,

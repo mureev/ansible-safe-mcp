@@ -31,6 +31,7 @@ class HostLockTest(unittest.TestCase):
 
     def test_observed_crash_blocks_even_ordinary_clients_until_reconciliation(self):
         import subprocess
+
         probe = """
 import os, sys
 from types import SimpleNamespace
@@ -40,30 +41,50 @@ locks.acquire(["web"])
 locks.reserve("abcde123")
 os._exit(42)
 """
-        result = subprocess.run([sys.executable, "-B", "-c", probe, self.tmp.name],
-                                cwd=Path(asm.__file__).parent, timeout=15)
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe, self.tmp.name],
+            cwd=Path(asm.__file__).parent,
+            timeout=15,
+        )
         self.assertEqual(result.returncode, 42)
         for endpoint in (None, "/fixture"):
-            contender = asm.HostLocks(SimpleNamespace(state=self.tmp.name, observer_socket=endpoint))
+            contender = asm.HostLocks(
+                SimpleNamespace(state=self.tmp.name, observer_socket=endpoint)
+            )
             with self.assertRaisesRegex(asm.ToolError, "unresolved change abcde123"):
                 contender.acquire(["database"])
             self.assertFalse(contender.fds)
 
     def test_unsettled_alias_blocks_observation_and_same_device(self):
         cfg = self.alias_cfg()
-        enrolled = asm.HostLocks(SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"))
+        enrolled = asm.HostLocks(
+            SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
+        )
         held = enrolled
         held.acquire(["direct", "other"])
         try:
             held.reserve("abcde123")
-            for outcomes in ({}, {"direct": "confirmed"}, {"direct": "confirmed", "other": "reverted-now"}):
-                held.settle("abcde123", ["direct", "other"],
-                            {host: {"outcome": value} for host, value in outcomes.items()})
+            for outcomes in (
+                {},
+                {"direct": "confirmed"},
+                {"direct": "confirmed", "other": "reverted-now"},
+            ):
+                held.settle(
+                    "abcde123",
+                    ["direct", "other"],
+                    {host: {"outcome": value} for host, value in outcomes.items()},
+                )
                 self.assertTrue(all(Path(path).exists() for path in held.pending))
         finally:
             held.release()
-        for client, host in ((cfg, "tunnel"), (cfg, "other"),
-                             (SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"), "database")):
+        for client, host in (
+            (cfg, "tunnel"),
+            (cfg, "other"),
+            (
+                SimpleNamespace(state=self.tmp.name, observer_socket="/fixture"),
+                "database",
+            ),
+        ):
             with self.assertRaisesRegex(asm.ToolError, "unresolved change abcde123"):
                 asm.HostLocks(client).acquire([host])
         with self.assertRaisesRegex(asm.ToolError, "unresolved change"):
@@ -95,14 +116,18 @@ os._exit(42)
 
     def test_worker_outlives_controller_lock_handles(self):
         import subprocess
+
         observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
         for cfg, target in ((self.cfg, "web"), (observed, "database")):
             held = asm.HostLocks(cfg)
             held.acquire(["web"])
             self.addCleanup(held.release)
-            with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
-                                  stdin=subprocess.PIPE, start_new_session=True,
-                                  pass_fds=tuple(held.fds)) as worker:
+            with subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                stdin=subprocess.PIPE,
+                start_new_session=True,
+                pass_fds=tuple(held.fds),
+            ) as worker:
                 try:
                     held.release()
                     contender = asm.HostLocks(self.cfg)
@@ -121,8 +146,13 @@ os._exit(42)
 
     def test_observation_excludes_other_targets_across_processes(self):
         import subprocess
+
         observed = SimpleNamespace(state=self.tmp.name, observer_socket="/fixture")
-        for first, second in ((self.cfg, observed), (observed, observed), (observed, self.cfg)):
+        for first, second in (
+            (self.cfg, observed),
+            (observed, observed),
+            (observed, self.cfg),
+        ):
             held = asm.HostLocks(first)
             held.acquire(["web"])
             try:
@@ -138,9 +168,19 @@ except asm.ToolError as error:
         sys.exit(0)
 sys.exit(1)
 """
-                subprocess.run([sys.executable, "-B", "-c", probe, self.tmp.name,
-                                getattr(second, "observer_socket", "")],
-                               cwd=Path(asm.__file__).parent, check=True, timeout=15)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        probe,
+                        self.tmp.name,
+                        getattr(second, "observer_socket", ""),
+                    ],
+                    cwd=Path(asm.__file__).parent,
+                    check=True,
+                    timeout=15,
+                )
             finally:
                 held.release()
             next_run = asm.HostLocks(observed)
@@ -178,14 +218,18 @@ sys.exit(1)
             "all:\n  hosts:\n"
             "    direct:\n      ansible_host: 192.0.2.10\n      ansible_port: 22\n"
             "    tunnel:\n      ansible_host: 127.0.0.1\n      ansible_port: 2202\n"
-            "    other:\n      ansible_host: 192.0.2.20\n      ansible_port: 22\n")
+            "    other:\n      ansible_host: 192.0.2.20\n      ansible_port: 22\n"
+        )
         key = base64.b64encode(b"a synthetic SSH host key blob").decode()
         known_hosts = state / "known_hosts"
         known_hosts.write_text(
             "192.0.2.10 ssh-ed25519 %s\n"
             "[127.0.0.1]:2202 ssh-ed25519 %s\n"
-            "192.0.2.20 ssh-ed25519 %s\n" % (key, key, key + "x"))
-        return SimpleNamespace(state=self.tmp.name, inventory=str(inventory), known_hosts=str(known_hosts))
+            "192.0.2.20 ssh-ed25519 %s\n" % (key, key, key + "x")
+        )
+        return SimpleNamespace(
+            state=self.tmp.name, inventory=str(inventory), known_hosts=str(known_hosts)
+        )
 
     def test_aliases_of_one_device_share_a_lock(self):
         cfg = self.alias_cfg()
@@ -193,7 +237,9 @@ sys.exit(1)
         first.acquire(["direct"])
         self.addCleanup(first.release)
         second = asm.HostLocks(cfg)
-        with self.assertRaisesRegex(asm.ToolError, r"already running on direct \(the same host as tunnel\)"):
+        with self.assertRaisesRegex(
+            asm.ToolError, r"already running on direct \(the same host as tunnel\)"
+        ):
             second.acquire(["tunnel"])
 
     def test_a_different_device_still_runs_in_parallel(self):
@@ -222,7 +268,9 @@ class InventoryUpdateTest(unittest.TestCase):
         self.pins = root / "known_hosts"
         self.pins.touch()
         self.inventory = root / "inventory" / "hosts.yml"
-        self.cfg = SimpleNamespace(state=tmp.name, inventory=str(self.inventory), known_hosts=str(self.pins))
+        self.cfg = SimpleNamespace(
+            state=tmp.name, inventory=str(self.inventory), known_hosts=str(self.pins)
+        )
         asm.save_inventory(self.cfg, {"all": {"hosts": {}, "children": {}}})
         self.server = asm.Server.__new__(asm.Server)
         self.server.cfg = self.cfg
@@ -242,7 +290,13 @@ class InventoryUpdateTest(unittest.TestCase):
         if cmd[0] == "ssh-keygen":
             return subprocess.CompletedProcess(cmd, 0, "256 SHA256:fixture", "")
         self.assertEqual(cmd[0], "ssh")
-        kh = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("UserKnownHostsFile=")))
+        kh = Path(
+            next(
+                arg.split("=", 1)[1]
+                for arg in cmd
+                if arg.startswith("UserKnownHostsFile=")
+            )
+        )
         self.assertEqual(kh.parent.parent, self.pins.parent / "tmp")
         address = cmd[-2].split("@")[1]
         port = cmd[cmd.index("-p") + 1]
@@ -252,8 +306,14 @@ class InventoryUpdateTest(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0, "reader", "")
 
     def add(self, name, kind="openwrt", **options):
-        request = dict(action="add", name=name, kind=kind, address=name + ".example.test",
-                       look_user="reader", change_user="operator")
+        request = dict(
+            action="add",
+            name=name,
+            kind=kind,
+            address=name + ".example.test",
+            look_user="reader",
+            change_user="operator",
+        )
         self.hosts({**request, **options})
         asm.check_inventory(self.cfg)
 
@@ -271,12 +331,17 @@ class InventoryUpdateTest(unittest.TestCase):
         self.assertEqual(self.server._resolve("synology,&west"), ["one"])
         self.add("one", kind="synology", groups=[])
         self.assertEqual(self.server._resolve("west"), [])
-        self.assertEqual(asm.groups_of(asm.load_inventory(self.cfg), "one"), ["synology"])
+        self.assertEqual(
+            asm.groups_of(asm.load_inventory(self.cfg), "one"), ["synology"]
+        )
 
     def test_malformed_group_list_cannot_clear_existing_membership(self):
         self.add("one", groups=["fleet"])
         for value in (None, "other", {}, [False]):
-            with self.subTest(value=value), self.assertRaisesRegex(asm.ToolError, "groups:"):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(asm.ToolError, "groups:"),
+            ):
                 self.add("one", groups=value)
         self.assertEqual(self.server._resolve("fleet"), ["one"])
 
@@ -292,9 +357,16 @@ class InventoryUpdateTest(unittest.TestCase):
         remove = dict(action="remove", name="gateway")
         with self.assertRaisesRegex(asm.ToolError, "used by one, two"):
             self.hosts(remove)
-        for replacement in [dict(kind="openwrt"), dict(kind="jump", port=2222), dict(kind="jump", look_user="alt"),
-                            dict(kind="jump", address="new.example.test")]:
-            with self.subTest(replacement=replacement), self.assertRaisesRegex(asm.ToolError, "used by one, two"):
+        for replacement in [
+            dict(kind="openwrt"),
+            dict(kind="jump", port=2222),
+            dict(kind="jump", look_user="alt"),
+            dict(kind="jump", address="new.example.test"),
+        ]:
+            with (
+                self.subTest(replacement=replacement),
+                self.assertRaisesRegex(asm.ToolError, "used by one, two"),
+            ):
                 self.add("gateway", **{"address": "gate.example.test", **replacement})
         self.assertEqual(before, (self.inventory.read_bytes(), self.pins.read_bytes()))
         self.add("one")
@@ -350,16 +422,26 @@ class InventoryUpdateTest(unittest.TestCase):
                     return True, "approved"
 
                 asm.ask.side_effect = rotate_pin
-                with self.assertRaisesRegex(asm.ToolError, "pins changed during approval"):
+                with self.assertRaisesRegex(
+                    asm.ToolError, "pins changed during approval"
+                ):
                     self.add("web", port=2222, groups=["pending"])
-                self.assertEqual(self.pins.read_text(), "[web.example.test]:2222 ssh-ed25519 rotated\n")
+                self.assertEqual(
+                    self.pins.read_text(),
+                    "[web.example.test]:2222 ssh-ed25519 rotated\n",
+                )
                 self.assertEqual(self.server._resolve("pending"), [])
 
     def test_replacing_one_address_preserves_other_names_on_the_same_line(self):
         self.pins.write_text("web.example.test,other.example.test ssh-ed25519 old\n")
         self.add("web")
-        self.assertCountEqual(self.pins.read_text().splitlines(), [
-            "web.example.test ssh-ed25519 fixture", "other.example.test ssh-ed25519 old"])
+        self.assertCountEqual(
+            self.pins.read_text().splitlines(),
+            [
+                "web.example.test ssh-ed25519 fixture",
+                "other.example.test ssh-ed25519 old",
+            ],
+        )
 
     def test_another_port_does_not_invalidate_approval(self):
         def enroll_other_port(*args, **kwargs):
@@ -370,11 +452,20 @@ class InventoryUpdateTest(unittest.TestCase):
 
         asm.ask.side_effect = enroll_other_port
         self.add("web")
-        self.assertCountEqual(self.pins.read_text().splitlines(), [
-            "web.example.test ssh-ed25519 fixture", "[web.example.test]:2222 ssh-ed25519 other"])
+        self.assertCountEqual(
+            self.pins.read_text().splitlines(),
+            [
+                "web.example.test ssh-ed25519 fixture",
+                "[web.example.test]:2222 ssh-ed25519 other",
+            ],
+        )
 
     def test_pending_add_cannot_overwrite_concurrent_entry_or_group_edits(self):
-        for name, changes in [("first", {}), ("second", {"groups": ["east"]}), ("third", {"look_user": "other"})]:
+        for name, changes in [
+            ("first", {}),
+            ("second", {"groups": ["east"]}),
+            ("third", {"look_user": "other"}),
+        ]:
             with self.subTest(name=name):
                 if name != "first":
                     self.add(name, groups=["west"])
@@ -389,9 +480,13 @@ class InventoryUpdateTest(unittest.TestCase):
 
                 self.pin = "pending"
                 asm.ask.side_effect = edit_same_host
-                with self.assertRaisesRegex(asm.ToolError, name + " changed during approval"):
+                with self.assertRaisesRegex(
+                    asm.ToolError, name + " changed during approval"
+                ):
                     self.add(name, groups=["replacement"])
-                self.assertEqual((self.inventory.read_bytes(), self.pins.read_bytes()), saved[0])
+                self.assertEqual(
+                    (self.inventory.read_bytes(), self.pins.read_bytes()), saved[0]
+                )
 
     def test_unrelated_add_during_approval_keeps_both_edits(self):
         def edit_other_host(*args, **kwargs):

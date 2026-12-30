@@ -27,7 +27,9 @@ class OpenWrtGuardTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "root"
         (self.root / "etc" / "config").mkdir(parents=True)
-        (self.root / "etc" / "config" / "network").write_text("config interface 'lan'\n")
+        (self.root / "etc" / "config" / "network").write_text(
+            "config interface 'lan'\n"
+        )
         (self.root / "etc" / "config" / "firewall").write_text("config defaults\n")
         (self.root / "sbin").mkdir()
         reload = self.root / "sbin" / "reload_config"
@@ -41,7 +43,11 @@ class OpenWrtGuardTest(unittest.TestCase):
     def arm(self):
         return subprocess.Popen(
             ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
-            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
 
     def stop_timer(self):
         pid_file = self.guard_dir / "timer.pid"
@@ -52,8 +58,13 @@ class OpenWrtGuardTest(unittest.TestCase):
                 pass
 
     def guard(self, *args):
-        return subprocess.run(["sh", str(self.guard_dir / "guard.sh"), *args],
-                              env=self.env, capture_output=True, text=True, timeout=10)
+        return subprocess.run(
+            ["sh", str(self.guard_dir / "guard.sh"), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
 
     def test_restore_keeps_evidence_on_missing_list(self):
         self.assertEqual(self.guard("arm", "30").returncode, 0)
@@ -70,7 +81,9 @@ class OpenWrtGuardTest(unittest.TestCase):
     def test_nonempty_new_directory_prevents_restore_receipt(self):
         self.assertEqual(self.guard("arm", "30").returncode, 0)
         self.addCleanup(self.stop_timer)
-        (self.root / "sbin/reload_config").write_text('#!/bin/sh\ntouch "$R/reloaded"\n')
+        (self.root / "sbin/reload_config").write_text(
+            '#!/bin/sh\ntouch "$R/reloaded"\n'
+        )
         network = self.root / "etc/config/network"
         original = network.read_bytes()
         network.write_text("changed")
@@ -105,9 +118,12 @@ class OpenWrtGuardTest(unittest.TestCase):
         locked.touch()
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            if "reload incomplete (timeout)" in (self.guard_dir / "guard.log").read_text():
+            if (
+                "reload incomplete (timeout)"
+                in (self.guard_dir / "guard.log").read_text()
+            ):
                 break
-            time.sleep(.05)
+            time.sleep(0.05)
         else:
             self.fail("timer did not report the failed reload")
         self.assertFalse(locked.exists())
@@ -119,7 +135,9 @@ class OpenWrtGuardTest(unittest.TestCase):
         (self.guard_dir / "last").write_text("reverted earlier (manual)")
         self.assertEqual(self.guard("arm", "10").returncode, 0)
         self.addCleanup(self.stop_timer)
-        files = [self.guard_dir / name for name in ("config.list", "snapshot.tgz", "last")]
+        files = [
+            self.guard_dir / name for name in ("config.list", "snapshot.tgz", "last")
+        ]
         before = [f.read_bytes() for f in files]
         self.assertEqual(self.guard("revert", "manual").returncode, 6)
         for args in (("cancel",), ("revert", "manual"), ("arm", "10")):
@@ -135,6 +153,7 @@ class OpenWrtGuardTest(unittest.TestCase):
         sys.path.insert(0, str(GUARD.parent))
         self.addCleanup(sys.path.pop, 0)
         import ansible_safe_mcp as asm
+
         server = asm.Server.__new__(asm.Server)
         server.cfg = SimpleNamespace(jobs=str(self.root), known_hosts="fixture")
         (self.root / "job").mkdir(exist_ok=True)
@@ -150,8 +169,14 @@ class OpenWrtGuardTest(unittest.TestCase):
             if command == "true":
                 return int(failure == "check"), ""
             self.assertIn('"$R"/tmp/asm-guard/guard.sh', command)
-            reply = subprocess.run(["sh", "-c", command], env=self.env, input=kwargs.get("stdin", ""),
-                                   capture_output=True, text=True, timeout=10)
+            reply = subprocess.run(
+                ["sh", "-c", command],
+                env=self.env,
+                input=kwargs.get("stdin", ""),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
             if override and "stdin" not in kwargs:
                 return override
             return reply.returncode, reply.stdout + reply.stderr
@@ -160,11 +185,23 @@ class OpenWrtGuardTest(unittest.TestCase):
             (self.root / "etc/config/network").write_text("new settings")
             if failure == "apply":
                 return None, "failed", 1
-            return {"tasks": [dict(action="raw", hosts={"fixture": dict(status="changed")})]}, "", 0
+            return (
+                {
+                    "tasks": [
+                        dict(action="raw", hosts={"fixture": dict(status="changed")})
+                    ]
+                },
+                "",
+                0,
+            )
 
-        with patch.object(asm, "load_inventory"), patch.object(asm, "hosts_of", return_value=inventory), \
-                patch.object(asm.routeros, "ssh_exec", side_effect=ssh), \
-                patch.object(asm, "run_playbook", side_effect=apply), patch.object(asm.time, "sleep"):
+        with (
+            patch.object(asm, "load_inventory"),
+            patch.object(asm, "hosts_of", return_value=inventory),
+            patch.object(asm.routeros, "ssh_exec", side_effect=ssh),
+            patch.object(asm, "run_playbook", side_effect=apply),
+            patch.object(asm.time, "sleep"),
+        ):
             server._run_openwrt("job", "fixture", "vars", ["fixture"], [], 10)
         return server._save_job.call_args.args[0]["results"]["fixture"]
 
@@ -187,9 +224,11 @@ class OpenWrtGuardTest(unittest.TestCase):
         self.assertEqual(network.read_text(), "new settings")
 
     def test_controller_rejects_stale_or_failed_responses(self):
-        for failure, reply in (("apply", (0, "nothing to revert\nreverted earlier")),
-                               ("check", (6, "asm-guard: reverted (check-failed)")),
-                               (None, (1, "asm-guard: cancelled: the change stays"))):
+        for failure, reply in (
+            ("apply", (0, "nothing to revert\nreverted earlier")),
+            ("check", (6, "asm-guard: reverted (check-failed)")),
+            (None, (1, "asm-guard: cancelled: the change stays")),
+        ):
             self.assertEqual(self.run_change(failure, reply)["outcome"], "unknown")
 
     def test_two_arms_do_not_build_snapshots_over_each_other(self):
@@ -197,7 +236,9 @@ class OpenWrtGuardTest(unittest.TestCase):
         first, second = self.arm(), self.arm()
         out = first.communicate(timeout=30)[0] + second.communicate(timeout=30)[0]
         self.assertEqual(out.count("armed:"), 1, out)
-        self.assertTrue("already armed" in out or "another arm is already in progress" in out, out)
+        self.assertTrue(
+            "already armed" in out or "another arm is already in progress" in out, out
+        )
         with tarfile.open(self.guard_dir / "snapshot.tgz", "r:gz") as snapshot:
             names = snapshot.getnames()
         self.assertIn("etc/config/network", names)
@@ -213,7 +254,11 @@ class OpenWrtGuardTest(unittest.TestCase):
         (self.guard_dir / "arm.lock" / "pid").write_text(str(pid.pid))
         result = subprocess.run(
             ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
-            env=self.env, capture_output=True, text=True, timeout=30)
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("armed:", result.stdout)
         self.assertFalse((self.guard_dir / "arm.lock").exists())
@@ -222,7 +267,11 @@ class OpenWrtGuardTest(unittest.TestCase):
         (self.guard_dir / "arm.lock").mkdir()
         result = subprocess.run(
             ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
-            env=self.env, capture_output=True, text=True, timeout=30)
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another arm is already in progress", result.stdout)
         self.assertFalse((self.guard_dir / "armed").exists())
@@ -235,7 +284,11 @@ class OpenWrtGuardTest(unittest.TestCase):
             self.skipTest("root ignores the read-only directory")
         result = subprocess.run(
             ["sh", str(self.guard_dir / "guard.sh"), "arm", "60"],
-            env=self.env, capture_output=True, text=True, timeout=30)
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("snapshot failed", result.stdout)
         self.assertFalse((self.guard_dir / "armed").exists())
@@ -253,8 +306,17 @@ class OpenWrtBackupTest(unittest.TestCase):
         self.server.cfg = SimpleNamespace(state=tmp.name, known_hosts=None)
         self.server.audit = Mock()
         self.server._resolve = Mock(return_value=["router"])
-        inventory = {"all": {"hosts": {"router": {
-            "asm_kind": "openwrt", "asm_look_user": "look", "asm_change_user": "change"}}}}
+        inventory = {
+            "all": {
+                "hosts": {
+                    "router": {
+                        "asm_kind": "openwrt",
+                        "asm_look_user": "look",
+                        "asm_change_user": "change",
+                    }
+                }
+            }
+        }
         for target, value in (("check_inventory", None), ("load_inventory", inventory)):
             stub = patch.object(asm, target, return_value=value)
             stub.start()
@@ -290,21 +352,35 @@ exit 8
             if command == "uci export":
                 return 0, current.payload.encode(), ""
             result = subprocess.run(
-                ["sh", "-c", command.replace("/tmp/", "./tmp/")], cwd=self.root,
-                env=dict(os.environ, PATH=str(self.root) + ":/usr/bin:/bin", PAYLOAD=current.payload),
-                capture_output=True, timeout=5)
+                ["sh", "-c", command.replace("/tmp/", "./tmp/")],
+                cwd=self.root,
+                env=dict(
+                    os.environ,
+                    PATH=str(self.root) + ":/usr/bin:/bin",
+                    PAYLOAD=current.payload,
+                ),
+                capture_output=True,
+                timeout=5,
+            )
             return result.returncode, result.stdout, result.stderr.decode()
 
-        with patch.object(asm.routeros, "ssh_exec_bytes", side_effect=execute), \
-                patch.object(asm.time, "strftime", return_value="stamp"), ThreadPoolExecutor(2) as pool:
+        with (
+            patch.object(asm.routeros, "ssh_exec_bytes", side_effect=execute),
+            patch.object(asm.time, "strftime", return_value="stamp"),
+            ThreadPoolExecutor(2) as pool,
+        ):
             first, second = pool.map(run, ("first", "second"))
             failure = run("failure")
         self.assertIn("FAILED: sysupgrade -b: exit 7", failure)
         self.assertNotIn("sysupgrade.tar.gz", failure)
         self.assertEqual(list(self.remote.iterdir()), [])
         self.assertEqual(len(list(self.host.iterdir())), 3)
-        for payload, report in (("first", first), ("second", second), ("failure", failure)):
-            directory, = [d for d in self.host.iterdir() if f"saved {d}/" in report]
+        for payload, report in (
+            ("first", first),
+            ("second", second),
+            ("failure", failure),
+        ):
+            (directory,) = [d for d in self.host.iterdir() if f"saved {d}/" in report]
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
             expected = ["uci-export.txt"]
             if payload != "failure":
@@ -332,12 +408,16 @@ exit 8
         self.host.parent.mkdir()
         self.host.symlink_to(elsewhere)
         with self.assertRaises(OSError):
-            asm.save_backup(self.host.parent, "router", "stamp", [("file", b"value", False)])
+            asm.save_backup(
+                self.host.parent, "router", "stamp", [("file", b"value", False)]
+            )
         self.assertEqual(list(elsewhere.iterdir()), [])
         self.host.unlink()
         self.host.mkdir()
         (self.host / "stamp").symlink_to(elsewhere)
-        saved = asm.save_backup(self.host.parent, "router", "stamp", [("file", b"value", False)])
+        saved = asm.save_backup(
+            self.host.parent, "router", "stamp", [("file", b"value", False)]
+        )
         self.assertEqual(Path(saved, "file").read_bytes(), b"value")
         self.assertEqual(list(elsewhere.iterdir()), [])
 
@@ -351,7 +431,10 @@ exit 8
                 raise OSError("disk full")
             return original(name, *args, **kwargs)
 
-        with patch.object(os, "open", side_effect=fail_second), self.assertRaisesRegex(OSError, "disk full"):
+        with (
+            patch.object(os, "open", side_effect=fail_second),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
             asm.save_backup(self.host.parent, "router", "stamp", files)
         self.assertEqual(list(self.host.iterdir()), [Path(saved)])
         self.assertEqual(Path(saved, "one").read_bytes(), b"first")

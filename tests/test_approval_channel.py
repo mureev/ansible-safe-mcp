@@ -44,7 +44,11 @@ class ApproverChannelTest(unittest.TestCase):
         self.assertEqual(chat_approval.approval_stop(how), "declined in the approver")
 
     def test_other_exit_is_a_channel_failure(self):
-        ok, how = asm.ask(self.cfg('cat >/dev/null; echo "bridge unavailable" >&2; exit 2'), "Run?", "details")
+        ok, how = asm.ask(
+            self.cfg('cat >/dev/null; echo "bridge unavailable" >&2; exit 2'),
+            "Run?",
+            "details",
+        )
         self.assertFalse(ok)
         self.assertIn("approver failed (exit 2)", how)
         self.assertIn("bridge unavailable", how)
@@ -53,7 +57,9 @@ class ApproverChannelTest(unittest.TestCase):
         self.assertIn("no decision was made", message)
 
     def test_failed_start_is_a_channel_failure(self):
-        ok, how = asm.ask(SimpleNamespace(approver="/nonexistent/approver-command"), "Run?", "details")
+        ok, how = asm.ask(
+            SimpleNamespace(approver="/nonexistent/approver-command"), "Run?", "details"
+        )
         self.assertFalse(ok)
         self.assertIn("approver failed to start", how)
 
@@ -70,7 +76,9 @@ class ApproverChannelTest(unittest.TestCase):
         time.sleep(0.4)
         self.assertEqual(asm.cancel_approvers("test-request"), 1)
         thread.join(10)
-        self.assertFalse(thread.is_alive(), "ask did not return after the approver was stopped")
+        self.assertFalse(
+            thread.is_alive(), "ask did not return after the approver was stopped"
+        )
         ok, how = result["answer"]
         self.assertFalse(ok)
         self.assertEqual(how, "request cancelled")
@@ -83,16 +91,22 @@ class ApproverChannelTest(unittest.TestCase):
         ok, how = asm.ask(cfg, "Run?", "details")
         self.assertFalse(ok)
         self.assertEqual(how, "request cancelled")
-        self.assertFalse(marker.exists(), "the approver ran after the request had been cancelled")
+        self.assertFalse(
+            marker.exists(), "the approver ran after the request had been cancelled"
+        )
 
     def test_a_cancel_before_the_record_writes_nothing(self):
         cfg = self.cfg("cat >/dev/null; exit 0", request_id="late")
         self.addCleanup(asm.clear_request, "late")
         added = []
-        approvals = SimpleNamespace(approved=lambda *args: False, add=lambda *args: added.append(args))
+        approvals = SimpleNamespace(
+            approved=lambda *args: False, add=lambda *args: added.append(args)
+        )
         server = SimpleNamespace(approvals=approvals, cfg=cfg)
         asm.cancel_approvers("late")
-        ok, asked, how = asm.Server._approve(server, "playbooks/site.yml", ["web"], "abc", {}, 600, "plan")
+        ok, asked, how = asm.Server._approve(
+            server, "playbooks/site.yml", ["web"], "abc", {}, 600, "plan"
+        )
         self.assertFalse(ok)
         self.assertTrue(asked)
         self.assertEqual(how, "request cancelled")
@@ -102,19 +116,29 @@ class ApproverChannelTest(unittest.TestCase):
         cfg = self.cfg("cat >/dev/null; exit 0")
         self.addCleanup(asm.clear_request, "test-request")
         added = []
-        approvals = SimpleNamespace(approved=lambda *args: False, add=lambda *args: added.append(args))
+        approvals = SimpleNamespace(
+            approved=lambda *args: False, add=lambda *args: added.append(args)
+        )
         server = SimpleNamespace(approvals=approvals, cfg=cfg)
-        ok, asked, how = asm.Server._approve(server, "playbooks/site.yml", ["web"], "abc", {}, 600, "plan")
+        ok, asked, how = asm.Server._approve(
+            server, "playbooks/site.yml", ["web"], "abc", {}, 600, "plan"
+        )
         self.assertTrue(ok)
         self.assertTrue(asked)
         self.assertEqual(how, "approver")
-        self.assertEqual(added, [], "an approver card grants this run, not a saved version approval")
+        self.assertEqual(
+            added, [], "an approver card grants this run, not a saved version approval"
+        )
 
     def test_the_card_keeps_a_public_ssh_fingerprint(self):
         saved = self.dir / "fingerprint.json"
         cfg = self.cfg("cat > %s; exit 0" % saved)
         fingerprint = "SHA256:Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St1Uv3Wx5Yz7Ab9Cd2E"
-        ok, how = asm.ask(cfg, "Add host?", "Host key:\n256 %s fixture\npassword=hunter2" % fingerprint)
+        ok, how = asm.ask(
+            cfg,
+            "Add host?",
+            "Host key:\n256 %s fixture\npassword=hunter2" % fingerprint,
+        )
         self.assertTrue(ok)
         request = json.loads(saved.read_text())
         self.assertIn(fingerprint, request["text"])
@@ -158,8 +182,11 @@ class ApproverChannelTest(unittest.TestCase):
         approvals = SimpleNamespace(add=lambda *args: added.append(args))
         asm.cancel_approvers("record-race")
         self.addCleanup(asm.clear_request, "record-race")
-        self.assertFalse(asm.add_approval_unless_cancelled(
-            approvals, "record-race", "h", "playbooks/site.yml", ["web"], "dialog"))
+        self.assertFalse(
+            asm.add_approval_unless_cancelled(
+                approvals, "record-race", "h", "playbooks/site.yml", ["web"], "dialog"
+            )
+        )
         self.assertEqual(added, [])
 
     def test_the_approver_gets_masked_title_and_text(self):
@@ -169,7 +196,8 @@ class ApproverChannelTest(unittest.TestCase):
             ok, how = asm.ask(
                 cfg,
                 "Run on https://example.org/hidden-title?",
-                "See https://example.org/private/path and password=hunter2 and serial: AB123456")
+                "See https://example.org/private/path and password=hunter2 and serial: AB123456",
+            )
         self.assertTrue(ok)
         self.assertEqual(how, "approver")
         request = json.loads(saved.read_text())
@@ -182,7 +210,9 @@ class ApproverChannelTest(unittest.TestCase):
         self.assertIn("****3456", request["text"])
 
     def test_stderr_is_masked_before_it_reaches_the_result(self):
-        cfg = self.cfg('cat >/dev/null; echo "no bridge: https://example.org/secret token=abc12345" >&2; exit 2')
+        cfg = self.cfg(
+            'cat >/dev/null; echo "no bridge: https://example.org/secret token=abc12345" >&2; exit 2'
+        )
         with patch.dict(os.environ, {"ASM_MASK_DOMAINS": "example.org"}):
             ok, how = asm.ask(cfg, "Run?", "details")
         self.assertFalse(ok)

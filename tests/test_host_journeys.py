@@ -22,8 +22,12 @@ class HostJourneys(unittest.TestCase):
         self.inventory = self.root / "inventory" / "hosts.yml"
         self.pins = self.root / "known_hosts"
         self.pins.write_text("web.example.test ssh-ed25519 original\n")
-        self.cfg = SimpleNamespace(state=tmp.name, inventory=str(self.inventory),
-                                   known_hosts=str(self.pins), ask_in_chat=Mock())
+        self.cfg = SimpleNamespace(
+            state=tmp.name,
+            inventory=str(self.inventory),
+            known_hosts=str(self.pins),
+            ask_in_chat=Mock(),
+        )
         asm.save_inventory(self.cfg, {"all": {"hosts": {}, "children": {}}})
         self.empty_inventory = self.inventory.read_bytes()
         # Bypass startup, which otherwise initializes the user's project.
@@ -49,11 +53,19 @@ class HostJourneys(unittest.TestCase):
 
     def first_contact(self, cmd, **kwargs):
         if cmd[0] == "ssh-keygen":
-            return subprocess.CompletedProcess(cmd, 0, f"256 {self.fingerprint} fixture (ED25519)", "")
+            return subprocess.CompletedProcess(
+                cmd, 0, f"256 {self.fingerprint} fixture (ED25519)", ""
+            )
         self.assertEqual(cmd[0], "ssh")
         self.assertIn("StrictHostKeyChecking=accept-new", cmd)
         self.assertIn("HashKnownHosts=no", cmd)
-        scratch = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("UserKnownHostsFile=")))
+        scratch = Path(
+            next(
+                arg.split("=", 1)[1]
+                for arg in cmd
+                if arg.startswith("UserKnownHostsFile=")
+            )
+        )
         self.assertEqual(scratch.parent.parent, self.root / "tmp")
         address = cmd[-2].split("@")[1]
         port = cmd[cmd.index("-p") + 1]
@@ -61,11 +73,18 @@ class HostJourneys(unittest.TestCase):
         tag = address if port == "22" else f"[{address}]:{port}"
         if self.pin:
             scratch.write_text(f"{tag} ssh-ed25519 {self.pin}\n")
-        return subprocess.CompletedProcess(cmd, self.login_rc, self.banner, "login refused" if self.login_rc else "")
+        return subprocess.CompletedProcess(
+            cmd, self.login_rc, self.banner, "login refused" if self.login_rc else ""
+        )
 
     def add(self, name="web", **kwargs):
-        args = dict(action="add", name=name, address=f"{name}.example.test",
-                    look_user="reader", change_user="operator")
+        args = dict(
+            action="add",
+            name=name,
+            address=f"{name}.example.test",
+            look_user="reader",
+            change_user="operator",
+        )
         return self.hosts({**args, **kwargs})
 
     def test_case_insensitive_route_identity(self):
@@ -76,10 +95,15 @@ class HostJourneys(unittest.TestCase):
         for label in ("first", "second"):
             self.pin = label
             self.add(address="WEB.example.test")
-        self.assertEqual(self.pins.read_text().split(), ["web.example.test", "ssh-ed25519", "second"])
+        self.assertEqual(
+            self.pins.read_text().split(), ["web.example.test", "ssh-ed25519", "second"]
+        )
         locks = asm.HostLocks.__new__(asm.HostLocks)
         locks.cfg = self.cfg
-        self.assertEqual(locks._pinned_keys({"ansible_host": "WEB.example.test"}), ["ssh-ed25519 second"])
+        self.assertEqual(
+            locks._pinned_keys({"ansible_host": "WEB.example.test"}),
+            ["ssh-ed25519 second"],
+        )
         self.assertIn("installed", self.hosts(dict(action="setup", name="web")))
         self.reported_address = "other.example.test"
         self.ask.reset_mock()
@@ -143,7 +167,7 @@ class HostJourneys(unittest.TestCase):
         self.banner = "SUDO-OK"
 
         def approve(*args, **kwargs):
-            scratch, = (self.root / "tmp").glob("add-*/known_hosts")
+            (scratch,) = (self.root / "tmp").glob("add-*/known_hosts")
             scratch.write_text("web.example.test ssh-ed25519 injected\n")
             return True, "approved"
 
@@ -152,13 +176,21 @@ class HostJourneys(unittest.TestCase):
             asm.save_inventory(self.cfg, {"all": {"hosts": {}, "children": {}}})
             self.assertEqual(host["ansible_host"], "web.example.test")
             self.assertIn(pins, host["asm_proxy_command"])
-            self.assertEqual(Path(pins).read_text().splitlines(), [
-                "web.example.test ssh-ed25519 fixture", "gate.example.test ssh-ed25519 old"])
+            self.assertEqual(
+                Path(pins).read_text().splitlines(),
+                [
+                    "web.example.test ssh-ed25519 fixture",
+                    "gate.example.test ssh-ed25519 old",
+                ],
+            )
             return 0, "look=created\nallowlist=installed"
 
         def ping(cfg, pb, vf, timeout):
             self.assertIn("web", asm.hosts_of(asm.load_inventory(cfg)))
-            self.assertIn(cfg.known_hosts, yaml.safe_load(Path(vf).read_text())["ansible_ssh_args"])
+            self.assertIn(
+                cfg.known_hosts,
+                yaml.safe_load(Path(vf).read_text())["ansible_ssh_args"],
+            )
             return {"tasks": [{"hosts": {"web": {"status": "ok"}}}]}, "", 0
 
         self.ask.side_effect = approve
@@ -176,9 +208,12 @@ class HostJourneys(unittest.TestCase):
             if destination == self.cfg.known_hosts:
                 raise KeyboardInterrupt()
 
-        with patch.object(asm.os, "replace", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with (
+            patch.object(asm.os, "replace", side_effect=interrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
             self.add()
-        backup, = self.root.glob(".recover-*")
+        (backup,) = self.root.glob(".recover-*")
         self.assertEqual(backup.read_bytes(), original)
         self.assertNotEqual(self.pins.read_bytes(), original)
         self.assertEqual(self.inventory.read_bytes(), self.empty_inventory)
@@ -193,13 +228,20 @@ class HostJourneys(unittest.TestCase):
                 raise PermissionError()
             unlink(path, **kwargs)
 
-        with patch.object(asm.os, "unlink", side_effect=fail), self.assertRaisesRegex(
-                asm.ToolError, "Setup and tests did not run"):
+        with (
+            patch.object(asm.os, "unlink", side_effect=fail),
+            self.assertRaisesRegex(asm.ToolError, "Setup and tests did not run"),
+        ):
             self.add()
-        backup, = self.root.glob(".recover-*")
+        (backup,) = self.root.glob(".recover-*")
         self.assertEqual(backup.read_bytes(), original)
-        self.assertEqual(self.pins.read_text(), "web.example.test ssh-ed25519 fixture\n")
-        self.assertEqual(asm.hosts_of(asm.load_inventory(self.cfg))["web"]["ansible_host"], "web.example.test")
+        self.assertEqual(
+            self.pins.read_text(), "web.example.test ssh-ed25519 fixture\n"
+        )
+        self.assertEqual(
+            asm.hosts_of(asm.load_inventory(self.cfg))["web"]["ansible_host"],
+            "web.example.test",
+        )
         self.ssh.assert_not_called()
         self.play.assert_not_called()
 
@@ -208,17 +250,27 @@ class HostJourneys(unittest.TestCase):
         original = self.pins.read_bytes()
         self.pins.chmod(0o600)
         for failure in ("pins", "inventory", "recovery"):
+
             def fail(source, destination):
-                if destination == self.cfg.inventory or (destination == self.cfg.known_hosts and (
-                        failure == "pins" or failure == "recovery" and Path(source).name.startswith(".recover-"))):
+                if destination == self.cfg.inventory or (
+                    destination == self.cfg.known_hosts
+                    and (
+                        failure == "pins"
+                        or failure == "recovery"
+                        and Path(source).name.startswith(".recover-")
+                    )
+                ):
                     raise OSError("storage failure")
                 replace(source, destination)
 
-            with self.subTest(failure=failure), patch.object(asm.os, "replace", side_effect=fail):
+            with (
+                self.subTest(failure=failure),
+                patch.object(asm.os, "replace", side_effect=fail),
+            ):
                 if failure == "recovery":
                     with self.assertRaisesRegex(asm.ToolError, "Recover original pins"):
                         self.add()
-                    backup, = self.root.glob(".recover-*")
+                    (backup,) = self.root.glob(".recover-*")
                     self.assertEqual(backup.read_bytes(), original)
                     backup.replace(self.pins)
                 else:
@@ -234,12 +286,16 @@ class HostJourneys(unittest.TestCase):
     def test_linux_create_probe_and_replay(self):
         self.assertIn("No hosts yet", self.hosts({}))
         self.banner = "operator\nSUDO-OK"
-        self.ssh.side_effect = [(0, "look=created"), (0, "allowlist=installed"),
-                                (0, "look=existed"), (0, "allowlist=installed")]
+        self.ssh.side_effect = [
+            (0, "look=created"),
+            (0, "allowlist=installed"),
+            (0, "look=existed"),
+            (0, "allowlist=installed"),
+        ]
         probes = []
 
         def ping(cfg, pb, vf, timeout):
-            play, = yaml.safe_load(Path(pb).read_text())
+            (play,) = yaml.safe_load(Path(pb).read_text())
             variables = yaml.safe_load(Path(vf).read_text())
             self.assertEqual(play["hosts"], "web")
             self.assertEqual(play["tasks"], [{"ansible.builtin.ping": None}])
@@ -252,33 +308,54 @@ class HostJourneys(unittest.TestCase):
             self.assertIn("look account: logs in", result)
             self.assertIn("change account: logs in and can sudo", result)
             self.assertIn("look allowlist: installed", result)
-            self.assertEqual(self.contact.call_args_list[-2].args[0][-2], "operator@web.example.test")
+            self.assertEqual(
+                self.contact.call_args_list[-2].args[0][-2], "operator@web.example.test"
+            )
             message = self.ask.call_args.kwargs["chat_message"]
             self.assertIn(self.fingerprint, message)
             self.assertIn("reader", message)
             self.assertIn(asm.LOOK_SUDOERS, message)
-            self.assertEqual(self.pins.read_text(), "web.example.test ssh-ed25519 fixture\n")
-            self.assertEqual(asm.groups_of(asm.load_inventory(self.cfg), "web"), ["fleet", "linux"])
+            self.assertEqual(
+                self.pins.read_text(), "web.example.test ssh-ed25519 fixture\n"
+            )
+            self.assertEqual(
+                asm.groups_of(asm.load_inventory(self.cfg), "web"), ["fleet", "linux"]
+            )
             self.assertEqual(list((self.root / "tmp").iterdir()), [])
             self.banner += "\nLOOK-EXISTS"
-        self.assertEqual(probes, [("{{ asm_look_user }}", False), ("{{ asm_change_user }}", True)] * 2)
+        self.assertEqual(
+            probes,
+            [("{{ asm_look_user }}", False), ("{{ asm_change_user }}", True)] * 2,
+        )
         self.assertEqual(self.ask.call_count, 2)
-        self.assertIn("U=reader; C=operator", self.ssh.call_args_list[0].kwargs["stdin"])
+        self.assertIn(
+            "U=reader; C=operator", self.ssh.call_args_list[0].kwargs["stdin"]
+        )
         self.assertIn("visudo -cqf", self.ssh.call_args.kwargs["stdin"])
         for call in self.ssh.call_args_list:
-            self.assertEqual((call.args[1], call.args[3]), ("operator", "sudo -n /bin/sh -s"))
+            self.assertEqual(
+                (call.args[1], call.args[3]), ("operator", "sudo -n /bin/sh -s")
+            )
             self.assertNotEqual(call.args[2], str(self.pins))
             self.assertFalse(Path(call.args[2]).exists())
 
     def test_partial_enrollment_and_setup_retry(self):
         self.banner = "operator\nSUDO-OK"
         self.ssh.return_value = (1, "error=privileged group")
-        self.assertIn("could not be set up: privileged group", self.add(create_look=True))
+        self.assertIn(
+            "could not be set up: privileged group", self.add(create_look=True)
+        )
         self.assertIn("web.example.test", self.hosts({}))
         self.play.assert_not_called()
         self.assertEqual(self.ssh.call_count, 1)
-        self.play.side_effect = [(None, "unreachable", 4),
-                                 ({"tasks": [{"hosts": {"web": {"status": "failed", "msg": "no sudo"}}}]}, "", 2)]
+        self.play.side_effect = [
+            (None, "unreachable", 4),
+            (
+                {"tasks": [{"hosts": {"web": {"status": "failed", "msg": "no sudo"}}}]},
+                "",
+                2,
+            ),
+        ]
         result = self.hosts(dict(action="test", name="web"))
         self.assertIn("look account: FAILED: unreachable", result)
         self.assertIn("change account: FAILED: no sudo", result)
@@ -288,20 +365,30 @@ class HostJourneys(unittest.TestCase):
         self.assertIn("Not changed", self.hosts(setup))
         self.assertEqual(self.ssh.call_count, 1)
         self.ask.return_value = True, "approved"
-        self.ssh.side_effect = [(1, "invalid syntax"), (0, "allowlist=none"), (0, "allowlist=installed")]
+        self.ssh.side_effect = [
+            (1, "invalid syntax"),
+            (0, "allowlist=none"),
+            (0, "allowlist=installed"),
+        ]
         self.assertIn("FAILED: invalid syntax", self.hosts(setup))
         self.assertIn("not needed", self.hosts(setup))
         self.assertIn("installed", self.hosts(setup))
 
     def test_jump_rename_and_remove_target(self):
         self.ssh.return_value = 0, ""
-        self.assertIn("jump account: logs in", self.add("gate", kind="jump", change_user=""))
+        self.assertIn(
+            "jump account: logs in", self.add("gate", kind="jump", change_user="")
+        )
         self.router.return_value = True, "name: web"
         self.add(kind="routeros", jump="gate", groups=["fleet"], port=2222)
         proxy = asm.hosts_of(asm.load_inventory(self.cfg))["web"]["asm_proxy_command"]
         self.assertIn("reader@gate.example.test", proxy)
         self.assertIn("StrictHostKeyChecking=yes", proxy)
-        contact = next(x for x in self.contact.call_args_list[-2].args[0] if x.startswith("ProxyCommand="))
+        contact = next(
+            x
+            for x in self.contact.call_args_list[-2].args[0]
+            if x.startswith("ProxyCommand=")
+        )
         self.assertNotIn(str(self.pins), contact)
         self.assertIn("reader@gate.example.test", contact)
         self.assertIn("via gate", self.hosts({}))
@@ -346,14 +433,21 @@ class HostJourneys(unittest.TestCase):
 
     def test_invalid_requests_never_contact_target(self):
         cases = [
-            (dict(name="localhost"), "name:"), (dict(address="bad address"), "address:"),
-            (dict(kind="other"), "kind must"), (dict(look_user="root"), "two different accounts"),
-            (dict(groups=["all"]), "groups:"), (dict(jump="unknown"), "jump:"),
+            (dict(name="localhost"), "name:"),
+            (dict(address="bad address"), "address:"),
+            (dict(kind="other"), "kind must"),
+            (dict(look_user="root"), "two different accounts"),
+            (dict(groups=["all"]), "groups:"),
+            (dict(jump="unknown"), "jump:"),
             (dict(kind="windows", create_look=True), "for Linux"),
-            (dict(change_user=""), "account names"), (dict(key_file=str(self.root / "missing")), "not found"),
+            (dict(change_user=""), "account names"),
+            (dict(key_file=str(self.root / "missing")), "not found"),
         ]
         for options, message in cases:
-            with self.subTest(options=options), self.assertRaisesRegex(asm.ToolError, message):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(asm.ToolError, message),
+            ):
                 self.add(**options)
         self.contact.assert_not_called()
         self.ask.assert_not_called()
@@ -366,7 +460,13 @@ class HostJourneys(unittest.TestCase):
             ("fixture", 255, "", {}, "could not log in"),
             ("fixture", 0, "NO-SUDO", dict(create_look=True), "cannot"),
             ("fixture", 0, "SYNOLOGY", {}, "Synology NAS"),
-            ("fixture", 0, "NO-SUDO", dict(change_user="reader"), "two different accounts"),
+            (
+                "fixture",
+                0,
+                "NO-SUDO",
+                dict(change_user="reader"),
+                "two different accounts",
+            ),
             ("fixture", 0, "NO-SUDO", {}, "no valid SSH key fingerprint"),
         ]:
             with self.subTest(reason=reason):
@@ -383,17 +483,54 @@ class HostJourneys(unittest.TestCase):
 
     def test_platform_specific_change_account_checks(self):
         for kind, transport, command, success, failure, expected in [
-            ("windows", self.win, "Administrator", (0, "operator\r\nTrue"), (0, "False"), "as an administrator"),
-            ("openwrt", self.ssh, "test -w", (0, "operator"), (1, "read-only"), "can write /etc/config"),
-            ("synology", self.ssh, "sudo -n true", (0, "operator"), (1, "denied"), "can sudo"),
-            ("macos", self.ssh, "sudo -n true", (0, "operator"), (1, "denied"), "can sudo"),
-            ("routeros", self.router, "/system identity print", (True, "name: edge"), (False, "denied"), "logs in"),
+            (
+                "windows",
+                self.win,
+                "Administrator",
+                (0, "operator\r\nTrue"),
+                (0, "False"),
+                "as an administrator",
+            ),
+            (
+                "openwrt",
+                self.ssh,
+                "test -w",
+                (0, "operator"),
+                (1, "read-only"),
+                "can write /etc/config",
+            ),
+            (
+                "synology",
+                self.ssh,
+                "sudo -n true",
+                (0, "operator"),
+                (1, "denied"),
+                "can sudo",
+            ),
+            (
+                "macos",
+                self.ssh,
+                "sudo -n true",
+                (0, "operator"),
+                (1, "denied"),
+                "can sudo",
+            ),
+            (
+                "routeros",
+                self.router,
+                "/system identity print",
+                (True, "name: edge"),
+                (False, "denied"),
+                "logs in",
+            ),
         ]:
             with self.subTest(kind=kind):
                 look = (True, "name: edge") if kind == "routeros" else (0, "reader")
                 for change in (success, failure):
                     transport.reset_mock()
-                    transport.side_effect = [look, change] + ([(1, "missing")] if kind == "macos" else [])
+                    transport.side_effect = [look, change] + (
+                        [(1, "missing")] if kind == "macos" else []
+                    )
                     if change == success:
                         result = self.add("node-" + kind, kind=kind)
                         self.assertRegex(result, "change account: .*" + expected)
@@ -403,19 +540,33 @@ class HostJourneys(unittest.TestCase):
                         self.assertIn("change account: FAILED: " + failure[1], result)
                     self.assertIn("look account: logs in", result)
                     calls = transport.call_args_list
-                    self.assertEqual([c.args[1] for c in calls[:2]], ["reader", "operator"])
+                    self.assertEqual(
+                        [c.args[1] for c in calls[:2]], ["reader", "operator"]
+                    )
                     self.assertIn(command, calls[1].args[3])
                     if kind == "macos":
                         self.assertIn("python: none (not needed", result)
 
     def test_legacy_inventory_migrates_once_preserving_explicit_identity(self):
-        entry = dict(asm_kind="routeros", ansible_ssh_private_key_file="legacy", asm_change_key="override")
-        asm.save_inventory(self.cfg, {"all": {"hosts": {"edge": entry}, "children": None}})
+        entry = dict(
+            asm_kind="routeros",
+            ansible_ssh_private_key_file="legacy",
+            asm_change_key="override",
+        )
+        asm.save_inventory(
+            self.cfg, {"all": {"hosts": {"edge": entry}, "children": None}}
+        )
         asm.migrate_inventory(self.cfg)
         asm.check_inventory(self.cfg)
-        self.assertEqual(asm.hosts_of(asm.load_inventory(self.cfg))["edge"],
-                         dict(asm_kind="routeros", asm_look_key="legacy", asm_change_key="override",
-                              ansible_ssh_use_tty=False))
+        self.assertEqual(
+            asm.hosts_of(asm.load_inventory(self.cfg))["edge"],
+            dict(
+                asm_kind="routeros",
+                asm_look_key="legacy",
+                asm_change_key="override",
+                ansible_ssh_use_tty=False,
+            ),
+        )
         with patch.object(asm, "save_inventory") as save:
             asm.migrate_inventory(self.cfg)
             save.assert_not_called()
@@ -427,9 +578,12 @@ class HostJourneys(unittest.TestCase):
         for directory in ("group_vars", "host_vars"):
             path = self.inventory.parent / directory / "web.yml"
             path.parent.mkdir()
-            for content, reason in [("ansible_connection: local", "ansible_connection"),
-                                    ("asm_kind: linux", "asm_kind"), ("[invalid", "not readable YAML"),
-                                    ("- scalar", "not a mapping")]:
+            for content, reason in [
+                ("ansible_connection: local", "ansible_connection"),
+                ("asm_kind: linux", "asm_kind"),
+                ("[invalid", "not readable YAML"),
+                ("- scalar", "not a mapping"),
+            ]:
                 with self.subTest(directory=directory, content=content):
                     path.write_text(content)
                     with self.assertRaisesRegex(asm.ToolError, reason):
@@ -461,7 +615,11 @@ class HostJourneys(unittest.TestCase):
             with self.subTest(section=section, key=key):
                 inv = yaml.safe_load(original)
                 root = inv["all"]
-                target = {"all": root, "group": root["children"]["fleet"], "host": root["hosts"]["web"]}
+                target = {
+                    "all": root,
+                    "group": root["children"]["fleet"],
+                    "host": root["hosts"]["web"],
+                }
                 target[section][key] = value
                 asm.save_inventory(self.cfg, inv)
                 with self.assertRaisesRegex(asm.ToolError, reason):

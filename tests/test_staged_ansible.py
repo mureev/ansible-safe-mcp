@@ -19,22 +19,38 @@ class StagedAnsibleTest(unittest.TestCase):
             cfg = SimpleNamespace(inventory=str(path))
             with self.assertRaises(asm.ToolError):
                 asm.load_inventory(cfg)
-            for raw in ("", "false", "[]", "all: [", "all: false", "all: {hosts: false}",
-                        "all: {children: {group: {hosts: []}}}",
-                        "all: {children: {group: {hosts: {web: false}}}}", "all: {hosts: {web: false}}",
-                        "all: {}\nall: {}", "all: {hosts: {web: {}, web: {}}}"):
+            for raw in (
+                "",
+                "false",
+                "[]",
+                "all: [",
+                "all: false",
+                "all: {hosts: false}",
+                "all: {children: {group: {hosts: []}}}",
+                "all: {children: {group: {hosts: {web: false}}}}",
+                "all: {hosts: {web: false}}",
+                "all: {}\nall: {}",
+                "all: {hosts: {web: {}, web: {}}}",
+            ):
                 path.write_text(raw)
                 with self.subTest(raw=raw), self.assertRaises(asm.ToolError):
                     asm.migrate_inventory(cfg)
                 self.assertEqual(path.read_text(), raw)
             path.write_text("all: {hosts: {web: null}, children: null}")
             self.assertEqual(asm.hosts_of(asm.load_inventory(cfg)), {"web": {}})
-            with patch("builtins.open", side_effect=PermissionError), self.assertRaises(asm.ToolError):
+            with (
+                patch("builtins.open", side_effect=PermissionError),
+                self.assertRaises(asm.ToolError),
+            ):
                 asm.load_inventory(cfg)
 
     def test_invalid_inventory_blocks_startup_and_status_survives_later_damage(self):
-        with tempfile.TemporaryDirectory() as temp, patch.dict(
-                os.environ, ASM_PROJECT=temp + "/project", ASM_STATE=temp + "/state"):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(
+                os.environ, ASM_PROJECT=temp + "/project", ASM_STATE=temp + "/state"
+            ),
+        ):
             server = asm.Server()
             path = Path(server.cfg.inventory)
             pending = Path(server.cfg.state, "locks", "pending")
@@ -52,9 +68,15 @@ class StagedAnsibleTest(unittest.TestCase):
             self.assertTrue(status.structured["enrolled"])
             self.assertEqual(status.structured["pendingJobs"], ["abcdef12"])
             with patch.object(server, "t_look") as look:
-                for raw in ('all: {hosts: {web: {asm_jump: [jump]}}}',
-                            'all: {hostz: {web: {}}}', 'all: !!int ""', 'all: !!bool maybe', 'all: !!timestamp invalid',
-                            "all: " + "[" * 1500 + "]" * 1500, "false"):
+                for raw in (
+                    "all: {hosts: {web: {asm_jump: [jump]}}}",
+                    "all: {hostz: {web: {}}}",
+                    'all: !!int ""',
+                    "all: !!bool maybe",
+                    "all: !!timestamp invalid",
+                    "all: " + "[" * 1500 + "]" * 1500,
+                    "false",
+                ):
                     path.write_text(raw)
                     with self.subTest(raw=raw[:32]):
                         status = server.t_status({"hosts": "web"})
@@ -75,9 +97,18 @@ class StagedAnsibleTest(unittest.TestCase):
             with self.assertRaises(asm.ToolError):
                 asm.approve_also(cfg)
             path.unlink()
-            for raw in ("", "false", "[]", "approve_also: false", "approve_also: {}",
-                        "approve_alos: [../foo]", "approve_also: 2020-15-01",
-                        "approve_also: null", "approve_also: []\napprove_also: []", "approve_also: ["):
+            for raw in (
+                "",
+                "false",
+                "[]",
+                "approve_also: false",
+                "approve_also: {}",
+                "approve_alos: [../foo]",
+                "approve_also: 2020-15-01",
+                "approve_also: null",
+                "approve_also: []\napprove_also: []",
+                "approve_also: [",
+            ):
                 path.write_text(raw)
                 with self.subTest(raw=raw), self.assertRaises(asm.ToolError):
                     asm.approve_also(cfg)
@@ -87,8 +118,11 @@ class StagedAnsibleTest(unittest.TestCase):
     def test_inventory_role_and_relative_assets_survive_checkout_edits(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            with patch.dict(os.environ, ASM_PROJECT=str(root / "infra" / "ansible"),
-                            ASM_STATE=str(root / "state")):
+            with patch.dict(
+                os.environ,
+                ASM_PROJECT=str(root / "infra" / "ansible"),
+                ASM_STATE=str(root / "state"),
+            ):
                 cfg = asm.Config()
                 cfg.setup()
             project = Path(cfg.project)
@@ -103,20 +137,25 @@ class StagedAnsibleTest(unittest.TestCase):
             child = project / "oneoffs" / "child.yml"
             child.write_text(
                 "- hosts: fixture\n  gather_facts: false\n  roles: [stagecheck]\n"
-                "  tasks:\n    - import_tasks: tasks/report.yml\n")
+                "  tasks:\n    - import_tasks: tasks/report.yml\n"
+            )
             support = project / "oneoffs" / "tasks"
             support.mkdir()
-            (support / "report.yml").write_text("- ansible.builtin.debug: {msg: captured one-off task}\n")
+            (support / "report.yml").write_text(
+                "- ansible.builtin.debug: {msg: captured one-off task}\n"
+            )
             role = project / "roles" / "stagecheck" / "tasks"
             role.mkdir(parents=True)
             output = root / "result.txt"
             (role / "main.yml").write_text(
                 '- ansible.builtin.copy:\n    src: "{{ playbook_dir }}/../../stacks/message"\n'
-                f'    dest: "{output}"\n')
+                f'    dest: "{output}"\n'
+            )
             inventory = Path(cfg.inventory)
             inventory.write_text(
                 "all:\n  hosts:\n    fixture:\n      ansible_connection: local\n      asm_change_user: fixture\n"
-                f"      ansible_remote_tmp: '{root / 'remote-tmp'}'\n")
+                f"      ansible_remote_tmp: '{root / 'remote-tmp'}'\n"
+            )
 
             staged = asm.stage_project(cfg, path, asm.scratch(cfg, "inputs"))
             staged_play = str(Path(staged.project) / path)
@@ -124,13 +163,17 @@ class StagedAnsibleTest(unittest.TestCase):
             child.write_text("- hosts: other\n")
             inventory.write_text("all: {hosts: {other: {ansible_connection: local}}}\n")
 
-            self.assertEqual(asm.list_targets(staged, staged_play, "fixture"), ["fixture"])
+            self.assertEqual(
+                asm.list_targets(staged, staged_play, "fixture"), ["fixture"]
+            )
             wrapper = root / "wrapper.yml"
             wrapper.write_text(f"- import_playbook: {staged_play}\n")
             extra_vars = root / "vars.yml"
             asm.write_vars(extra_vars, "change")
             for playbook, check_mode in ((staged_play, True), (str(wrapper), False)):
-                doc, err, rc = asm.run_playbook(staged, playbook, str(extra_vars), limit="fixture", check=check_mode)
+                doc, err, rc = asm.run_playbook(
+                    staged, playbook, str(extra_vars), limit="fixture", check=check_mode
+                )
                 self.assertEqual(rc, 0, err or doc)
                 self.assertTrue(doc, err)
                 self.assertEqual(output.exists(), not check_mode)

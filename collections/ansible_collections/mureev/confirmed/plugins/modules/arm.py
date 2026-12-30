@@ -4,7 +4,7 @@
 # MIT License (see LICENSE)
 from __future__ import annotations
 
-DOCUMENTATION = r'''
+DOCUMENTATION = r"""
 module: arm
 short_description: Snapshot what a change will touch and start a revert timer on the host
 description:
@@ -54,9 +54,9 @@ notes:
   - A revert restores files and firewall rules. It can't bring back deleted data outside O(paths), undo calls to
     other systems, or downgrade packages.
 author: Constantine Mureev (@mureev)
-'''
+"""
 
-EXAMPLES = r'''
+EXAMPLES = r"""
 - name: Change sshd under a 10-minute safety net
   hosts: web
   become: true
@@ -73,9 +73,9 @@ EXAMPLES = r'''
         state: reloaded
     - mureev.confirmed.confirm:
         checks: [ssh]
-'''
+"""
 
-RETURN = r'''
+RETURN = r"""
 id:
   description: The change's id.
   type: str
@@ -96,7 +96,7 @@ survives_reboot:
   description: Whether the guard still reverts if the host reboots inside the window.
   type: bool
   returned: success
-'''
+"""
 
 import os
 import shutil
@@ -110,59 +110,76 @@ from ansible_collections.mureev.confirmed.plugins.module_utils import guard
 def main():
     module = AnsibleModule(
         argument_spec=dict(
-            id=dict(type='str'),
-            window=dict(type='raw', default='10m'),
-            paths=dict(type='list', elements='path', default=[]),
-            services=dict(type='list', elements='str', default=[]),
-            firewall=dict(type='bool', default=False),
-            fence=dict(type='bool', default=False),
-            state_dir=dict(type='path', default=guard.DEFAULT_DIR),
+            id=dict(type="str"),
+            window=dict(type="raw", default="10m"),
+            paths=dict(type="list", elements="path", default=[]),
+            services=dict(type="list", elements="str", default=[]),
+            firewall=dict(type="bool", default=False),
+            fence=dict(type="bool", default=False),
+            state_dir=dict(type="path", default=guard.DEFAULT_DIR),
         ),
         supports_check_mode=True,
     )
     p = module.params
     try:
-        secs = guard.parse_window(p['window'])
+        secs = guard.parse_window(p["window"])
     except ValueError as e:
         module.fail_json(msg=str(e))
-    cid = p['id'] or uuid.uuid4().hex[:8]
-    sd = p['state_dir'].rstrip('/')
+    cid = p["id"] or uuid.uuid4().hex[:8]
+    sd = p["state_dir"].rstrip("/")
     paths = []
-    for path in p['paths']:
+    for path in p["paths"]:
         norm = os.path.normpath(path)
-        if not os.path.isabs(norm) or '\n' in norm:
-            module.fail_json(msg='paths must be absolute: %r' % path)
-        if norm == '/' or norm == sd or norm.startswith(sd + '/') or sd.startswith(norm + '/'):
-            module.fail_json(msg='refusing to snapshot %s: it is / or overlaps the guard state %s' % (norm, sd))
+        if not os.path.isabs(norm) or "\n" in norm:
+            module.fail_json(msg="paths must be absolute: %r" % path)
+        if (
+            norm == "/"
+            or norm == sd
+            or norm.startswith(sd + "/")
+            or sd.startswith(norm + "/")
+        ):
+            module.fail_json(
+                msg="refusing to snapshot %s: it is / or overlaps the guard state %s"
+                % (norm, sd)
+            )
         paths.append(norm)
-    for s in p['services']:
-        if not s or '\n' in s or '/' in s:
-            module.fail_json(msg='bad service name: %r' % s)
+    for s in p["services"]:
+        if not s or "\n" in s or "/" in s:
+            module.fail_json(msg="bad service name: %r" % s)
 
     if module.check_mode:
-        module.exit_json(changed=True, id=cid, armed=False, window=secs,
-                         msg='would arm %s for %ds over %d paths' % (cid, secs, len(paths)))
+        module.exit_json(
+            changed=True,
+            id=cid,
+            armed=False,
+            window=secs,
+            msg="would arm %s for %ds over %d paths" % (cid, secs, len(paths)),
+        )
 
     os.makedirs(sd, mode=0o755, exist_ok=True)
-    req = tempfile.mkdtemp(prefix='req.', dir=sd)
+    req = tempfile.mkdtemp(prefix="req.", dir=sd)
     try:
-        with open(os.path.join(req, 'paths'), 'w') as f:
-            f.write(''.join(x + '\n' for x in paths))
-        with open(os.path.join(req, 'services'), 'w') as f:
-            f.write(''.join(x + '\n' for x in p['services']))
-        with open(os.path.join(req, 'firewall'), 'w') as f:
-            f.write('1\n' if p['firewall'] else '0\n')
-        with open(os.path.join(req, 'fence'), 'w') as f:
-            f.write('1\n' if p['fence'] else '0\n')
-        rc, data, out, err = guard.run(module, sd, 'arm', cid, secs, req)
+        with open(os.path.join(req, "paths"), "w") as f:
+            f.write("".join(x + "\n" for x in paths))
+        with open(os.path.join(req, "services"), "w") as f:
+            f.write("".join(x + "\n" for x in p["services"]))
+        with open(os.path.join(req, "firewall"), "w") as f:
+            f.write("1\n" if p["firewall"] else "0\n")
+        with open(os.path.join(req, "fence"), "w") as f:
+            f.write("1\n" if p["fence"] else "0\n")
+        rc, data, out, err = guard.run(module, sd, "arm", cid, secs, req)
     finally:
         shutil.rmtree(req, ignore_errors=True)
-    if rc != 0 or data.get('state') != 'armed':
-        module.fail_json(msg='not armed: %s' % (data.get('error') or err.strip() or out.strip()), id=cid, rc=rc)
-    data['survives_reboot'] = data.get('backend') == 'systemd'
-    data['window'] = secs
+    if rc != 0 or data.get("state") != "armed":
+        module.fail_json(
+            msg="not armed: %s" % (data.get("error") or err.strip() or out.strip()),
+            id=cid,
+            rc=rc,
+        )
+    data["survives_reboot"] = data.get("backend") == "systemd"
+    data["window"] = secs
     module.exit_json(changed=True, armed=True, **data)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

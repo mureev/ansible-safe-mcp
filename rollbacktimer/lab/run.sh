@@ -21,7 +21,10 @@ target() {
 }
 
 target 'set -eu
-  test "$(cat /etc/rollbacktimer-disposable)" = rollbacktimer-lab
+  printf "rollbacktimer-lab\n" | cmp -s - /etc/rollbacktimer-disposable || {
+    echo "wrong guest marker" >&2
+    exit 1
+  }
   test "$(cat /proc/1/comm)" = systemd
   test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
   test -x /usr/bin/python3

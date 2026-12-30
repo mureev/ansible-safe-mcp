@@ -17,6 +17,38 @@ OBSERVER = (
 
 
 class LabResults(unittest.TestCase):
+    def test_guest_marker_must_match_before_setup(self):
+        source = (LAB / "run.sh").read_text()
+        start = source.index("target 'set -eu")
+        preflight = source[start : source.index("ansible_command()", start)]
+        # Keep the actual remote command and quoting, stopping at the next guest check.
+        preflight = preflight.replace("/etc/rollbacktimer-disposable", "marker")
+        boundary = preflight.index('  test "$(cat /proc/1/comm)"')
+        script = (
+            'set -eu\ntarget() { sh -c "$1"; }\n'
+            + preflight[:boundary]
+            + "'\necho setup"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "marker"
+            expected = b"rollbacktimer-lab\n"
+            for data in (
+                None,
+                expected.rstrip(),
+                expected + b"\n",
+                b"rollbacktimer-bad\n",
+                expected,
+            ):
+                with self.subTest(data=data):
+                    if data is not None:
+                        marker.write_bytes(data)
+                    result = subprocess.run(
+                        ["bash", "-c", script], cwd=tmp, capture_output=True, timeout=5
+                    )
+                    valid = data == expected
+                    self.assertEqual(result.returncode == 0, valid)
+                    self.assertEqual(result.stdout, b"setup\n" if valid else b"")
+
     def test_require_the_whole_record_and_restored_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

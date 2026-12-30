@@ -15,7 +15,8 @@ RollbackTimer starts a timer on the Linux host before a change. [If SSH drops](d
 
 ## Run locally
 
-[Download the tested source ZIP](https://github.com/mureev/ansible-safe-mcp/archive/9e4765b892dd233381fdd3b40ec3531eaeb86c3b.zip) and open the extracted directory. The ZIP includes earlier docs. The `v0.5.5` tag lacks this collection and lab.
+Open your checkout or extract the source ZIP for v0.6.0 from [GitHub Releases](https://github.com/mureev/ansible-safe-mcp/releases).
+Run the commands from that directory. Older releases lack this collection and lab.
 
 **MCP** · Expect `id: 1` and the server name and version in `result.serverInfo`. No host required.
 
@@ -35,9 +36,9 @@ RollbackTimer starts a timer on the Linux host before a change. [If SSH drops](d
 
 </details>
 
-**RollbackTimer without MCP** · [Build the collection](collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive) and [adapt the example](collections/ansible_collections/rollbacktimer/guard/README.md#usage).
+**RollbackTimer without MCP** · Install the archive from [GitHub Releases](https://github.com/mureev/ansible-safe-mcp/releases) or [build the collection](collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive). Then [adapt the example](collections/ansible_collections/rollbacktimer/guard/README.md#usage).
 
-**Optional** · [Test recovery after SSH loss and HTTP 404](rollbacktimer/lab/README.md) on a disposable VM with console access. Build only. The lab installs the archive and blocks SSH for its test account.
+**Optional** · [Test recovery after SSH loss and HTTP 404](rollbacktimer/lab/README.md) on a disposable VM with console access. Skip installation. The lab installs the archive and blocks SSH for its test account.
 
 ## Consumers & Dependencies
 

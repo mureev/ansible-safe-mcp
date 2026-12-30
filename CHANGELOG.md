@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-30
+
+- The standalone RollbackTimer collection is available as a 0.1.0 archive.
+  The source ZIP includes the disposable Linux lab.
+  Failed confirmation now reports the scheduled attempt when recovery is deferred.
+  Verify the resulting state and service independently.
 
 - RollbackTimer uses `rollbacktimer.guard` in standalone playbooks and Ansible
   Safe MCP. Update collection references in existing playbooks before upgrading.

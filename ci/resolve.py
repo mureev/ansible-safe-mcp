@@ -63,7 +63,7 @@ def inputs(installer, workflow):
         selector = "python-version: ${{ startsWith(matrix.core, '2.22.') && '3.13' || '3.12' }}"
         if selector not in workflow.split("  collection:", 1)[1]:
             raise ValueError("review collection Python versions")
-        if commands[1] != "- run: " + prefix + "ansible-core==${{ matrix.core }}":
+        if commands[1] != prefix + "ansible-core==${{ matrix.core }}":
             raise ValueError("review collection install")
         for version in versions(matrices[1], "core", range(17, 23)):
             runs["collection-" + version] = ["ansible-core==" + version]

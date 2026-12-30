@@ -42,7 +42,8 @@ class ResolutionTest(unittest.TestCase):
       - uses: actions/setup-python@fixture
         with:
           python-version: ${{ startsWith(matrix.core, '2.22.') && '3.13' || '3.12' }}
-      - run: python -m pip install --only-binary=:all: ansible-core==${{ matrix.core }}
+      - run: >-
+          python -m pip install --only-binary=:all: ansible-core==${{ matrix.core }}
 """
         )
         old = resolve.inputs(script, basic)

@@ -14,14 +14,15 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import call, patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "collections"))
 from ansible_collections.rollbacktimer.guard.plugins.action.confirm import (
     ActionModule,
     ActionBase,
 )
-from ansible_collections.rollbacktimer.guard.plugins.module_utils import observer
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import guard, observer
+from ansible_collections.rollbacktimer.guard.plugins.modules import confirm, revert
 
 
 class Observation(unittest.TestCase):
@@ -255,67 +256,110 @@ class Observation(unittest.TestCase):
         self.assertEqual(result["id"], "job")
         self.assertFalse(result["changed"])
 
-    def test_wrong_device_receipt_cannot_inherit_requested_id(self):
-        for receipt in (
-            {},
-            dict(id="other"),
-            dict(id="job", reverted=True),
-            dict(id="job", confirmed=False),
-            dict(id="job", unreachable=True),
-            dict(id="job", skipped=True),
+    def observed_change(self, decision, receipt):
+        action = ActionModule.__new__(ActionModule)
+        action._task = SimpleNamespace(
+            args=dict(id="job", require_observer=True, state_dir="/fixture"),
+            check_mode=False,
+        )
+        action._connection = Mock()
+        action._module = Mock(
+            side_effect=[dict(state="armed", id="job"), dict(ping="pong"), receipt]
+        )
+        variables = dict(inventory_hostname="web")
+        with (
+            patch.object(ActionBase, "run", return_value={}),
+            patch.dict(
+                os.environ, ASM_OBSERVATION=json.dumps([self.endpoint, self.scope])
+            ),
+            patch.object(observer, "request", return_value=decision) as request,
         ):
-            action = ActionModule.__new__(ActionModule)
-            action._task = SimpleNamespace(
-                args=dict(id="job", require_observer=True), check_mode=False
-            )
-            action._connection = Mock()
-            action._module = Mock(
-                side_effect=[
-                    dict(state="armed", id="job"),
-                    dict(ping="pong"),
-                    dict(state="confirmed", changed=True, **receipt),
-                ]
-            )
-            with (
-                patch.object(ActionBase, "run", return_value={}),
-                patch.dict(
-                    os.environ, ASM_OBSERVATION=json.dumps([self.endpoint, self.scope])
+            result = action.run(task_vars=variables)
+        request.assert_called_once_with(self.endpoint, self.scope, "verify")
+        args = dict(id="job", state_dir="/fixture")
+        if not decision:
+            args["why"] = "check failed: independent observer"
+        operation = "confirm" if decision else "revert"
+        self.assertEqual(
+            action._module.call_args_list,
+            [
+                call(
+                    "rollbacktimer.guard.status",
+                    dict(state_dir="/fixture"),
+                    variables,
                 ),
-                patch.object(observer, "request", return_value=True),
-            ):
-                result = action.run(task_vars=dict(inventory_hostname="web"))
-            self.assertTrue(result.get("failed"), "accepted wrong receipt")
-            self.assertFalse(result["confirmed"])
+                call("ansible.builtin.ping", {}, variables),
+                call("rollbacktimer.guard." + operation, args, variables),
+            ],
+        )
+        return result
+
+    def test_wrong_device_receipt_cannot_inherit_requested_id(self):
+        self.check_receipts(
+            True, confirm, "confirmed", "reverted", "accepted wrong receipt"
+        )
 
     def test_denial_needs_an_exact_revert_receipt(self):
-        for receipt in (
-            {},
-            dict(id="other"),
-            dict(id="job", failed=True),
-            dict(id="job", unreachable=True),
-            dict(id="job", confirmed=True),
-            dict(id="job", reverted=False),
+        self.check_receipts(
+            False, revert, "reverted", "confirmed", "accepted wrong revert"
+        )
+
+    def check_receipts(self, decision, plugin, state, opposite, message):
+        reason = "check failed: independent observer"
+        last = f"{state} 2030-01-01T00:00:00Z job"
+        if not decision:
+            last += f" ({reason})"
+        data = dict(id="job", state=state, last=last)
+        module = Mock(
+            check_mode=False,
+            params=dict(id="job", state_dir="/fixture", why=reason),
+        )
+        with (
+            patch.object(plugin, "AnsibleModule", return_value=module),
+            patch.object(guard, "run", return_value=(0, data, "", "")),
         ):
-            action = ActionModule.__new__(ActionModule)
-            action._task = SimpleNamespace(
-                args=dict(id="job", require_observer=True), check_mode=False
-            )
-            action._connection = Mock()
-            action._module = Mock(
-                side_effect=[
-                    dict(state="armed", id="job"),
-                    dict(ping="pong"),
-                    dict(state="reverted", changed=True, **receipt),
-                ]
-            )
-            with (
-                patch.object(ActionBase, "run", return_value={}),
-                patch.dict(os.environ, {}, clear=True),
-            ):
-                result = action.run(task_vars=dict(inventory_hostname="web"))
-            self.assertFalse(result["reverted"], "accepted wrong revert")
-            self.assertEqual(result["state"], "unknown")
-            self.assertIn("could not be verified", result["msg"])
+            plugin.main()
+        module.exit_json.assert_called_once_with(changed=True, **data)
+        receipt = module.exit_json.call_args.kwargs
+        for valid in (receipt, dict(state=state, changed=True, id="job")):
+            with self.subTest(valid=valid):
+                result = self.observed_change(decision, valid)
+                self.assertEqual(result["state"], state)
+                self.assertIs(result[state], True)
+                self.assertEqual(result["id"], "job")
+        for bad in (
+            {k: v for k, v in receipt.items() if k != "changed"},
+            {k: v for k, v in receipt.items() if k != "id"},
+            receipt | {"id": "other"},
+            receipt | {"changed": 1},
+            receipt | {"failed": True},
+            receipt | {"unreachable": True},
+            receipt | {"skipped": True},
+            receipt | {state: False},
+            receipt | {opposite: True},
+            receipt | {"last": last + " extra"},
+            receipt
+            | {
+                "last": last.replace(reason, "other")
+                if not decision
+                else last.replace("job", "other")
+            },
+        ):
+            result = self.observed_change(decision, bad)
+            self.assertEqual(result["state"], "unknown", message)
+            self.assertTrue(result["failed"])
+            self.assertFalse(result["confirmed"])
+            if not decision:
+                self.assertFalse(result["reverted"])
+                self.assertIn("could not be verified", result["msg"])
+
+    def test_restore_failure_reports_snapshot_retained(self):
+        result = self.observed_change(
+            False, dict(state="revert-failed", id="job", failed=True)
+        )
+        self.assertEqual(result["state"], "revert-failed")
+        self.assertFalse(result["reverted"])
+        self.assertIn("snapshot retained", result["msg"])
 
     def test_device_confirmation_boundary(self):
         for decision, change, outcome in (

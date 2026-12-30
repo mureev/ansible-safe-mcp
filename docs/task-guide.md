@@ -24,6 +24,11 @@ If plays read files outside that folder (`{{ playbook_dir }}/../../stacks`), nam
 approve_also: [../stacks]
 ```
 
+The optional `ansible-safe.yml` must be a mapping. Its only supported key is `approve_also`.
+Use `approve_also: []` for no extra paths. The managed inventory needs a single `all` group.
+Unreadable files, duplicate keys and empty documents stop processing. Fix invalid inventory
+before startup. A running server can still report job status if inventory becomes unreadable.
+
 ## How a change runs
 
 For an ordinary apply, a separate plan is optional. [Observer mode](observer.md) requires a reviewed plan

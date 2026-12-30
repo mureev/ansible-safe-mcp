@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import os
 import re
+import select
+import signal
+import sys
+import tempfile
 import subprocess
 import threading
 import time
@@ -158,7 +162,7 @@ class SafeModeSession:
         return t[t.rfind('\n') + 1:]
 
     def _wait(self, test, timeout, what):
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         with self.cond:
             start = len(self.buf)
             while True:
@@ -167,7 +171,7 @@ class SafeModeSession:
                     return v
                 if self.exited:
                     raise ConsoleError('the console session ended (exit %s): %s' % (self.exit_code, self.tail()))
-                left = end - time.time()
+                left = end - time.monotonic()
                 if left <= 0:
                     raise ConsoleError('timed out after %ds waiting for %s; console said: %s' % (timeout, what,
                                                                                                self.tail()))
@@ -219,29 +223,34 @@ class SafeModeSession:
             self.kill()
             raise
 
-    def probe(self):
+    def probe(self, timeout=10):
         """Still in Safe Mode? (It leaves by itself past 100 actions, without undoing anything.)"""
-        if self.exited:
-            return False
-        self._send('\r')
-        last = self._wait(lambda fresh, l: l if PROMPT.search(l) and fresh else None, 10, 'the prompt')
-        return PROMPT.search(last).group(1) == '<SAFE>'
+        with self.cond:
+            if self.exited:
+                return False
+            self._send('\r')
+            last = self._wait(lambda fresh, l: l if PROMPT.search(fresh) else None, timeout, 'the prompt')
+            return PROMPT.search(last).group(1) == '<SAFE>'
 
-    def commit(self):
-        """Keep: Ctrl+X leaves Safe Mode; /quit logs out and keeps changes even if Ctrl+X was missed."""
-        if self.exited or self.state != 'safe':
-            raise ConsoleError('the Safe Mode session is %s; nothing to confirm' % self.state)
-        self._send('\x18')
-        released = True
-        try:
-            self._wait(lambda fresh, l: (PROMPT.search(l) and PROMPT.search(l).group(1) == '>') and l, 15,
-                       'Safe Mode to be released')
-        except ConsoleError:
-            released = False
-        self.state = 'committed'
+    def commit(self, expires):
+        """Never send /quit while release is uncertain: it can keep changes on its own."""
+        with self.cond:
+            if self.exited or self.state != 'safe' or time.monotonic() >= expires:
+                raise ConsoleError('Safe Mode no longer available for confirmation')
+            self._send('\x18')
+            try:
+                self._wait(lambda fresh, last: (m := PROMPT.search(fresh)) and m.group(1) == '>',
+                           min(15, expires - time.monotonic()), 'Safe Mode to be released')
+            except ConsoleError:
+                self.state = 'unverified'
+            else:
+                self.state = 'committed'
+        if self.state != 'committed':
+            self.kill()
+            return False
         self._send('/quit\r')
         self._settle(10)
-        return released
+        return True
 
     def revert(self):
         """Undo: Ctrl+D logs out and undoes; if that doesn't end the session, cutting it does the same."""
@@ -256,8 +265,8 @@ class SafeModeSession:
         return self
 
     def _settle(self, secs):
-        end = time.time() + secs
-        while not self.exited and time.time() < end:
+        end = time.monotonic() + secs
+        while not self.exited and time.monotonic() < end:
             time.sleep(0.2)
         if not self.exited:
             self.kill()
@@ -277,3 +286,78 @@ class SafeModeSession:
                     self.proc.kill()
                 except OSError:
                     pass
+
+
+def check_kind(command):
+    """Return a known check or the expected number of ping replies."""
+    command = command.strip()
+    if command in ('ssh', 'ping'):
+        return 'login'
+    if re.fullmatch(r':put[ \t]+[^;\r\n]+', command):
+        return 'boolean'
+    if not re.fullmatch(r'/?(?:tool[ /]+)?ping(?:[ \t]+[\w.:=%/-]+)+', command):
+        return None
+    counts = [word for word in command.split() if word.startswith('count=')]
+    if len(counts) == 1 and re.fullmatch(r'count=[1-9][0-9]{0,8}', counts[0]):
+        return int(counts[0][6:])
+    return None
+
+
+def check_passed(command, output):
+    kind = check_kind(command)
+    if kind == 'boolean':
+        return output.strip() == 'true'
+    if not isinstance(kind, int):
+        return False
+    output = re.sub(r'\r?\n[ \t]+(?=(?:min|avg|max)-rtt=)', ' ', output)
+    summaries = [line.strip() for line in output.splitlines() if 'sent=' in line]
+    if not summaries or output.strip().splitlines()[-1].strip() != summaries[-1]:
+        return False
+    for line in summaries:
+        match = re.fullmatch(r'sent=(\d+)\s+received=(\d+)\s+packet-loss=0%'
+                             r'(?:\s+min-rtt=[\w.:-]+)?(?:\s+avg-rtt=[\w.:-]+)?(?:\s+max-rtt=[\w.:-]+)?', line)
+        if not match or not 0 < int(match[1]) == int(match[2]) <= kind:
+            return False
+    return int(match[1]) == kind
+
+
+# Keep a session leader until the controller signals the entire group. Only the
+# supervisor inherits the status descriptor. The playbook cannot keep it open.
+_WRITER = """
+import os, subprocess, sys, time
+status = subprocess.call(sys.argv[2:])
+os.write(int(sys.argv[1]), str(status).encode())
+time.sleep(10)  # Keep the group addressable, even on macOS. Bound orphan lifetime.
+"""
+
+
+def run_writer(cmd, *, cwd, env, expires):
+    """Stop the local writer group before undo. Remote work may already have started."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as receipt, os.fdopen(writer, 'wb') as channel:
+            if time.monotonic() >= expires:
+                raise subprocess.TimeoutExpired(cmd, 0)
+            proc = subprocess.Popen([sys.executable, '-I', '-S', '-c', _WRITER, str(writer), *cmd],
+                                    cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    start_new_session=True, pass_fds=(writer,))
+            channel.close()
+            try:
+                remaining = max(0, expires - time.monotonic())
+                if not select.select([receipt], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(cmd, remaining)
+                status = os.read(reader, 16)
+            finally:
+                # The leader remains ours, even if a zombie, until the first wait.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError as exc:
+                    proc.kill()
+                    raise ConsoleError('writer group termination uncertain') from exc
+                finally:
+                    proc.wait(timeout=1)
+        if not status or time.monotonic() >= expires:
+            raise ConsoleError('writer receipt missing or late')
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(cmd, int(status), out.read().decode(), err.read().decode())

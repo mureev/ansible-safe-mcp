@@ -6,8 +6,10 @@
    Resolve active timers and uncertain results before replacing any implementation.
 2. Keep the prior reviewed source and protect the existing project and state directories.
    Follow [installation](../AGENTS.md#install) from the selected version. Reconnect each client.
-3. On macOS check installed files with `bash install.sh --check`. Check the handshake,
-   run `approval_probe` with a deliberate decline, then verify a known read on an authorized fixture.
+3. On macOS check installed files with `bash install.sh --check`. Check the handshake.
+   For chat approvals, run `approval_probe` and deliberately decline. Clients without MCP forms
+   may report `unsupported`. Test other approval channels separately with a deliberate rejection
+   on an isolated fixture. Verify a known read on that fixture.
    A successful handshake only checks the local server.
 4. If the upgrade fails, stop new dispatch. Compare the old and new state and guard formats
    before reinstalling the previous compatible version. Never clear a pending record to
@@ -38,6 +40,35 @@ is established. A completed worker can still report an unresolved host.
   identity, coverage or status is uncertain.
 - **Confirmed.** Compare expected and actual output through the intended client, including one
   operation that should fail. If the service is broken, treat it as an incident even if SSH works.
+
+## Platform recovery
+
+**RouterOS.** During apply, `ssh` and its alias `ping` check a fresh login. To test connectivity,
+use an explicit command such as `/ping example.org count=3`. All three replies must arrive.
+A `:put` expression must return only `true`. Review nested commands before approving either
+form. Both run with change privileges. Other command formats are rejected before approval.
+These rules apply to the apply tool, separate from saved diagnostic scripts.
+
+If the writer times out, the controller attempts to stop the local process group. Detached
+processes and previously submitted remote work may continue. After undo, verify the live routes
+and application from a separate client even if the configuration export matches.
+
+**Windows.** A scheduled timeout attempts recovery and retains the snapshot. Another arm is
+blocked. In local administrator PowerShell require both `state=reverting` and
+`last=retry-required <time> <job-id>`. The last event alone may be stale. Compare the first field
+of the reverting marker with both the original job ID and the last event. Stop any remaining writers and check for intervening edits before repeating recovery.
+A repeat can overwrite those edits. For a matching `retry-required` record substitute the exact ID.
+
+```powershell
+$guard = "$env:ProgramData\asm-guard\guard.ps1"
+& $guard -Action status
+Get-Content -LiteralPath "$env:ProgramData\asm-guard\reverting"
+# Only after the checks above
+& $guard -Action revert -Id '<job-id>'
+```
+
+Expect `state=reverted` and the matching ID. Verify files, registry values and client behavior.
+For ambiguous state or a missing snapshot preserve evidence and escalate to the host owner.
 
 ## Evidence and backups
 

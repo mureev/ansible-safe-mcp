@@ -80,3 +80,33 @@ jobs:
       - run: >-
           python -m pip install --only-binary=:all: ansible-core==${{ matrix.core }}
       - run: bash ci/collection.sh
+
+  security:
+    name: Compare security findings
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Scan both revisions with the same policy and database
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then BASE=$(git rev-parse HEAD^); fi
+          export BASE
+          policy=$(mktemp -d)
+          trap 'rm -rf "$policy"' EXIT
+          if git cat-file -e "$BASE:ci/check.sh"; then
+            git archive "$BASE" ci .gitleaks.toml trivy.yaml .semgrep.yml | tar -x -C "$policy"
+          else
+            # Initial reviewed policy applies to both sides of the bootstrap change.
+            git archive HEAD ci .gitleaks.toml trivy.yaml .semgrep.yml | tar -x -C "$policy"
+          fi
+          bash "$policy/ci/check.sh" | tee -a "$GITHUB_STEP_SUMMARY"

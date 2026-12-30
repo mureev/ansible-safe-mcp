@@ -2075,8 +2075,10 @@ else:
             playbook="test.yml",
         )
         self.server._load_job.return_value = job
-        entry = dict(status="changed", state="reverted", id="other")
-        doc = {"tasks": [{"hosts": {"web": entry}}]}
+        entry = dict(status="changed", changed=True, state="reverted", id="other")
+        doc = {
+            "tasks": [{"action": "mureev.confirmed.revert", "hosts": {"web": entry}}]
+        }
         with patch.object(asm, "run_playbook", return_value=(doc, "", 0)) as run:
             self.server.cfg.observer_socket = "/example/observer"
             for mode in ("configured", "second-client", "record"):

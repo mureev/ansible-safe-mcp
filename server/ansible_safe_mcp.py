@@ -841,6 +841,54 @@ def parse_json_output(out):
     return None
 
 
+def revert_receipts(doc, hosts, job_id, rc):
+    """The recovery play has one task. Validate its entire scope before saving any result."""
+    uncertain = {
+        h: {"state": "unverified", "msg": "unverified revert receipt"} for h in hosts
+    }
+    tasks = doc.get("tasks") if isinstance(doc, dict) else None
+    if not isinstance(tasks, list) or len(tasks) != 1:
+        return uncertain
+    task = tasks[0]
+    if (
+        not isinstance(task, dict)
+        or task.get("duplicate_host")
+        or task.get("action") != "mureev.confirmed.revert"
+    ):
+        return uncertain
+    entries = task.get("hosts")
+    if not isinstance(entries, dict) or set(entries) != set(hosts):
+        return uncertain
+    for host, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        state = entry.get("state")
+        if state == "revert-failed" and entry.get("id") == job_id:
+            uncertain[host] = {"state": state}
+        elif rc == 0 and entry.get("status") in ("ok", "changed"):
+            if state == "idle" and entry.get("id", job_id) == job_id:
+                uncertain[host] = {"state": state}
+            elif (
+                state == "reverted"
+                and entry.get("id") == job_id
+                and entry.get("status") == "changed"
+                and entry.get("changed") is True
+            ):
+                # Older guards may omit the note. Never persist free-form host text.
+                if "last" in entry and not (
+                    isinstance(entry["last"], str)
+                    and re.fullmatch(
+                        r"reverted [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z "
+                        + re.escape(job_id)
+                        + r" \(reverted on request\) ?",
+                        entry["last"],
+                    )
+                ):
+                    continue
+                uncertain[host] = {"state": state}
+    return uncertain
+
+
 def observed_change(doc, job_id, host):
     """Only a successful armed change with actual target work can reach a fresh verifier."""
     tasks = (doc or {}).get("tasks", [])
@@ -7118,23 +7166,14 @@ class Server:
             except (ToolError, OSError) as exc:
                 _diagnose("audit recovery", exc)
                 warning = self.audit_warning + "\n"
-            if doc is None:
+            if action == "revert":
+                entries = revert_receipts(doc, hosts, job_id, rc)
+            elif doc is None:
                 raise ToolError(err[-1500:])
+            else:
+                entries = (doc.get("tasks") or [{}])[-1].get("hosts") or {}
             out, action_outcomes = [], {}
-            for h, e in ((doc.get("tasks") or [{}])[-1].get("hosts") or {}).items():
-                if (
-                    action == "revert"
-                    and job.get("observer_plan")
-                    and e.get("state") == "reverted"
-                    and (
-                        rc != 0
-                        or e.get("status") not in ("ok", "changed")
-                        or e.get("id") != job_id
-                    )
-                ):
-                    action_outcomes[h] = "unverified"
-                    out.append("%s: unverified revert receipt" % h)
-                    continue
+            for h, e in entries.items():
                 out.append(
                     "%s: %s"
                     % (

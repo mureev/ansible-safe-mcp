@@ -22,7 +22,7 @@ MIN_WINDOW = 5
 MAX_WINDOW = 24 * 3600
 
 GUARD_SH = r"""#!/bin/sh
-# ansible-confirmed guard (mureev.confirmed collection). Commit-confirmed for Linux hosts:
+# ansible-confirmed guard (rollbacktimer.guard collection). Commit-confirmed for Linux hosts:
 #   guard.sh arm ID SECONDS REQDIR   snapshot what REQDIR lists, start a revert timer ON THIS HOST
 #   guard.sh confirm [ID]            keep the change: stop the timer, drop the snapshot
 #   guard.sh revert WHY [ID]         put the snapshot back now (the timer runs: revert timeout)

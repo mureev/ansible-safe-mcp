@@ -234,6 +234,7 @@ class ConfirmationTests(CollectionTests):
                 "command",
                 "confirm",
             ],
+            "reset before probes",
         )
         _, service, port, url, command = self.probes
         self.assertIn("is-active --quiet web", service["_raw_params"])
@@ -247,8 +248,9 @@ class ConfirmationTests(CollectionTests):
 
     def test_preview_and_wrong_job_never_reset_or_confirm(self):
         self.assertTrue(self.run_action(check=True)["skipped"])
+        self.reply("error=wrong job", rc=3)
         self.assertTrue(self.run_action(id="older")["failed"])
-        self.assertEqual(self.events, ["status"])
+        self.assertEqual(self.events, ["status"], "wrong job touched device")
         self.command.assert_not_called()
 
     def test_replay_needs_matching_confirmed_receipt(self):

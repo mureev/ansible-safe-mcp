@@ -61,3 +61,22 @@ jobs:
             --entrypoint pwsh \
             mcr.microsoft.com/powershell@sha256:62300a213a9293916333df2b014cd3a8f22fb0b0b65f2bb446aaf436bcf8c868 \
             -NoLogo -NoProfile -NonInteractive -File /tmp/fixture.ps1
+
+  collection:
+    name: Collection on Ansible ${{ matrix.core }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        core: ["2.17.14", "2.18.20", "2.19.15", "2.20.12", "2.21.7", "2.22.1"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ startsWith(matrix.core, '2.22.') && '3.13' || '3.12' }}
+      - run: >-
+          python -m pip install --only-binary=:all: ansible-core==${{ matrix.core }}
+      - run: bash ci/collection.sh

@@ -40,6 +40,7 @@ class Observation(unittest.TestCase):
         )
 
     def test_round_trip(self):
+        invalid = ("replay", "extra", "deny", "other-plan", "other-attempt")
         replies = []
         requests = []
         with socket.socket(socket.AF_UNIX) as listener:
@@ -50,10 +51,7 @@ class Observation(unittest.TestCase):
             def serve():
                 for variant in (
                     "pass",
-                    "replay",
-                    "extra",
-                    "deny",
-                    "other-plan",
+                    *invalid,
                     "pass",
                     "replay",
                     "pass",
@@ -74,10 +72,13 @@ class Observation(unittest.TestCase):
                         replies.append(
                             b"PASS " + hashlib.sha256(body).hexdigest().encode() + b"\n"
                         )
-                        if variant == "other-plan":
-                            wrong = body.replace(
-                                b'"planJobId":"attempt"', b'"planJobId":"earlier"'
-                            )
+                        if variant in ("other-plan", "other-attempt"):
+                            if variant == "other-plan":
+                                wrong = body.replace(b'"plan":"r"', b'"plan":"s"')
+                            else:
+                                wrong = body.replace(
+                                    b'"planJobId":"attempt"', b'"planJobId":"earlier"'
+                                )
                             peer.sendall(
                                 b"PASS "
                                 + hashlib.sha256(wrong).hexdigest().encode()
@@ -97,8 +98,9 @@ class Observation(unittest.TestCase):
             worker = threading.Thread(target=serve)
             worker.start()
             self.assertTrue(observer.request(self.endpoint, self.scope, "prepare"))
-            for _ in range(4):
-                self.assertFalse(observer.request(self.endpoint, self.scope, "verify"))
+            refused = [
+                observer.request(self.endpoint, self.scope, "verify") for _ in invalid
+            ]
             self.assertTrue(observer.request(self.endpoint, self.scope, "verify"))
             self.assertFalse(observer.request(self.endpoint, self.scope, "settle"))
             self.assertTrue(observer.request(self.endpoint, self.scope, "settle"))
@@ -107,8 +109,10 @@ class Observation(unittest.TestCase):
             )
             worker.join(3)
             self.assertFalse(worker.is_alive())
-            self.assertEqual(len({r["nonce"] for r in requests}), 9)
-            self.assertEqual(requests[7]["phase"], "settle")
+            for variant, accepted in zip(invalid, refused, strict=True):
+                self.assertFalse(accepted, f"accepted {variant}")
+            self.assertEqual(len({r["nonce"] for r in requests}), 10)
+            self.assertEqual(requests[8]["phase"], "settle")
             for request in requests:
                 self.assertEqual(
                     set(request["scope"]),
@@ -210,10 +214,11 @@ class Observation(unittest.TestCase):
                             if keep
                             else "mureev.confirmed.revert",
                         ],
+                        "observer decision ignored",
                     )
                     self.assertEqual(result["confirmed"], keep)
                     if not keep:
-                        self.assertTrue(result["failed"])
+                        self.assertTrue(result.get("failed"))
                         self.assertTrue(result["reverted"])
                     self.assertEqual(consume(), (200, candidate if keep else snapshot))
             finally:
@@ -230,7 +235,7 @@ class Observation(unittest.TestCase):
         )
         with patch.object(ActionBase, "run", return_value={}):
             result = action.run(task_vars=dict(inventory_hostname="web"))
-        self.assertTrue(result["failed"])
+        self.assertTrue(result.get("failed"), "accepted prior confirmation")
         self.assertFalse(result["confirmed"])
 
     def test_wrong_device_receipt_cannot_inherit_requested_id(self):
@@ -262,7 +267,7 @@ class Observation(unittest.TestCase):
                 patch.object(observer, "request", return_value=True),
             ):
                 result = action.run(task_vars=dict(inventory_hostname="web"))
-            self.assertTrue(result["failed"])
+            self.assertTrue(result.get("failed"), "accepted wrong receipt")
             self.assertFalse(result["confirmed"])
 
     def test_denial_needs_an_exact_revert_receipt(self):
@@ -291,15 +296,19 @@ class Observation(unittest.TestCase):
                 patch.dict(os.environ, {}, clear=True),
             ):
                 result = action.run(task_vars=dict(inventory_hostname="web"))
-            self.assertFalse(result["reverted"])
+            self.assertFalse(result["reverted"], "accepted wrong revert")
             self.assertIn("could not be verified", result["msg"])
 
     def test_device_confirmation_boundary(self):
-        for decision, host, outcome in (
-            (True, "web", "confirm"),
-            (False, "web", "revert"),
-            (True, "other", "revert"),
-            (None, "web", "revert"),
+        for decision, change, outcome in (
+            (True, {}, "confirm"),
+            (False, {}, "revert"),
+            (True, {"host": "other"}, "revert"),
+            (True, {"host": ""}, "revert"),
+            (True, {"job": "other"}, "revert"),
+            (True, {"job": ""}, "revert"),
+            (True, {"plan": ""}, "revert"),
+            (None, {}, "revert"),
         ):
             action = ActionModule.__new__(ActionModule)
             action._task = SimpleNamespace(
@@ -319,19 +328,23 @@ class Observation(unittest.TestCase):
             env = (
                 {}
                 if decision is None
-                else {"ASM_OBSERVATION": json.dumps([self.endpoint, self.scope])}
+                else {
+                    "ASM_OBSERVATION": json.dumps([self.endpoint, self.scope | change])
+                }
             )
             with (
                 patch.object(ActionBase, "run", return_value={}),
                 patch.dict(os.environ, env, clear=True),
                 patch.object(observer, "request", return_value=decision) as request,
             ):
-                result = action.run(task_vars=dict(inventory_hostname=host))
+                result = action.run(task_vars=dict(inventory_hostname="web"))
             self.assertEqual(
-                action._module.call_args.args[0], "mureev.confirmed." + outcome
+                action._module.call_args.args[0],
+                "mureev.confirmed." + outcome,
+                f"invalid scope {change}",
             )
             self.assertEqual(result["confirmed"], outcome == "confirm")
-            if decision is not None and host == "web":
+            if decision is not None and not change:
                 request.assert_called_once_with(self.endpoint, self.scope, "verify")
             else:
                 request.assert_not_called()

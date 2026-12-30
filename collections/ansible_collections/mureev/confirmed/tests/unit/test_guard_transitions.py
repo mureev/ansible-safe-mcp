@@ -67,6 +67,7 @@ unschedule() {
 }
 timer_alive() { echo yes; }
 stop_writers() {
+  if [ -f "$D/confirming" ]; then : > "$D/stopped-for-confirm"; fi
   if [ -n "${AFTER_STOP:-}" ]; then echo "$AFTER_STOP" > "$D/clock"; fi
   if [ "${INTERRUPT_BEFORE_COMMIT:-}" = yes ]; then exit 99; fi
   [ "${WRITER_STOP_FAILED:-}" != yes ]
@@ -442,6 +443,10 @@ schedule() {"""
         self.assertIn("was already reverted after the deadline", result.stdout)
         self.assertFalse(target.exists())
 
+        self.assertFalse(
+            (self.state / "stopped-for-confirm").exists(), "expired before stop"
+        )
+
     def test_deadline_before_timer_dispatch(self):
         for backend in ("detached", "systemd", "launchd"):
             for action, start, end in [
@@ -466,7 +471,9 @@ schedule() {"""
                         *args, AFTER_STOP=str(end), AFTER_CANCEL=str(end)
                     )
                     self.assertEqual(
-                        result.returncode, 6, result.stdout + result.stderr
+                        result.returncode,
+                        6,
+                        f"expired {job}",
                     )
                     self.assertIn("state=reverted", result.stdout)
                     self.assertIn(
@@ -487,7 +494,11 @@ schedule() {"""
             result = self.run_guard(
                 "confirm", backend, AFTER_STOP="99", AFTER_CANCEL="101"
             )
-            self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+            self.assertEqual(
+                result.returncode,
+                6,
+                "expired after cancel",
+            )
             self.assertFalse(target.exists())
 
     def test_extension_cannot_recreate_a_claimed_marker(self):

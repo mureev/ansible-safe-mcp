@@ -86,6 +86,31 @@ class ScanTest(unittest.TestCase):
                 {"Results": [{"Target": "requirements.txt", "Packages": []}]}, expected
             )
 
+    def test_patch_bumps_keep_existing_findings(self):
+        def scan(version):
+            target = "collection-" + version
+            result = {
+                "Target": target + "/requirements.txt",
+                "Packages": [
+                    {"Name": "ansible-core", "Version": version},
+                    {"Name": "Jinja2", "Version": "3.1.6"},
+                    {"Name": "PyYAML", "Version": "6.0.3"},
+                ],
+                "Vulnerabilities": [
+                    {
+                        "Severity": "HIGH",
+                        "VulnerabilityID": "fixture",
+                        "PkgName": "Jinja2",
+                    }
+                ],
+            }
+            return compare.inventory(
+                {"Results": [result]}, {target: ["ansible-core==" + version]}
+            )[0]
+
+        self.assertEqual(scan("2.22.1"), scan("2.22.2"))
+        self.assertNotEqual(scan("2.21.1"), scan("2.22.1"))
+
     def test_history_match(self):
         self.assertEqual(
             compare.secrets([{"RuleID": "fixture", "File": "gone"}])[0].total(), 1

@@ -32,7 +32,9 @@ def inventory(report, expected):
         for finding in result.get("Vulnerabilities", []):
             if finding["Severity"] in ("HIGH", "CRITICAL"):
                 findings[
-                    target,
+                    target.rsplit(".", 1)[0]
+                    if target.startswith("collection-")
+                    else target,
                     finding["PkgName"],
                     finding["VulnerabilityID"],
                     finding["Severity"],

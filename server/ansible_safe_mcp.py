@@ -500,6 +500,18 @@ def groups_of(inv, name):
     return sorted(g for g, v in (inv['all'].get('children') or {}).items() if name in ((v or {}).get('hosts') or {}))
 
 
+def check_jump_update(cfg, inv, name, entry=None):
+    """Keep routes valid across removes and re-enrollment, including while approval was pending."""
+    hosts = hosts_of(inv)
+    dependents = sorted(h for h, v in hosts.items() if v.get('asm_jump') == name)
+    for dependent in dependents:
+        target = hosts[dependent]
+        if not entry or entry.get('asm_kind') != 'jump' or target.get('asm_proxy_command') != routeros.proxy_command(
+                entry, cfg.known_hosts, str(target.get('ansible_host', ''))):
+            raise ToolError('cannot remove or replace jump host %s while used by %s; move those hosts first' %
+                            (name, ', '.join(dependents)))
+
+
 # ------------------------------------------------------------------------------------------------ running ansible
 
 def ssh_args(cfg, *, fresh):
@@ -2267,6 +2279,7 @@ class Server:
                 inv = load_inventory(self.cfg)
                 if name not in inv['all']['hosts']:
                     raise ToolError('no host %s' % name)
+                check_jump_update(self.cfg, inv, name)
                 inv['all']['hosts'].pop(name)
                 for g in inv['all']['children'].values():
                     ((g or {}).get('hosts') or {}).pop(name, None)
@@ -2341,7 +2354,7 @@ class Server:
         key_file = a.get('key_file') or ''
         look_key = a.get('look_key') or key_file
         change_key = a.get('change_key') or key_file
-        groups = a.get('groups') or []
+        groups = a.get('groups', [])
         create_look = bool(a.get('create_look'))
         if create_look and kind != 'linux':
             raise ToolError('create_look is for Linux hosts')
@@ -2372,8 +2385,26 @@ class Server:
                 raise ToolError('%s not found: %s' % (label, kf))
         look_key = os.path.expanduser(look_key) if look_key else ''
         change_key = os.path.expanduser(change_key) if change_key else ''
-        if not all(isinstance(g, str) and NAME_RE.match(g) and g not in KINDS + ('all',) for g in groups):
+        if not isinstance(groups, list) or not all(
+                isinstance(g, str) and NAME_RE.match(g) and g not in KINDS + ('all',) for g in groups):
             raise ToolError('groups: names of letters, digits, . _ -')
+        if jump == name:
+            raise ToolError('a host cannot use itself as a jump host')
+        entry = {'ansible_host': address, 'ansible_port': port, 'asm_kind': kind, 'asm_look_user': look_u,
+                 'asm_change_user': change_u}
+        if look_key:
+            entry['asm_look_key'] = look_key
+        if change_key:
+            entry['asm_change_key'] = change_key
+        if jump:
+            entry['asm_jump'] = jump
+            entry['asm_proxy_command'] = proxy
+            entry['ansible_ssh_common_args'] = '-o ProxyCommand=%s' % shlex.quote(proxy)
+        if kind == 'routeros':
+            entry['ansible_network_os'] = 'community.routeros.routeros'
+            entry['ansible_ssh_use_tty'] = False
+        check_jump_update(self.cfg, inv, name, entry)
+        prior_groups = groups_of(inv, name)
         with state_lock(os.path.join(self.cfg.state, 'inventory')):
             prior_pins, _ = split_host_pins(self.cfg, address, port)
             jump_pins = route_pins(self.cfg, jump_host)
@@ -2463,6 +2494,8 @@ class Server:
         title = 'Add %s to ansible-safe-mcp?' % name
         details = ('Add host %s\n\n%s port %d%s\nkind: %s\nlook account: %s\nchange account: %s' % (
             name, address, port, (' via ' + jump) if jump else '', kind, look_u, change_u))
+        if 'groups' in a:
+            details += '\nReplace extra groups with: ' + (', '.join(groups) or '(none)')
         text = details + '\n\nHost key:\n' + fp + warn + allow
         message = None
         if getattr(self.cfg, 'ask_in_chat', None) is not None:
@@ -2482,30 +2515,23 @@ class Server:
             shutil.rmtree(d, ignore_errors=True)
             raise
         shutil.rmtree(d, ignore_errors=True)
-        entry = {'ansible_host': address, 'ansible_port': port, 'asm_kind': kind, 'asm_look_user': look_u,
-                 'asm_change_user': change_u}
-        if look_key:
-            entry['asm_look_key'] = look_key
-        if change_key:
-            entry['asm_change_key'] = change_key
-        if jump:
-            entry['asm_jump'] = jump
-            entry['asm_proxy_command'] = proxy
-            entry['ansible_ssh_common_args'] = '-o ProxyCommand=%s' % shlex.quote(proxy)
-        if kind == 'routeros':
-            entry['ansible_network_os'] = 'community.routeros.routeros'
-            entry['ansible_ssh_use_tty'] = False
         # re-read under the lock: another add may have finished while this one waited for the user
         with state_lock(os.path.join(self.cfg.state, 'inventory')):
             inv = load_inventory(self.cfg)
-            current = hosts_of(inv)
-            if current.get(name) != hs.get(name) or current.get(jump) != jump_host:
-                raise ToolError('host or jump changed during approval')
+            if hosts_of(inv).get(name) != hs.get(name) or groups_of(inv, name) != prior_groups:
+                raise ToolError('host %s changed during approval; review the inventory and retry' % name)
+            check_jump_update(self.cfg, inv, name, entry)
+            if jump and hosts_of(inv).get(jump) != jump_host:
+                raise ToolError('jump %s changed during approval; retry adding %s' % (jump, name))
             pins, kept = split_host_pins(self.cfg, address, port)
             if pins != prior_pins or route_pins(self.cfg, jump_host) != jump_pins:
                 raise ToolError('pins changed during approval')
             inv['all']['hosts'][name] = entry
-            for g in [kind] + list(groups):
+            for g in groups_of(inv, name):
+                keep = g == kind if g in KINDS else 'groups' not in a or g in groups
+                if not keep:
+                    inv['all']['children'][g]['hosts'].pop(name)
+            for g in [kind] + groups:
                 grp = inv['all']['children'].setdefault(g, {}) or {}
                 grp.setdefault('hosts', {})
                 if grp['hosts'] is None:
@@ -5058,7 +5084,8 @@ TOOLS = [
          'change_key': S('add: key for the change account, if not key_file'),
          'jump': S('add: name of a host added with kind="jump" (a bastion, or the server a reverse tunnel ends on) '
                    'to reach this host through'),
-         'groups': A('add: extra inventory groups, e.g. ["home"]. The kind is always a group too'),
+         'groups': A('add: replace extra groups, e.g. ["home"]. Omit to keep them or pass [] to clear them. '
+                     'The kind is always a group too'),
          'create_look': {'type': 'boolean', 'description': 'add, Linux: log in as the change account first and create '
                          'the look account if missing (no password, no sudo, no groups, the change account\'s keys). '
                          'Default false'}},

@@ -28,8 +28,9 @@ check('the same UUID gets the same pseudonym in any case', s.count('[UUID:') == 
       len(set(x.split(']')[0] for x in s.split('[UUID:')[1:])) == 1, s)
 pem = '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\nBBBB\n-----END OPENSSH PRIVATE KEY-----'
 check('private keys hidden', 'AAAA' not in redact.sanitize('linux', pem), redact.sanitize('linux', pem))
-wg = 'PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk='
-check('WireGuard keys become tokens', 'yAnz5TF' not in redact.sanitize('linux', wg), redact.sanitize('linux', wg))
+wg_value = 'A' * 43 + '='
+wg = 'PrivateKey = ' + wg_value
+check('WireGuard keys become tokens', wg_value not in redact.sanitize('linux', wg), redact.sanitize('linux', wg))
 check('hex digests stay readable', 'a' * 40 in redact.sanitize('linux', 'sha ' + 'a' * 40))
 ros = '/system scheduler add name=b on-event="/tool fetch url=\\"https://x/?p=secret\\"" interval=1d\n'
 r = redact.sanitize('routeros', '# 2026-11-14 by RouterOS 7.16\n# software id = ABCD-1234\n' + ros)

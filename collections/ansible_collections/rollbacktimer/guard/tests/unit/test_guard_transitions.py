@@ -105,6 +105,7 @@ schedule() {"""
                 capture_output=True,
                 text=True,
                 timeout=5,
+                check=False,
             )
             self.assertEqual(result.returncode, code, result.stderr)
             args = result.stdout.splitlines()
@@ -182,7 +183,7 @@ schedule() {"""
         )
         if background:
             return subprocess.Popen(command, **options)
-        return subprocess.run(command, timeout=10, **options)
+        return subprocess.run(command, timeout=10, check=False, **options)
 
     def request(self, name):
         directory = self.state / ("req." + name)
@@ -340,6 +341,7 @@ schedule() {"""
             capture_output=True,
             text=True,
             timeout=5,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["revert", "timeout", "previous"])

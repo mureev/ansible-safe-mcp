@@ -172,8 +172,9 @@ def main():
         try:
             shutil.rmtree(req)
         except FileNotFoundError:
-            # The guard consumes the staged request when it takes the snapshot.
-            pass
+            module.debug(
+                "Guard already consumed the staged request (FileNotFoundError)"
+            )
         except OSError as exc:
             module.warn("Guard request cleanup failed (%s)" % type(exc).__name__)
     if rc != 0 or data.get("state") != "armed":

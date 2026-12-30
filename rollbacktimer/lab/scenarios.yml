@@ -1,0 +1,140 @@
+- name: Exercise the archived collection on the disposable guest
+  hosts: rollbacktimer-lab
+  gather_facts: false
+  become: true
+  vars:
+    fixture: /var/tmp/rollbacktimer-fixture
+    url: http://127.0.0.1:18880/health
+  tasks:
+    - name: Confirm a healthy change
+      tags: keep
+      block:
+        - name: Arm the timer
+          rollbacktimer.guard.arm:
+            id: labkeep
+            window: 20s
+            paths: ["{{ fixture }}/value"]
+        - name: Refuse a second change while this one is armed
+          rollbacktimer.guard.arm:
+            id: labduplicate
+            window: 10m
+          register: duplicate_arm
+          ignore_errors: true
+        - name: Keep the original timer slot
+          rollbacktimer.guard.status:
+          register: original_arm
+        - name: Require the exact duplicate-arm refusal
+          ansible.builtin.assert:
+            that:
+              - duplicate_arm is failed
+              - "'another change is armed' in duplicate_arm.msg"
+              - original_arm.state == 'armed'
+              - original_arm.id == 'labkeep'
+        - name: Write the new value
+          ansible.builtin.copy:
+            dest: "{{ fixture }}/value"
+            content: "kept\n"
+            mode: "0644"
+        - name: Check health and confirm
+          rollbacktimer.guard.confirm:
+            id: labkeep
+            checks: [ssh, "url:{{ url }}"]
+          register: kept
+        - name: Require the confirmation for this change
+          ansible.builtin.assert:
+            that:
+              - kept.confirmed
+              - kept.id == 'labkeep'
+
+    - name: Arm and stage a change before disabling fresh SSH
+      tags: lock
+      block:
+        - name: Snapshot the value and SSH configuration
+          rollbacktimer.guard.arm:
+            id: lablock
+            window: 35s
+            paths:
+              - "{{ fixture }}/value"
+              - /etc/ssh/sshd_config.d/91-rollbacktimer-lab.conf
+            services: [ssh]
+          register: armed
+        - name: Require a timer on this Ubuntu guest
+          ansible.builtin.assert:
+            that:
+              - armed.id == 'lablock'
+              - armed.backend == 'systemd'
+        - name: Write the value that must disappear after timeout
+          ansible.builtin.copy:
+            dest: "{{ fixture }}/value"
+            content: "locked\n"
+            mode: "0644"
+
+    - name: Require refusal and immediate restoration
+      tags: refusal
+      vars:
+        job: "lab{{ scenario }}"
+        observer_required: "{{ scenario == 'observer' }}"
+        failed_probe: "{{ 'independent observer' if observer_required else 'probe 2' }}"
+        expected_history: '^reverted [^ ]+ {{ job }} [(]check failed: {{ failed_probe }}[)] *$'
+      block:
+        - name: Verify the fixture is healthy before mutation
+          ansible.builtin.uri:
+            url: "{{ url }}"
+            status_code: 200
+        - name: Arm with the fixture paths
+          rollbacktimer.guard.arm:
+            id: "{{ job }}"
+            window: 40s
+            paths: ["{{ fixture }}/value", "{{ fixture }}/health"]
+        - name: Write the value that the refusal must restore
+          ansible.builtin.copy:
+            dest: "{{ fixture }}/value"
+            content: "unverified\n"
+            mode: "0644"
+        - name: Make the endpoint return 404
+          ansible.builtin.file:
+            path: "{{ fixture }}/health"
+            state: absent
+          when: not observer_required
+        - name: Verify the expected HTTP status while Ansible remains connected
+          ansible.builtin.uri:
+            url: "{{ url }}"
+            status_code: "{{ 200 if observer_required else 404 }}"
+        - name: Attempt confirmation
+          rollbacktimer.guard.confirm:
+            id: "{{ job }}"
+            checks: [ssh, "url:{{ url }}"]
+            require_observer: "{{ observer_required }}"
+          register: refusal
+          ignore_errors: true
+        - name: Require a refusal for the expected check and change
+          ansible.builtin.assert:
+            that:
+              - refusal is failed
+              - refusal.confirmed is false
+              - refusal.reverted is true
+              - refusal.id == job
+              - refusal.checks[0].ok is true
+              - refusal.checks[1].ok == observer_required
+              - refusal.checks[-1].check == failed_probe
+              - refusal.checks[-1].ok is false
+        - name: Read the guard's last outcome
+          rollbacktimer.guard.status:
+          register: after_refusal
+        - name: Read the restored value
+          ansible.builtin.slurp:
+            src: "{{ fixture }}/value"
+          register: restored
+        - name: Require the exact history and restored contents
+          ansible.builtin.assert:
+            that:
+              - after_refusal.state == 'idle'
+              - after_refusal.last is match(expected_history)
+              - restored.content | b64decode == 'kept\n'
+        - name: Require restored health and content
+          ansible.builtin.uri:
+            url: "{{ url }}"
+            status_code: 200
+            return_content: true
+          register: restored_health
+          failed_when: restored_health.status != 200 or restored_health.content != 'healthy\n'

@@ -263,6 +263,7 @@ MCP elicitation needs its own adapter: see [clients/](clients/README.md). DeepSe
 
 ## Tests
 
+- [RollbackTimer SSH lab](rollbacktimer/lab/README.md): the installed standalone collection on a disposable Ubuntu VM.
 - `tests/test_redact.py`: the output masking, including hostile input that must stay fast.
 - `tests/test_dsh_approver.py`: the DeepSeek Harness bridge command against a stand-in socket (approve, decline,
   missing bridge, malformed input, the log's permissions). No hosts, no Ansible.

@@ -8,7 +8,7 @@ DOCUMENTATION = r"""
 module: revert
 short_description: Undo an armed change now
 description:
-  - Restores the snapshot taken by M(mureev.confirmed.arm), restarts its services and stops the timer.
+  - Restores the snapshot taken by M(rollbacktimer.guard.arm), restarts its services and stops the timer.
   - On systemd, reissuing this action can resume an interrupted restore.
 version_added: 0.1.0
 options:
@@ -27,7 +27,7 @@ author: Constantine Mureev (@mureev)
 """
 
 EXAMPLES = r"""
-- mureev.confirmed.revert:
+- rollbacktimer.guard.revert:
     why: the app's health check failed
 """
 
@@ -41,7 +41,7 @@ state:
 import re
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible_collections.mureev.confirmed.plugins.module_utils import guard
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import guard
 
 
 def main():

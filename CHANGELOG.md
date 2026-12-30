@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- RollbackTimer uses `rollbacktimer.guard` in standalone playbooks and Ansible
+  Safe MCP. Update collection references in existing playbooks before upgrading.
+  The target's stored snapshots, timer names and change IDs remain valid.
+
 - OpenWrt keeps the snapshot and blocks new changes if configuration reload fails during
   rollback. Finish any pending guard before upgrading. An administrator must inspect
   the guard status and preserve the recovery files in /tmp/asm-guard before reboot.

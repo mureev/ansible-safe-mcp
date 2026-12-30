@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-COLLECTION = Path("collections/ansible_collections/mureev/confirmed")
+COLLECTION = Path("collections/ansible_collections/rollbacktimer/guard")
 UNIT = COLLECTION / "tests/unit"
 ACTION = COLLECTION / "plugins/action/confirm.py"
 GUARD = COLLECTION / "plugins/module_utils/guard.py"

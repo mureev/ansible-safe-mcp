@@ -4,7 +4,7 @@
 """ansible-safe-mcp: run Ansible from Claude. Every change undoes itself unless it's confirmed.
 
 A local stdio MCP server. Reads use the configured look account; changes run once their playbook version is
-approved, under the mureev.confirmed safety net: a revert timer on the host, cancelled only after a fresh
+approved, under the rollbacktimer.guard safety net: a revert timer on the host, cancelled only after a fresh
 connection proves the host still works.
 
 Needs Python 3.10+ with ansible-core 2.17+ (and PyYAML, which ansible-core brings) in the same environment.
@@ -57,7 +57,7 @@ import routeros  # noqa: E402
 import windows  # noqa: E402
 
 sys.path.insert(0, os.path.join(ROOT, "collections"))
-from ansible_collections.mureev.confirmed.plugins.module_utils import observer  # noqa: E402
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import observer  # noqa: E402
 
 sys.path.pop(0)
 
@@ -137,8 +137,8 @@ def collection_guard_sh(cfg):
     path = os.path.join(
         cfg.collections,
         "ansible_collections",
-        "mureev",
-        "confirmed",
+        "rollbacktimer",
+        "guard",
         "plugins",
         "module_utils",
         "guard.py",
@@ -899,7 +899,7 @@ def revert_receipts(doc, hosts, job_id, rc, *, reason="reverted on request"):
     uncertain = {
         h: {"state": "unverified", "msg": "unverified revert receipt"} for h in hosts
     }
-    entries = single_guard_task(doc, hosts, "mureev.confirmed.revert")
+    entries = single_guard_task(doc, hosts, "rollbacktimer.guard.revert")
     for host, entry in entries.items():
         if not isinstance(entry, dict):
             continue
@@ -961,7 +961,7 @@ def confirmation_outcome(entry, job_id, rc, plan):
 def observed_change(doc, job_id, host):
     """Only a successful armed change with actual target work can reach a fresh verifier."""
     tasks = (doc or {}).get("tasks", [])
-    if len(tasks) < 2 or tasks[0]["action"] != "mureev.confirmed.arm":
+    if len(tasks) < 2 or tasks[0]["action"] != "rollbacktimer.guard.arm":
         return False
     arm = tasks[0]["hosts"].get(host, {})
     if (
@@ -975,7 +975,7 @@ def observed_change(doc, job_id, host):
         return False
     work = False
     for task in tasks[1:]:
-        if task["action"].startswith("mureev.confirmed.") or set(task["hosts"]) - {
+        if task["action"].startswith("rollbacktimer.guard.") or set(task["hosts"]) - {
             host
         }:
             return False
@@ -4396,7 +4396,7 @@ class Server:
             ]
             if read == "guard":
                 body += [
-                    "    - mureev.confirmed.status:",
+                    "    - rollbacktimer.guard.status:",
                     '      when: asm_kind | default("linux") == "linux"',
                 ]
             for kind, c in tasks:
@@ -5626,7 +5626,7 @@ class Server:
                 "  become: true",
                 "  tags: [always]",
                 "  tasks:",
-                "    - mureev.confirmed.arm:",
+                "    - rollbacktimer.guard.arm:",
                 "        id: %s" % json.dumps(job_id),
                 "        window: %d" % window,
                 '        paths: "{{ asm_snapshot[inventory_hostname].paths }}"',
@@ -5655,7 +5655,7 @@ class Server:
                 "  vars:",
                 "    ansible_ssh_args: %s" % json.dumps(ssh_args(self.cfg, fresh=True)),
                 "  tasks:",
-                "    - mureev.confirmed.confirm:",
+                "    - rollbacktimer.guard.confirm:",
                 "        id: %s" % json.dumps(job_id),
                 "        checks: %s" % yaml_val(checks),
                 "        require_observer: true" if observation else "",
@@ -6722,7 +6722,7 @@ class Server:
             tasks = [
                 task
                 for task in observed_tasks
-                if not task["action"].endswith("confirmed.confirm")
+                if task["action"] != "rollbacktimer.guard.confirm"
             ]
             if not job.get("observer_plan"):
                 raise ToolError(
@@ -6732,7 +6732,7 @@ class Server:
                 receipts = (doc or {}).get("tasks", [])
                 if (
                     len(receipts) == 1
-                    and receipts[0]["action"] == "mureev.confirmed.confirm"
+                    and receipts[0]["action"] == "rollbacktimer.guard.confirm"
                     and set(receipts[0]["hosts"]) == set(job["targets"])
                 ):
                     tasks.extend(receipts)
@@ -6745,7 +6745,7 @@ class Server:
             for h, e in task.get("hosts", {}).items():
                 r = results.setdefault(h, {"outcome": "unknown", "changed": 0})
                 act = task["action"]
-                if act.endswith("confirmed.arm"):
+                if act == "rollbacktimer.guard.arm":
                     if e.get("status") in ("changed", "ok"):
                         r["outcome"] = "armed"
                         r["deadline"] = e.get("deadline_iso")
@@ -6756,8 +6756,8 @@ class Server:
                             else "not-armed"
                         )
                         r["detail"] = e.get("msg")
-                elif act.endswith("confirmed.confirm"):
-                    if act != "mureev.confirmed.confirm" or task.get("duplicate_host"):
+                elif act == "rollbacktimer.guard.confirm":
+                    if task.get("duplicate_host"):
                         r.update(
                             outcome="unverified",
                             detail="ambiguous confirmation receipt",
@@ -6794,7 +6794,7 @@ class Server:
                 with open(pb, "w") as f:
                     f.write(
                         "- hosts: %s\n  gather_facts: false\n  become: true\n  tasks:\n"
-                        '    - mureev.confirmed.revert:\n        id: %s\n        why: "apply failed"\n'
+                        '    - rollbacktimer.guard.revert:\n        id: %s\n        why: "apply failed"\n'
                         % (json.dumps(":".join(failed_mid)), json.dumps(job_id))
                     )
                 vf = os.path.join(d, "vars.yml")
@@ -6822,7 +6822,7 @@ class Server:
                 with open(pb, "w") as f:
                     f.write(
                         "- hosts: %s\n  gather_facts: false\n  become: true\n  vars:\n"
-                        "    ansible_ssh_args: %s\n  tasks:\n    - mureev.confirmed.status:\n"
+                        "    ansible_ssh_args: %s\n  tasks:\n    - rollbacktimer.guard.status:\n"
                         % (
                             json.dumps(":".join(remaining)),
                             json.dumps(ssh_args(self.cfg, fresh=True)),
@@ -6832,7 +6832,7 @@ class Server:
                 host_report, _, status_rc = run_playbook(self.cfg, pb, vf, timeout=35)
                 if status_rc == 0:
                     entries = single_guard_task(
-                        host_report, remaining, "mureev.confirmed.status"
+                        host_report, remaining, "rollbacktimer.guard.status"
                     )
                     for host, entry in entries.items():
                         outcome = guard_status_outcome(
@@ -7160,12 +7160,12 @@ class Server:
                 except ValueError as e:
                     raise ToolError(str(e))
                 task = (
-                    "    - mureev.confirmed.extend:\n        window: %d\n        id: %s\n"
+                    "    - rollbacktimer.guard.extend:\n        window: %d\n        id: %s\n"
                     % (secs, json.dumps(job_id))
                 )
             else:
                 task = (
-                    '    - mureev.confirmed.revert:\n        id: %s\n        why: "reverted on request"\n'
+                    '    - rollbacktimer.guard.revert:\n        id: %s\n        why: "reverted on request"\n'
                     % json.dumps(job_id)
                 )
             if "results" in job:

@@ -17,7 +17,7 @@ cat > "$tmp/local.yml" <<'YAML'
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
   tasks:
     - name: Read the disposable marker through the collection loader
-      mureev.confirmed.status:
+      rollbacktimer.guard.status:
         state_dir: "{{ playbook_dir }}/state"
       register: observed
     - ansible.builtin.assert:
@@ -25,7 +25,7 @@ cat > "$tmp/local.yml" <<'YAML'
           - observed.state == 'armed'
           - observed.id == 'fixture'
     - name: Reject a different job before any command runs
-      mureev.confirmed.confirm:
+      rollbacktimer.guard.confirm:
         state_dir: "{{ playbook_dir }}/state"
         id: other
       register: refused
@@ -38,3 +38,20 @@ YAML
 ansible-playbook -i localhost, "$tmp/local.yml"
 test "$(cat "$tmp/state/armed")" = 'fixture 2000000000'
 python ci/collection.py
+
+# Test the installed archive away from the checkout and without other collections.
+source_root=$PWD
+export ANSIBLE_COLLECTIONS_SCAN_SYS_PATH=false
+export ANSIBLE_COLLECTIONS_PATH="$tmp/installed"
+mkdir "$tmp/dist"
+ansible-galaxy collection build \
+  "$source_root/collections/ansible_collections/rollbacktimer/guard" --output-path "$tmp/dist"
+archives=("$tmp"/dist/rollbacktimer-guard-*.tar.gz)
+test "${#archives[@]}" -eq 1
+ansible-galaxy collection install "${archives[0]}" -p "$ANSIBLE_COLLECTIONS_PATH"
+cd "$tmp"
+for module in arm confirm extend revert status; do
+  ansible-doc "rollbacktimer.guard.$module" >/dev/null
+done
+ansible-playbook -i localhost, local.yml
+test "$(cat "$tmp/state/armed")" = 'fixture 2000000000'

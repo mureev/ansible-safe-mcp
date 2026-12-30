@@ -27,7 +27,7 @@ author: Constantine Mureev (@mureev)
 """
 
 EXAMPLES = r"""
-- mureev.confirmed.extend:
+- rollbacktimer.guard.extend:
     id: rollout-17
     window: 20m
 """
@@ -40,7 +40,7 @@ deadline_iso:
 """
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible_collections.mureev.confirmed.plugins.module_utils import guard
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import guard
 
 
 def main():

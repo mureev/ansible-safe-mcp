@@ -8,7 +8,7 @@ DOCUMENTATION = r"""
 module: confirm
 short_description: Keep an armed change, after proving the host still works over a fresh connection
 description:
-  - Ends the safety window opened by M(mureev.confirmed.arm). First it drops the connection Ansible is holding open
+  - Ends the safety window opened by M(rollbacktimer.guard.arm). First it drops the connection Ansible is holding open
     and opens a new one, because an old connection can survive a change (a firewall rule, sshd config) that blocks
     every new one. Then it runs O(checks). Only if all of that works does it stop the timer and keep the change.
   - If the host can't be reached over the new connection, the task fails and the host reverts at its deadline.
@@ -44,7 +44,7 @@ author: Constantine Mureev (@mureev)
 """
 
 EXAMPLES = r"""
-- mureev.confirmed.confirm:
+- rollbacktimer.guard.confirm:
     checks: [ssh, service:nginx, url:http://127.0.0.1/health]
 """
 
@@ -64,7 +64,7 @@ checks:
 """
 
 from ansible.module_utils.basic import AnsibleModule
-from ansible_collections.mureev.confirmed.plugins.module_utils import guard
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import guard
 
 
 def main():

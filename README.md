@@ -10,7 +10,6 @@ last_reviewed: 2026-12-30
 
 ![Status](https://img.shields.io/badge/status-0.4%20preview-d29922)
 ![Ansible](https://img.shields.io/badge/ansible--core-2.17%2B-EE0000)
-[![Galaxy](https://img.shields.io/badge/galaxy-mureev.confirmed-EE0000?logo=ansible&logoColor=white)](https://galaxy.ansible.com/ui/repo/published/mureev/confirmed/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 <img src="docs/hero.svg" width="760" alt="On the host's clock: arm at 21:04, apply, SSH lost at 21:05, deadline at 21:14. With block/rescue the undo waits on the controller and the host is still changed at the deadline. With ansible-safe-mcp the undo was armed on the host for a 10-minute window, and the host is restored at the deadline.">
@@ -26,6 +25,13 @@ https://github.com/mureev/ansible-safe-mcp
 
 ---
 
+## Choose a product
+
+| Product | Use it for | Start here |
+|---|---|---|
+| RollbackTimer | Manually run ordinary Ansible playbooks with a host-local Linux rollback timer. | [Install the collection](collections/ansible_collections/rollbacktimer/guard/README.md) |
+| Ansible Safe MCP | Review and approve Ansible plans and changes from an MCP client. | [Install the server](AGENTS.md#install) |
+
 ## Purpose
 
 Use a local MCP client to inspect hosts and submit reviewed changes. If a change breaks access,
@@ -35,7 +41,7 @@ A healthy management connection alone cannot establish that an application works
 ## Consumers & Dependencies
 
 The [clients](clients/README.md) start a Python server over standard input and output.
-The server uses Ansible, SSH and the [collection](collections/ansible_collections/mureev/confirmed/README.md).
+The server uses Ansible, SSH and the [collection](collections/ansible_collections/rollbacktimer/guard/README.md).
 The project holds inventory and playbooks. Local state holds approvals, pinned hosts, jobs and backups.
 Keep both directories private. See [installation and configuration](AGENTS.md#install),
 [tool contracts](AGENTS.md#tools) and [approval responses](docs/chat-approval.md).
@@ -107,9 +113,6 @@ You run a few servers, routers or PCs over SSH and want Claude to do the chores:
 filled up. It works on **Linux, Windows, macOS, MikroTik RouterOS and OpenWrt**, directly or through a jump host,
 from the Claude desktop app (chat or Cowork) or OpenAI Codex on a Mac. If you have Ansible Automation Platform, Red Hat's own MCP server fits better
 ([the other options](AGENTS.md#why-not-the-standard-options)).
-
-The timers also work without Claude: [`mureev.confirmed`](https://galaxy.ansible.com/ui/repo/published/mureev/confirmed/)
-is a plain Ansible collection on Galaxy.
 
 ## For agents
 

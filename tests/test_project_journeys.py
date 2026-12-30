@@ -406,21 +406,21 @@ class PlanAndHands(Project):
         def launch(cmd, **kwargs):
             wrapper = Path(cmd[1]).read_text()
             self.assertLess(
-                wrapper.index("confirmed.arm"), wrapper.index("import_playbook")
+                wrapper.index("guard.arm"), wrapper.index("import_playbook")
             )
             self.assertLess(
-                wrapper.index("import_playbook"), wrapper.index("confirmed.confirm")
+                wrapper.index("import_playbook"), wrapper.index("guard.confirm")
             )
             self.assertIn("service:site", wrapper)
             self.assertIn("/tmp/site", Path(cmd[3][1:]).read_text())
             events = [
                 dict(
-                    action="mureev.confirmed.arm",
+                    action="rollbacktimer.guard.arm",
                     hosts=dict(web=dict(status="changed")),
                 ),
                 task("shell", dict(web=dict(status="changed"))),
                 dict(
-                    action="mureev.confirmed.confirm",
+                    action="rollbacktimer.guard.confirm",
                     hosts=dict(
                         web=dict(
                             status="changed",
@@ -429,7 +429,7 @@ class PlanAndHands(Project):
                             state="confirmed",
                             id=yaml.load(wrapper, Loader=yaml.BaseLoader)[-1]["tasks"][
                                 0
-                            ]["mureev.confirmed.confirm"]["id"],
+                            ]["rollbacktimer.guard.confirm"]["id"],
                         )
                     ),
                 ),

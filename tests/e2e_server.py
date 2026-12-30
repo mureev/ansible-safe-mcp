@@ -532,7 +532,7 @@ check(
     "== macbox" in t
     and "state=" in mac_part
     and "UNREACHABLE" not in mac_part
-    and "mureev.confirmed" not in mac_part,
+    and "rollbacktimer.guard" not in mac_part,
     t,
 )
 

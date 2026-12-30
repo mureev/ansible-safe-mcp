@@ -189,9 +189,12 @@ backup_cfg() {
 }
 
 matches_install_copy() {
-  cmp -s "$HERE/LICENSE" "$APP/LICENSE" &&
+  test ! -e "$APP/collections/ansible_collections/mureev/confirmed" &&
+    cmp -s "$HERE/LICENSE" "$APP/LICENSE" &&
     diff -rq -x '__pycache__' "$HERE/server" "$APP/server" >/dev/null 2>&1 &&
-    diff -rq -x '__pycache__' -x tests "$HERE/collections" "$APP/collections" >/dev/null 2>&1
+    diff -rq -x '__pycache__' -x tests \
+      "$HERE/collections/ansible_collections/rollbacktimer/guard" \
+      "$APP/collections/ansible_collections/rollbacktimer/guard" >/dev/null 2>&1
 }
 
 if [ "$MODE" = check ]; then
@@ -274,9 +277,12 @@ stage=$(mktemp -d "$DEST/.app-stage.XXXXXXXX")
 new_app="$DEST/.app-new.${stage##*.}"
 trap 'chmod -R u+w "$new_app" 2>/dev/null || true; rm -rf "$new_app" "$stage"' EXIT
 mkdir "$new_app"
-cp -R "$HERE/server" "$HERE/collections" "$HERE/LICENSE" "$new_app/"
+cp -R "$HERE/server" "$HERE/LICENSE" "$new_app/"
+mkdir -p "$new_app/collections/ansible_collections/rollbacktimer"
+cp -R "$HERE/collections/ansible_collections/rollbacktimer/guard" \
+  "$new_app/collections/ansible_collections/rollbacktimer/"
 find "$new_app" -name '__pycache__' -prune -exec rm -rf {} +
-rm -rf "$new_app/collections/ansible_collections/mureev/confirmed/tests"
+rm -rf "$new_app/collections/ansible_collections/rollbacktimer/guard/tests"
 chmod -R a-w "$new_app"
 
 reply="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install"}}}' \

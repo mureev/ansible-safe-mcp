@@ -118,7 +118,7 @@ STRING_RULES = [
         "Jinja reaching into Python internals runs code on your Mac",
     ),
     (
-        re.compile(r"ansible-confirmed|mureev\.confirmed"),
+        re.compile(r"ansible-confirmed|rollbacktimer\.guard|mureev\.confirmed"),
         "playbooks may not touch the safety net itself",
     ),
 ]

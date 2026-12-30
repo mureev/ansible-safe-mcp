@@ -17,11 +17,11 @@ import unittest
 from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "collections"))
-from ansible_collections.mureev.confirmed.plugins.action.confirm import (
+from ansible_collections.rollbacktimer.guard.plugins.action.confirm import (
     ActionModule,
     ActionBase,
 )
-from ansible_collections.mureev.confirmed.plugins.module_utils import observer
+from ansible_collections.rollbacktimer.guard.plugins.module_utils import observer
 
 
 class Observation(unittest.TestCase):
@@ -159,12 +159,12 @@ class Observation(unittest.TestCase):
 
         def device(name, args, task_vars):
             nonlocal payload
-            if name == "mureev.confirmed.status":
+            if name == "rollbacktimer.guard.status":
                 return dict(id="job", state="armed")
             if name == "ansible.builtin.ping":
                 return dict(ping="pong")
             self.assertEqual(args["id"], "job")
-            if name == "mureev.confirmed.revert":
+            if name == "rollbacktimer.guard.revert":
                 payload = snapshot
                 return dict(
                     id="job",
@@ -172,7 +172,7 @@ class Observation(unittest.TestCase):
                     changed=True,
                     last="reverted 2030-01-01T00:00:00Z job (check failed: independent observer) ",
                 )
-            self.assertEqual(name, "mureev.confirmed.confirm")
+            self.assertEqual(name, "rollbacktimer.guard.confirm")
             return dict(
                 id="job",
                 state="confirmed",
@@ -218,11 +218,11 @@ class Observation(unittest.TestCase):
                     self.assertEqual(
                         [c.args[0] for c in action._module.call_args_list],
                         [
-                            "mureev.confirmed.status",
+                            "rollbacktimer.guard.status",
                             "ansible.builtin.ping",
-                            "mureev.confirmed.confirm"
+                            "rollbacktimer.guard.confirm"
                             if keep
-                            else "mureev.confirmed.revert",
+                            else "rollbacktimer.guard.revert",
                         ],
                         "observer decision ignored",
                     )
@@ -359,7 +359,7 @@ class Observation(unittest.TestCase):
                 result = action.run(task_vars=dict(inventory_hostname="web"))
             self.assertEqual(
                 action._module.call_args.args[0],
-                "mureev.confirmed." + outcome,
+                "rollbacktimer.guard." + outcome,
                 f"invalid scope {change}",
             )
             self.assertEqual(result["confirmed"], outcome == "confirm")

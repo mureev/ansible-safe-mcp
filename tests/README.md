@@ -29,3 +29,10 @@ until a revert. It tests the server's handling of Safe Mode, not RouterOS itself
 The unit suites in this folder (approval channel and order, host locks, the DSH bridge and plugin, the OpenWrt
 guard, redaction and the tool contract) need neither a host nor Ansible. CI runs them on Linux and macOS; the
 plugin suite uses `node --test`.
+
+## GitHub merge check
+
+The required **Merge gate** verifies every CI job in the current workflow
+attempt. Use **Re-run all jobs** when a run fails or is cancelled. Partial
+re-runs can omit required results. Update the gate's expected job names in
+`.github/workflows/offline-tests.yml` alongside changes to the CI matrix.

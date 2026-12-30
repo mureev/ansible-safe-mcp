@@ -47,7 +47,13 @@ class ActionModule(ActionBase):
                 {"port": int(port), "host": "127.0.0.1", "timeout": 5},
                 task_vars,
             )
-            return _success(r)
+            return (
+                _success(r)
+                and r.get("state") == "started"
+                and isinstance(r.get("port"), int)
+                and not isinstance(r["port"], bool)
+                and r["port"] == int(port)
+            )
         if check.startswith("url:"):
             r = self._module(
                 "ansible.builtin.uri",
@@ -89,17 +95,11 @@ class ActionModule(ActionBase):
                 result, failed=True, confirmed=False, msg="guard status unavailable"
             )
         if st.get("state") != "armed":
-            last = (st.get("last") or "").split()
             if (
                 want
                 and st.get("state") in ("idle", "confirmed")
                 and st.get("id", want) == want
-                and len(last) == 3
-                and last[0] == "confirmed"
-                and last[2] == want
-                and re.fullmatch(
-                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", last[1]
-                )
+                and _matches_history(st.get("last"), "confirmed", want)
             ):
                 if args.get("require_observer"):
                     result.update(
@@ -229,12 +229,13 @@ class ActionModule(ActionBase):
 
         if failed:
             if args.get("revert_on_failure", True):
+                reason = "check failed: %s" % failed[0]
                 try:
                     r = self._module(
                         "mureev.confirmed.revert",
                         {
                             "id": st.get("id"),
-                            "why": "check failed: %s" % failed[0],
+                            "why": reason,
                             "state_dir": sd,
                         },
                         task_vars,
@@ -248,6 +249,11 @@ class ActionModule(ActionBase):
                     r.get("state") == "reverted"
                     and r.get("id") == want
                     and _success(r)
+                    and r.get("changed") is True
+                    and (
+                        "last" not in r
+                        or _matches_history(r["last"], "reverted", want, reason)
+                    )
                     and not r.get("confirmed")
                     and r.get("reverted", True) is True
                 )
@@ -285,6 +291,8 @@ class ActionModule(ActionBase):
         if (
             not _success(r)
             or r.get("state") != "confirmed"
+            or r.get("changed") is not True
+            or ("last" in r and not _matches_history(r["last"], "confirmed", want))
             or r.get("reverted")
             or r.get("confirmed", True) is not True
             or r.get("id") != want
@@ -305,6 +313,23 @@ class ActionModule(ActionBase):
             % (st.get("id"), "; ".join(x["detail"] for x in results)),
         )
         return result
+
+
+def _matches_history(last, state, job, reason=None):
+    """Match the guard's one-line note, including the requested rollback reason."""
+    if not isinstance(last, str):
+        return False
+    fields = last.rstrip(" ").split(" ", 2)
+    suffix = job if reason is None else "%s (%s)" % (job, reason)
+    return (
+        len(fields) == 3
+        and fields[0] == state
+        and fields[2] == suffix
+        and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", fields[1]
+        )
+        is not None
+    )
 
 
 def _success(receipt):

@@ -166,9 +166,19 @@ class Observation(unittest.TestCase):
             self.assertEqual(args["id"], "job")
             if name == "mureev.confirmed.revert":
                 payload = snapshot
-                return dict(id="job", state="reverted")
+                return dict(
+                    id="job",
+                    state="reverted",
+                    changed=True,
+                    last="reverted 2030-01-01T00:00:00Z job (check failed: independent observer) ",
+                )
             self.assertEqual(name, "mureev.confirmed.confirm")
-            return dict(id="job", state="confirmed")
+            return dict(
+                id="job",
+                state="confirmed",
+                changed=True,
+                last="confirmed 2030-01-01T00:00:00Z job ",
+            )
 
         payload = b"old document"
         with (
@@ -256,7 +266,7 @@ class Observation(unittest.TestCase):
                 side_effect=[
                     dict(state="armed", id="job"),
                     dict(ping="pong"),
-                    dict(state="confirmed", **receipt),
+                    dict(state="confirmed", changed=True, **receipt),
                 ]
             )
             with (
@@ -288,7 +298,7 @@ class Observation(unittest.TestCase):
                 side_effect=[
                     dict(state="armed", id="job"),
                     dict(ping="pong"),
-                    dict(state="reverted", **receipt),
+                    dict(state="reverted", changed=True, **receipt),
                 ]
             )
             with (
@@ -322,6 +332,7 @@ class Observation(unittest.TestCase):
                     dict(ping="pong"),
                     dict(
                         id="job",
+                        changed=True,
                         state="confirmed" if outcome == "confirm" else "reverted",
                     ),
                 ]

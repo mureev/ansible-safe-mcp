@@ -22,6 +22,27 @@ CLOCK = "test_guard_transitions.GuardTransitions.test_"
 CASES = [
     (
         ACTION,
+        'and r["port"] == int(port)',
+        "and True",
+        ENTRY + "port_requires_started_receipt_for_requested_port",
+        "accepted invalid port receipt",
+    ),
+    (
+        ACTION,
+        'and r.get("changed") is True',
+        "and True",
+        ENTRY + "transitions_require_changed_and_matching_history",
+        "accepted conflicting transition",
+    ),
+    (
+        ACTION,
+        'or r.get("changed") is not True',
+        "or False",
+        ENTRY + "transitions_require_changed_and_matching_history",
+        "accepted conflicting transition",
+    ),
+    (
+        ACTION,
         'and r.get("id") == want',
         'and (not args.get("require_observer") or r.get("id") == want)',
         ENTRY + "automatic_revert_rejects_conflicting_receipts",

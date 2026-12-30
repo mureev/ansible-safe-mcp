@@ -46,9 +46,10 @@ finish. Use a controller outside the VM with Bash, OpenSSH and Ansible.
 
 ## Run the four cases
 
-From the repository root, give the runner the archive from the [installation guide](../../collections/ansible_collections/rollbacktimer/guard/README.md).
-The runner creates a private Ansible collection directory and inventory on
-the controller and installs the supplied archive there.
+From the source root, follow the [build instructions](../../collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive)
+through `ansible-galaxy collection build`. Skip the install step. The runner
+creates a private collection directory and inventory on the controller
+and installs the archive there.
 
 ```sh
 bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.1.0.tar.gz "$lab_dir/lab-ssh.conf"

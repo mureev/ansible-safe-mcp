@@ -231,7 +231,7 @@ class Observation(unittest.TestCase):
             args=dict(id="job", require_observer=True), check_mode=False
         )
         action._module = Mock(
-            return_value=dict(state="idle", last="confirmed earlier job")
+            return_value=dict(state="idle", last="confirmed 2030-01-01T00:00:00Z job")
         )
         with patch.object(ActionBase, "run", return_value={}):
             result = action.run(task_vars=dict(inventory_hostname="web"))
@@ -255,7 +255,7 @@ class Observation(unittest.TestCase):
             action._module = Mock(
                 side_effect=[
                     dict(state="armed", id="job"),
-                    {},
+                    dict(ping="pong"),
                     dict(state="confirmed", **receipt),
                 ]
             )
@@ -287,7 +287,7 @@ class Observation(unittest.TestCase):
             action._module = Mock(
                 side_effect=[
                     dict(state="armed", id="job"),
-                    {},
+                    dict(ping="pong"),
                     dict(state="reverted", **receipt),
                 ]
             )
@@ -297,6 +297,7 @@ class Observation(unittest.TestCase):
             ):
                 result = action.run(task_vars=dict(inventory_hostname="web"))
             self.assertFalse(result["reverted"], "accepted wrong revert")
+            self.assertEqual(result["state"], "unknown")
             self.assertIn("could not be verified", result["msg"])
 
     def test_device_confirmation_boundary(self):
@@ -318,7 +319,7 @@ class Observation(unittest.TestCase):
             action._module = Mock(
                 side_effect=[
                     dict(state="armed", id="job"),
-                    {},
+                    dict(ping="pong"),
                     dict(
                         id="job",
                         state="confirmed" if outcome == "confirm" else "reverted",

@@ -406,7 +406,8 @@ schedule() {"""
         self.assertEqual(target.read_text(), "updated\n")
         result = self.run_guard("revert", "retry", "current")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("state=reverted", result.stdout)
+        receipt = guard.parse_output(result.stdout)
+        self.assertEqual((receipt["state"], receipt["id"]), ("reverted", "current"))
         self.assertEqual(target.read_text(), "original\n")
         self.assertFalse((self.state / "reverting").exists())
 

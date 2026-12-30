@@ -244,7 +244,10 @@ class ConfirmationTests(CollectionTests):
         self.assertEqual(command["_raw_params"], "test -s ready")
         self.assert_command("confirm", "deploy")
         self.assertTrue(result["confirmed"])
-        self.assertEqual([c["check"] for c in result["checks"] if c["ok"]], checks)
+        self.assertEqual(
+            [c["check"] for c in result["checks"] if c["ok"]],
+            ["probe %d" % n for n in range(1, 6)],
+        )
 
     def test_preview_and_wrong_job_never_reset_or_confirm(self):
         self.assertTrue(self.run_action(check=True)["skipped"])
@@ -308,9 +311,7 @@ class ConfirmationTests(CollectionTests):
                 self.command.reset_mock()
                 self.reply(f"state={state}\nid=deploy", rc)
                 result = self.run_action(checks="url:https://web.invalid/health")
-                self.assert_command(
-                    "revert", "check failed: url:https://web.invalid/health", "deploy"
-                )
+                self.assert_command("revert", "check failed: probe 1", "deploy")
                 self.assertEqual(
                     self.events, ["status", "reset", "ping", "uri", "revert"]
                 )
@@ -318,6 +319,65 @@ class ConfirmationTests(CollectionTests):
                 self.assertFalse(result["confirmed"])
                 self.assertEqual(result["reverted"], state == "reverted")
                 self.assertIn(message, result["msg"])
+
+    def test_automatic_revert_rejects_conflicting_receipts(self):
+        for receipt in (
+            {},
+            dict(id="other"),
+            dict(id="deploy", failed=True),
+            dict(id="deploy", unreachable=True),
+            dict(id="deploy", skipped=True),
+            dict(id="deploy", rc=1),
+            dict(id="deploy", confirmed=True),
+            dict(id="deploy", reverted=False),
+        ):
+            self.action._module = Mock(
+                side_effect=[
+                    dict(state="armed", id="deploy"),
+                    dict(ping="pong"),
+                    dict(rc=1, msg="PRIVATE"),
+                    dict(state="reverted", msg="PRIVATE", **receipt),
+                ]
+            )
+            result = self.run_action(checks="echo PRIVATE")
+            self.assertFalse(result["reverted"], "accepted unbound automatic revert")
+            self.assertEqual(result["state"], "unknown")
+            self.assertNotIn("PRIVATE", str(result))
+            self.assertNotIn("PRIVATE", str(self.action._module.call_args))
+
+    def test_probe_results_do_not_echo_inputs_or_history(self):
+        self.responses["ping"] = dict(failed=True, msg="PRIVATE")
+        self.assertNotIn("PRIVATE", str(self.run_action()))
+        self.responses.update(
+            ping=dict(ping="pong"), uri=dict(status=204), command=dict(rc=0)
+        )
+        self.reply("state=confirmed\nid=deploy\nlast=PRIVATE")
+        result = self.run_action(
+            checks=[
+                "service:PRIVATE",
+                "url:https://example.invalid/PRIVATE",
+                "echo PRIVATE",
+            ]
+        )
+        self.assertTrue(result["confirmed"])
+        self.assertNotIn("PRIVATE", str(result))
+        self.responses["uri"] = dict(unreachable=True, msg="PRIVATE")
+        self.command.side_effect = AnsibleConnectionFailure("PRIVATE")
+        result = self.run_action(checks="url:https://example.invalid/PRIVATE")
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertEqual(result["state"], "unknown")
+
+    def test_old_history_cannot_override_pending_recovery(self):
+        (self.sd / "armed").unlink()
+        last = self.sd / "last"
+        last.write_text("confirmed 2030-01-01T00:00:00Z other deploy PRIVATE")
+        result = self.run_action(id="deploy")
+        self.assertTrue(result["failed"])
+        self.assertNotIn("PRIVATE", str(result))
+        last.write_text("confirmed 2030-01-01T00:00:00Z deploy")
+        (self.sd / "reverting").write_text("deploy")
+        self.assertTrue(self.run_action(id="deploy")["failed"])
+        self.command.assert_not_called()
 
     def test_probe_timeout_with_deferred_rollback_never_confirms(self):
         self.responses["command"] = AnsibleConnectionFailure("timeout")

@@ -12,3 +12,5 @@ version. All of these ran on the author's hosts.
 | `keep-awake-macos.yml` | macOS | `caffeinate` for 4 hours | `paths=["/private/var/tmp/asm-awake"]` |
 
 A revert can't uninstall updates or bring old images back; the plan says so.
+
+<!-- Temporary CI cancellation probe. Do not merge this branch. -->

@@ -43,7 +43,9 @@ class ChatApprovalTest(unittest.TestCase):
             method="initialize",
             params={"protocolVersion": version, "capabilities": capability},
         )
-        self.assertEqual(self.receive()["result"]["protocolVersion"], version)
+        initialized = self.receive()["result"]
+        self.assertEqual(initialized["protocolVersion"], version)
+        self.instructions = initialized["instructions"]
         self.send(method="notifications/initialized")
 
     def read(self):
@@ -80,6 +82,30 @@ class ChatApprovalTest(unittest.TestCase):
             result["result"]["content"][0]["text"],
             f"Chat approval test: {state}. No hosts were contacted.",
         )
+
+    def test_reuse_guidance_over_stdio(self):
+        self.start({})
+        self.send(id=2, method="tools/list")
+        tools = {
+            item["name"]: item["description"]
+            for item in self.receive()["result"]["tools"]
+        }
+        steps = [
+            'playbook(action="list")',
+            'playbook(action="read"',
+            "Reuse",
+            "playbook write",
+            "Reserve hands",
+        ]
+        positions = [self.instructions.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("Reuse matching playbooks with params", tools["playbook"])
+        self.assertIn("without a matching playbook", tools["hands"])
+        for text in (self.instructions, tools["apply"]):
+            self.assertIn("scope and policy", text)
+            self.assertIn("SSH alone", text)
+        self.assertIn("planId as plan_id and jobId as plan_job_id", self.instructions)
+        self.assertIn("before any retry", self.instructions)
 
     def test_explicit_decision_is_returned_to_the_originating_tool(self):
         self.start({"elicitation": {"form": {}}})

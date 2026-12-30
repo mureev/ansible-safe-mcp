@@ -69,7 +69,8 @@ if os.fork() == 0:
         end = time.monotonic() + 15
         while not os.path.exists(label + ".release") and time.monotonic() < end:
             time.sleep(0.01)
-        open(label + ".late", "w").close()
+        suffix = ".late" if os.path.exists(label + ".release") else ".expired"
+        open(label + suffix, "w").close()
 else:
     if label == "started":
         time.sleep(15)
@@ -92,6 +93,7 @@ else:
                 except BlockingIOError:
                     self.assertLess(time.monotonic(), end, "child still holding its lock")
                     time.sleep(0.01)
+        self.assertFalse((root / (label + ".expired")).exists(), "fixture deadline expired")
         self.assertFalse((root / (label + ".late")).exists(), "late write after return")
 
     def test_router_writer_closed_pipes(self):

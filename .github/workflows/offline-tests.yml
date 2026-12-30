@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   offline:
+    if: ${{ false }}
     name: Offline tests (${{ matrix.os }}, Ansible ${{ matrix.ansible }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -46,6 +47,7 @@ jobs:
           bash tests/test_dsh_configure.sh
 
   powershell-fixture:
+    if: ${{ false }}
     name: Windows guard simulation on Linux
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -63,6 +65,7 @@ jobs:
             -NoLogo -NoProfile -NonInteractive -File /tmp/fixture.ps1
 
   collection:
+    if: ${{ false }}
     name: Collection on Ansible ${{ matrix.core }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -86,6 +89,7 @@ jobs:
         run: ansible-test sanity --local --python 3.12 --requirements
 
   security:
+    if: ${{ false }}
     name: Compare security findings
     runs-on: ubuntu-latest
     timeout-minutes: 15

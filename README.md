@@ -1,6 +1,4 @@
----
-last_reviewed: 2026-12-30
----
+<!-- last_reviewed: 2026-12-30 -->
 
 # Ansible Safe MCP + RollbackTimer
 

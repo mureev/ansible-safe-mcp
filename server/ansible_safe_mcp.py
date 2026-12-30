@@ -942,7 +942,8 @@ def confirmation_outcome(entry, job_id, rc, plan):
         and state == "confirmed"
         and entry.get("confirmed") is True
         and entry.get("reverted", False) is False
-        and status in ("ok", "changed")
+        and status == "changed"
+        and entry.get("changed") is True
         and rc == 0
         and (not plan or entry.get("observer_plan") == plan)
     ):

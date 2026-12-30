@@ -32,6 +32,12 @@ them with the current guard state using a fresh connection. Use a separate manag
 the change can interrupt the original one. Keep the snapshot and old access path until recovery
 is established. A completed worker can still report an unresolved host.
 
+An `unverified` confirmation can mean the host already kept the change. The controller excludes
+this outcome from manual retries. If the job reports no unconfirmed hosts, inspect the guard
+for that exact ID through independent access. An active timer may still undo the change.
+Check the service after the deadline before starting another job. A successful response for
+another host cannot settle a partial failure.
+
 - **Refused before dispatch.** Check approval, inputs and inventory. Obtain a fresh plan if they changed.
 - **Unreachable after dispatch.** Avoid another write. Check the guard independently after its
   deadline. On a device using memory for recovery, reboot can destroy the only snapshot.

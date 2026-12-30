@@ -29,7 +29,7 @@ https://github.com/mureev/ansible-safe-mcp
 
 | Product | Use it for | Start here |
 |---|---|---|
-| RollbackTimer | Manually run ordinary Ansible playbooks with a host-local Linux rollback timer. | [Install the collection](collections/ansible_collections/rollbacktimer/guard/README.md) |
+| RollbackTimer | Manually run ordinary Ansible playbooks with a host-local Linux rollback timer. | [Install the collection and try the SSH lab](collections/ansible_collections/rollbacktimer/guard/README.md) |
 | Ansible Safe MCP | Review and approve Ansible plans and changes from an MCP client. | [Install the server](AGENTS.md#install) |
 
 ## Purpose

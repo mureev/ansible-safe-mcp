@@ -242,7 +242,7 @@ class ConfirmationTests(CollectionTests):
             ],
             "reset before probes",
         )
-        _, service, port, url, command = self.probes
+        service, port, url, command = self.probes[1:]
         self.assertIn("is-active --quiet web", service["_raw_params"])
         self.assertEqual(port["port"], 54321)
         self.assertEqual(url["url"], "https://web.invalid/health")

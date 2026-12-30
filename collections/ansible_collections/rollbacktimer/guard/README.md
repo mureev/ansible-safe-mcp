@@ -82,7 +82,9 @@ the specific change ID.
 
 ## Versioning
 
-The archive version comes from this collection’s `galaxy.yml`. Pin an archive
+The archive version comes from this collection's `galaxy.yml`. Pin an archive
 version for each controller and finish or verify active changes before upgrading.
 Read the [packaging decision](https://github.com/mureev/ansible-safe-mcp/blob/main/docs/adr/0001-package-rollbacktimer-from-shared-source.md)
-for the relationship between the collections.
+for the relationship between RollbackTimer and MCP.
+
+[Disposable SSH lab](https://github.com/mureev/ansible-safe-mcp/blob/main/rollbacktimer/lab/README.md)

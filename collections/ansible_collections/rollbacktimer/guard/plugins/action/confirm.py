@@ -141,7 +141,7 @@ class ActionModule(ActionBase):
                 self._connection.reset()
             except Exception as e:
                 logging.getLogger(__name__).warning(
-                    "confirm: reset failed: %s" % type(e).__name__
+                    "confirm: reset failed: %s", type(e).__name__
                 )
                 result.update(
                     failed=True,
@@ -155,7 +155,7 @@ class ActionModule(ActionBase):
             ping = self._module("ansible.builtin.ping", {}, task_vars)
         except (AnsibleConnectionFailure, AnsibleError) as e:
             logging.getLogger(__name__).warning(
-                "confirm: fresh connection failed: %s" % type(e).__name__
+                "confirm: fresh connection failed: %s", type(e).__name__
             )
             result.update(
                 failed=True,
@@ -183,7 +183,7 @@ class ActionModule(ActionBase):
                 detail = "passed" if ok else "failed"
             except (AnsibleConnectionFailure, AnsibleError) as e:
                 logging.getLogger(__name__).warning(
-                    "confirm: check failed: %s" % type(e).__name__
+                    "confirm: check failed: %s", type(e).__name__
                 )
                 # Only report a fixed category. Connection errors can carry commands.
                 category = (
@@ -213,7 +213,7 @@ class ActionModule(ActionBase):
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 logging.getLogger(__name__).warning(
-                    "confirm: observer configuration failed: %s" % type(exc).__name__
+                    "confirm: observer configuration failed: %s", type(exc).__name__
                 )
                 ok = False
             results.append(

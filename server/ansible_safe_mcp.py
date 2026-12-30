@@ -841,24 +841,65 @@ def parse_json_output(out):
     return None
 
 
-def revert_receipts(doc, hosts, job_id, rc):
-    """The recovery play has one task. Validate its entire scope before saving any result."""
-    uncertain = {
-        h: {"state": "unverified", "msg": "unverified revert receipt"} for h in hosts
-    }
+def single_guard_task(doc, hosts, action):
+    """Match one callback task with exactly one result per requested host."""
     tasks = doc.get("tasks") if isinstance(doc, dict) else None
     if not isinstance(tasks, list) or len(tasks) != 1:
-        return uncertain
+        return {}
     task = tasks[0]
     if (
         not isinstance(task, dict)
         or task.get("duplicate_host")
-        or task.get("action") != "mureev.confirmed.revert"
+        or task.get("action") != action
     ):
-        return uncertain
+        return {}
     entries = task.get("hosts")
     if not isinstance(entries, dict) or set(entries) != set(hosts):
-        return uncertain
+        return {}
+    return entries
+
+
+def guard_status_outcome(entry, job_id, plan):
+    """An idle guard can report history. Never use an old note while a new guard is active."""
+    if (
+        not isinstance(entry, dict)
+        or entry.get("status") != "ok"
+        or entry.get("changed") is not False
+    ):
+        return None
+    state = entry.get("state")
+    if entry.get("id", job_id) != job_id:
+        return None
+    kept = "unverified" if plan else "confirmed"
+    last = entry.get("last", "")
+    if not isinstance(last, str):
+        return None
+    suffix = r" [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z " + re.escape(
+        job_id
+    )
+    if state == "confirmed" and entry.get("id") == job_id and not last:
+        return kept
+    if (
+        state == "reverting"
+        and entry.get("id") == job_id
+        and re.fullmatch("revert-failed" + suffix + r" \([^()\n]+\): [^\n]+", last)
+    ):
+        return "revert-failed"
+    if state != "idle" and not (state == "confirmed" and entry.get("id") == job_id):
+        return None
+    if re.fullmatch("confirmed" + suffix, last):
+        return kept
+    if state == "idle" and re.fullmatch("reverted" + suffix + r" \([^()\n]+\)", last):
+        return "reverted-by-host"
+    return None
+
+
+def revert_receipts(doc, hosts, job_id, rc, *, reason="reverted on request"):
+    """The recovery play has one task. Validate its entire scope before saving any result."""
+    uncertain = {
+        h: {"state": "unverified", "msg": "unverified revert receipt"} for h in hosts
+    }
+    entries = single_guard_task(doc, hosts, "mureev.confirmed.revert")
     for host, entry in entries.items():
         if not isinstance(entry, dict):
             continue
@@ -880,13 +921,40 @@ def revert_receipts(doc, hosts, job_id, rc):
                     and re.fullmatch(
                         r"reverted [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z "
                         + re.escape(job_id)
-                        + r" \(reverted on request\) ?",
+                        + r" \("
+                        + re.escape(reason)
+                        + r"\) ?",
                         entry["last"],
                     )
                 ):
                     continue
                 uncertain[host] = {"state": state}
     return uncertain
+
+
+def confirmation_outcome(entry, job_id, rc, plan):
+    """The check action fails even when it successfully reverts the change."""
+    state = entry.get("state")
+    status = entry.get("status")
+    matches = entry.get("id") == job_id
+    if (
+        matches
+        and state == "confirmed"
+        and entry.get("confirmed") is True
+        and entry.get("reverted", False) is False
+        and status in ("ok", "changed")
+        and rc == 0
+        and (not plan or entry.get("observer_plan") == plan)
+    ):
+        return "confirmed"
+    if state == "confirmed" or entry.get("confirmed") or status in ("ok", "changed"):
+        return "unverified"
+    if matches and status == "failed" and entry.get("confirmed") is False:
+        if state == "reverted" and entry.get("reverted") is True:
+            return "reverted-now"
+        if state == "revert-failed" and entry.get("reverted") is False:
+            return "revert-failed"
+    return "not-confirmed"
 
 
 def observed_change(doc, job_id, host):
@@ -6665,48 +6733,20 @@ class Server:
                         )
                         r["detail"] = e.get("msg")
                 elif act.endswith("confirmed.confirm"):
-                    if (
-                        job.get("observer_plan")
-                        and (
-                            e.get("state") == "confirmed"
-                            or e.get("status") in ("changed", "ok")
-                        )
-                        and (
-                            proc.returncode != 0
-                            or e.get("state") != "confirmed"
-                            or e.get("reverted")
-                            or e.get("confirmed") is not True
-                            or e.get("id") != job_id
-                            or e.get("observer_plan") != job["observer_plan"]
-                        )
-                    ):
+                    if act != "mureev.confirmed.confirm" or task.get("duplicate_host"):
                         r.update(
                             outcome="unverified",
-                            detail="missing independent confirmation receipt",
+                            detail="ambiguous confirmation receipt",
                         )
-                    elif e.get("status") in ("changed", "ok") and e.get(
-                        "confirmed", True
-                    ):
-                        r["outcome"] = "confirmed"
-                        r["checks"] = e.get("checks")
-                    else:
-                        msg = str(e.get("msg", ""))
-                        observed = bool(job.get("observer_plan"))
-                        reverted = e.get("reverted") is True and (
-                            not observed
-                            or (e.get("id") == job_id and e.get("state") == "reverted")
-                        )
-                        r["outcome"] = (
-                            "reverted-now"
-                            if reverted
-                            else "revert-failed"
-                            if e.get("state") == "revert-failed"
-                            else "reverted-by-host"
-                            if not observed and "already reverted" in msg
-                            else "not-confirmed"
-                        )
-                        r["detail"] = msg
-                        r["checks"] = e.get("checks")
+                        continue
+                    outcome = confirmation_outcome(
+                        e, job_id, proc.returncode, job.get("observer_plan")
+                    )
+                    r.update(outcome=outcome, checks=e.get("checks"))
+                    if outcome == "unverified":
+                        r["detail"] = "missing or inconsistent confirmation receipt"
+                    elif outcome != "confirmed":
+                        r["detail"] = str(e.get("msg", ""))
                 else:
                     if e.get("status") == "changed":
                         r["changed"] += 1
@@ -6725,38 +6765,27 @@ class Server:
         if failed_mid:
             # the change failed partway on a reachable host: put it back now instead of waiting for the deadline
             d = scratch(self.cfg, "revert")
-            pb = os.path.join(d, "revert.yml")
-            with open(pb, "w") as f:
-                f.write(
-                    "- hosts: %s\n  gather_facts: false\n  become: true\n  tasks:\n"
-                    '    - mureev.confirmed.revert:\n        id: %s\n        why: "apply failed"\n'
-                    % (json.dumps(":".join(failed_mid)), json.dumps(job_id))
-                )
-            vf = os.path.join(d, "vars.yml")
-            write_vars(vf, "change")
-            rdoc, err, rc = run_playbook(self.cfg, pb, vf, timeout=120)
-            _remove_scratch(d)
-            for h in failed_mid:
-                e = (
-                    ((rdoc or {}).get("tasks") or [{}])[-1].get("hosts", {}).get(h, {})
-                    if rdoc
-                    else {}
-                )
-                if e.get("state") == "reverted" and (
-                    not job.get("observer_plan")
-                    or (
-                        rc == 0
-                        and e.get("status") in ("ok", "changed")
-                        and e.get("id") == job_id
+            try:
+                pb = os.path.join(d, "revert.yml")
+                with open(pb, "w") as f:
+                    f.write(
+                        "- hosts: %s\n  gather_facts: false\n  become: true\n  tasks:\n"
+                        '    - mureev.confirmed.revert:\n        id: %s\n        why: "apply failed"\n'
+                        % (json.dumps(":".join(failed_mid)), json.dumps(job_id))
                     )
-                ):
-                    results[h]["outcome"] = "reverted-now"
-                elif e.get("state") == "revert-failed":
-                    results[h].update(
-                        outcome="revert-failed", detail=e.get("last", e.get("msg", ""))
-                    )
-                else:
-                    results[h]["outcome"] = "not-confirmed"
+                vf = os.path.join(d, "vars.yml")
+                write_vars(vf, "change")
+                rdoc, _, rc = run_playbook(self.cfg, pb, vf, timeout=120)
+            finally:
+                _remove_scratch(d)
+            receipts = revert_receipts(
+                rdoc, failed_mid, job_id, rc, reason="apply failed"
+            )
+            for h, entry in receipts.items():
+                results[h]["outcome"] = {
+                    "reverted": "reverted-now",
+                    "revert-failed": "revert-failed",
+                }.get(entry["state"], "not-confirmed")
         remaining = [
             host
             for host, result in results.items()
@@ -6777,29 +6806,16 @@ class Server:
                     )
                 write_vars(vf, "change")
                 host_report, _, status_rc = run_playbook(self.cfg, pb, vf, timeout=35)
-                for host, entry in (
-                    ((host_report or {}).get("tasks") or [{}])[-1]
-                    .get("hosts", {})
-                    .items()
-                ):
-                    if job.get("observer_plan") and (
-                        status_rc != 0 or entry.get("status") not in ("ok", "changed")
-                    ):
-                        continue
-                    last = str(entry.get("last", ""))
-                    parts = last.split()
-                    kept = "unverified" if job.get("observer_plan") else "confirmed"
-                    if entry.get("state") == "confirmed" and entry.get("id") == job_id:
-                        results[host].update(outcome=kept)
-                    elif len(parts) >= 3 and parts[2] == job_id:
-                        if parts[0] == "reverted":
-                            results[host].update(
-                                outcome="reverted-by-host", detail=last
-                            )
-                        elif parts[0] == "confirmed":
-                            results[host].update(outcome=kept, detail=last)
-                        elif parts[0] == "revert-failed" and entry.get("id") == job_id:
-                            results[host].update(outcome="revert-failed", detail=last)
+                if status_rc == 0:
+                    entries = single_guard_task(
+                        host_report, remaining, "mureev.confirmed.status"
+                    )
+                    for host, entry in entries.items():
+                        outcome = guard_status_outcome(
+                            entry, job_id, job.get("observer_plan")
+                        )
+                        if outcome:
+                            results[host].update(outcome=outcome)
             finally:
                 _remove_scratch(d)
         check_settlement(

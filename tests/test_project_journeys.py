@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import yaml
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
@@ -387,7 +388,17 @@ class PlanAndHands(Project):
                 task("shell", dict(web=dict(status="changed"))),
                 dict(
                     action="mureev.confirmed.confirm",
-                    hosts=dict(web=dict(status="ok", confirmed=True)),
+                    hosts=dict(
+                        web=dict(
+                            status="changed",
+                            changed=True,
+                            confirmed=True,
+                            state="confirmed",
+                            id=yaml.load(wrapper, Loader=yaml.BaseLoader)[-1]["tasks"][
+                                0
+                            ]["mureev.confirmed.confirm"]["id"],
+                        )
+                    ),
                 ),
             ]
             kwargs["stdout"].write("ASM_JSON:" + json.dumps(dict(tasks=events)))

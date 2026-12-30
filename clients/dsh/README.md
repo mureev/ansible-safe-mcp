@@ -1,9 +1,9 @@
 # DeepSeek Harness approvals
 
-Ansible Safe asks before it changes anything. Claude shows a native dialog and Codex shows an MCP form. DeepSeek
-Harness (DSH) has neither: it has no MCP elicitation and no macOS dialog of its own. The server therefore exposes
-`ASM_APPROVER`, a command that receives the request as JSON on stdin and approves by exiting 0. This folder is the
-DSH adapter for that hook.
+DeepSeek Harness (DSH) shows a card when the server requests a decision through
+`ASM_APPROVER` and the session permits it. A matching local approval saved by another
+client sharing the same state can let an apply run without a card.
+Check the [approval scope](../README.md#when-the-server-asks) before running a playbook.
 
 ## How it works
 
@@ -13,9 +13,6 @@ DSH adapter for that hook.
    card is the conversation's card and the decision is audited in the session.
 4. The decision goes back over the socket. The command exits 0 to approve, 1 for an explicit decline, and 2 when
    the bridge itself is broken or absent, so a down channel is reported as a failure and never as a refusal.
-
-The server still decides **when** to ask: a playbook version already approved in another client does not prompt, and
-a DSH card covers one run. The plugin only carries that question to the person.
 
 ## Requirements
 
@@ -62,9 +59,8 @@ project path, moving the server copy, or updating this bundle, then restart/re-a
   One limit remains: DSH's MCP client does not pass a tool-call id to the server, so a request whose call settles
   before the plugin's event loop reads it could join a later call. The card names the change; keep one ansible-safe
   change at a time in a DSH session.
-- **A DSH yes covers this run.** The card's button says "Allow once", and the server now treats it that way: it does
-  not save a version approval from `ASM_APPROVER`. An approval saved by another client still applies (the server asks
-  no one when the version is already approved). Expect a card on each apply from DSH.
+- **A DSH yes covers this run.** “Allow once” creates no saved approval. Without a matching
+  saved approval, the next apply needs a new decision.
 - **The call is open while the card is raised.** The server asks from inside `apply` and waits for the ask to run
   before returning the job (with a short minimum even for `wait_s=0`). If no decision arrives within its waiting
   limit, `apply` returns a job id while the card may still be open; answer it there. A request whose call has already
@@ -77,8 +73,8 @@ project path, moving the server copy, or updating this bundle, then restart/re-a
   access to this repository can change the source but not the installed copies DSH loads; a checkout copy refuses to
   start. `sync.sh` refreshes the bridge, `configure.sh` refreshes both.
 - **The DSH approval policy matters.** With DSH's Permissions preset on **Full access** the approval policy is
-  `never`, so DSH refuses every new question; a playbook version approved in another client still applies without
-  asking. Switch to **Workspace Write** or **Read Only** to be asked.
+  `never`, so DSH refuses every new question. A matching saved approval can still apply.
+  Switch to **Workspace Write** or **Read Only** to be asked.
 
 ## Uninstall
 

@@ -30,7 +30,7 @@ https://github.com/mureev/ansible-safe-mcp
 | Product | Use it for | Start here |
 |---|---|---|
 | RollbackTimer | Manually run ordinary Ansible playbooks with a host-local Linux rollback timer. | [Install the collection and try the SSH lab](collections/ansible_collections/rollbacktimer/guard/README.md) |
-| Ansible Safe MCP | Review and approve Ansible plans and changes from an MCP client. | [Install the server](AGENTS.md#install) |
+| Ansible Safe MCP | Review and approve Ansible plans and changes from an MCP client. | [Install the server](docs/task-guide.md#install) |
 
 ## Purpose
 
@@ -43,8 +43,8 @@ A healthy management connection alone cannot establish that an application works
 The [clients](clients/README.md) start a Python server over standard input and output.
 The server uses Ansible, SSH and the [collection](collections/ansible_collections/rollbacktimer/guard/README.md).
 The project holds inventory and playbooks. Local state holds approvals, pinned hosts, jobs and backups.
-Keep both directories private. See [installation and configuration](AGENTS.md#install),
-[tool contracts](AGENTS.md#tools) and [approval responses](docs/chat-approval.md).
+Keep both directories private. See [installation and configuration](docs/task-guide.md#install),
+[tool contracts](docs/task-guide.md#tools) and [approval responses](docs/chat-approval.md).
 
 ## Main flows
 
@@ -112,7 +112,7 @@ requires a separately managed local service.
 You run a few servers, routers or PCs over SSH and want Claude to do the chores: patch, fix, look into why the disk
 filled up. It works on **Linux, Windows, macOS, MikroTik RouterOS and OpenWrt**, directly or through a jump host,
 from the Claude desktop app (chat or Cowork) or OpenAI Codex on a Mac. If you have Ansible Automation Platform, Red Hat's own MCP server fits better
-([the other options](AGENTS.md#why-not-the-standard-options)).
+([the other options](docs/task-guide.md#why-not-the-standard-options)).
 
 ## For agents
 
@@ -124,7 +124,7 @@ it installs the deciding plugin and its bridge outside the checkout, binds each 
 DSH's own event stream, and treats the card's "Allow once" as one run. [`clients/`](clients/README.md) describes the
 channel model. Existing approval rules and rollback protections still apply. [In-chat approvals](docs/chat-approval.md)
 
-Everything an agent needs, to install it and then to use it, is in **[AGENTS.md](AGENTS.md)**. Read it before installing.
+Start with [AGENTS.md](AGENTS.md) before installing or using the server.
 
 ## License
 

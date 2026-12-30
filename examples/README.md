@@ -1,7 +1,13 @@
 # Example playbooks
 
-Copy one into your project with `playbook action=write`, then `plan` and `apply` it. Each is approved once per
-version. All of these ran on the author's hosts.
+Review the playbook and [recovery limits](../docs/runbook.md#platform-recovery) before use.
+Copy it with `playbook action=write` or stage it separately in [observer mode](../docs/observer.md).
+Review `plan` before `apply`. Keep checks and rollback options identical.
+
+A saved local approval can cover a matching version and scope. Codex forms and external decisions
+cover one operation. [Chat policy](../clients/README.md#when-the-server-asks) can require a fresh decision.
+Verify each result through the intended client and [resolve uncertainty](../docs/runbook.md#reconcile-a-missing-result)
+before repeating a change.
 
 | Playbook | Hosts | What it does | Apply with |
 |---|---|---|---|

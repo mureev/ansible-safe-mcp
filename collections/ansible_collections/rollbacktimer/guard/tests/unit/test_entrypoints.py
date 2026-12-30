@@ -331,6 +331,17 @@ class ConfirmationTests(CollectionTests):
         self.assertEqual(self.events, ["status"] * 3)
         self.command.assert_not_called()
 
+    def assert_pending_attempt(self, result):
+        self.assertTrue(result["failed"])
+        self.assertFalse(result["confirmed"])
+        self.assertFalse(result.get("reverted"))
+        self.assertEqual(result["deadline_iso"], "2033-05-18T03:33:20Z")
+        self.assertIn(
+            "Rollback attempt for change deploy was scheduled for 2033-05-18T03:33:20Z.",
+            result["msg"],
+        )
+        self.assertIn("Verify recovery independently.", result["msg"])
+
     def test_connection_loss_leaves_timer_in_charge(self):
         for failure in ("reset", "timeout", "unreachable"):
             with self.subTest(failure=failure):
@@ -347,13 +358,25 @@ class ConfirmationTests(CollectionTests):
                         else {"unreachable": True}
                     )
                 result = self.run_action()
-                self.assertTrue(result["failed"])
-                self.assertFalse(result["confirmed"])
-                self.assertEqual(result["deadline_iso"], "2033-05-18T03:33:20Z")
+                self.assert_pending_attempt(result)
+                reason = {
+                    "reset": "reset",
+                    "timeout": "AnsibleConnectionFailure",
+                    "unreachable": "did not answer",
+                }
+                self.assertIn(reason[failure], result["msg"])
                 self.assertEqual(
                     self.events,
                     ["status"] if failure == "reset" else ["status", "reset", "ping"],
                 )
+        self.command.assert_not_called()
+
+    def test_existing_connection_is_not_described_as_fresh(self):
+        self.responses["ping"] = {"unreachable": True}
+        result = self.run_action(fresh_connection=False)
+        self.assert_pending_attempt(result)
+        self.assertNotIn("fresh", result["msg"])
+        self.assertEqual(self.events, ["status", "ping"])
         self.command.assert_not_called()
 
     def test_failed_probe_distinguishes_restored_retry_and_unknown(self):
@@ -441,8 +464,8 @@ class ConfirmationTests(CollectionTests):
     def test_probe_timeout_with_deferred_rollback_never_confirms(self):
         self.responses["command"] = AnsibleConnectionFailure("timeout")
         result = self.run_action(checks="test -s ready", revert_on_failure=False)
-        self.assertTrue(result["failed"])
-        self.assertFalse(result["confirmed"])
+        self.assert_pending_attempt(result)
+        self.assertIn("check probe 1 failed", result["msg"])
         self.assertIn("timeout", result["checks"][0]["detail"])
         self.command.assert_not_called()
 

@@ -8,11 +8,12 @@ DOCUMENTATION = r"""
 module: confirm
 short_description: Keep an armed change, after proving the host still works over a fresh connection
 description:
-  - Ends the safety window opened by M(rollbacktimer.guard.arm). First it drops the connection Ansible is holding open
+  - Ends the safety window opened by M(rollbacktimer.guard.arm). By default it drops the connection Ansible is holding open
     and opens a new one, because an old connection can survive a change (a firewall rule, sshd config) that blocks
     every new one. Then it runs O(checks). Only if all of that works does it stop the timer and keep the change.
-  - If the host can't be reached over the new connection, the task fails and the host reverts at its deadline.
-    If the host is reachable but a check fails, the change is reverted right away (O(revert_on_failure)).
+  - If the connection fails, the task fails and leaves recovery to the scheduled rollback attempt.
+    If a check fails, the plugin attempts an immediate rollback by default (O(revert_on_failure)).
+    Verify recovery independently in either case.
 version_added: 0.1.0
 options:
   id:
@@ -20,7 +21,7 @@ options:
     type: str
   checks:
     description:
-      - What must work before the change is kept. C(ssh) or C(ping) (the fresh connection itself, always done),
+      - What must work before the change is kept. C(ssh) or C(ping) (the mandatory ping, with a connection reset by default),
         C(service:NAME) (the unit is active), C(port:N) (something listens on N on the host), C(url:URL) (the host
         gets HTTP 2xx from URL), or any other string, run as a shell command on the host that must exit 0.
     type: list

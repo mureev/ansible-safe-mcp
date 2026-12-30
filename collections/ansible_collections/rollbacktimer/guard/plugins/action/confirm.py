@@ -136,44 +136,38 @@ class ActionModule(ActionBase):
         want = st["id"]
         deadline = st.get("deadline_iso", "its deadline")
 
+        def pending_attempt(reason):
+            return dict(
+                result,
+                failed=True,
+                confirmed=False,
+                deadline_iso=deadline,
+                msg=f"NOT CONFIRMED: {reason}. "
+                f"Rollback attempt for change {want} was scheduled for {deadline}. "
+                "Verify recovery independently.",
+            )
+
+        connection = "the connection"
         if args.get("fresh_connection", True):
+            connection = "a fresh connection"
             try:
                 self._connection.reset()
             except Exception as e:
                 logging.getLogger(__name__).warning(
                     "confirm: reset failed: %s", type(e).__name__
                 )
-                result.update(
-                    failed=True,
-                    confirmed=False,
-                    deadline_iso=deadline,
-                    msg="NOT CONFIRMED: the SSH connection could not be reset. "
-                    "The host will undo change %s at %s." % (st.get("id"), deadline),
-                )
-                return result
+                return pending_attempt("the SSH connection could not be reset")
         try:
             ping = self._module("ansible.builtin.ping", {}, task_vars)
         except (AnsibleConnectionFailure, AnsibleError) as e:
             logging.getLogger(__name__).warning(
-                "confirm: fresh connection failed: %s", type(e).__name__
+                "confirm: connection failed: %s", type(e).__name__
             )
-            result.update(
-                failed=True,
-                confirmed=False,
-                deadline_iso=deadline,
-                msg="NOT CONFIRMED: a fresh connection to the host failed (%s). "
-                "The host will undo change %s at %s."
-                % (type(e).__name__, st.get("id"), deadline),
+            return pending_attempt(
+                f"{connection} to the host failed ({type(e).__name__})"
             )
-            return result
         if not _success(ping) or ping.get("ping") != "pong":
-            return dict(
-                result,
-                failed=True,
-                confirmed=False,
-                deadline_iso=deadline,
-                msg="NOT CONFIRMED: the host did not answer over a fresh connection.",
-            )
+            return pending_attempt(f"the host did not answer over {connection}")
 
         results, failed = [], []
         for index, c in enumerate(checks, 1):
@@ -278,13 +272,7 @@ class ActionModule(ActionBase):
                     % (", ".join(failed), st.get("id"), outcome),
                 )
             else:
-                result.update(
-                    failed=True,
-                    confirmed=False,
-                    deadline_iso=deadline,
-                    msg="NOT CONFIRMED: check %s failed. The host will undo change %s at %s."
-                    % (", ".join(failed), st.get("id"), deadline),
-                )
+                return pending_attempt("check %s failed" % ", ".join(failed))
             return result
 
         r = self._module(

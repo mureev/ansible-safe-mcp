@@ -22,6 +22,7 @@ import heapq
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -86,12 +87,32 @@ GUARD_DIR = {
 }
 
 
+def _diagnose(operation, exc):
+    """Fixed labels only. Exception text and tracebacks may contain commands or YAML."""
+    logging.getLogger(__name__).warning("%s failed (%s)", operation, type(exc).__name__)
+
+
+def _remove_scratch(path):
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError as exc:
+        # A concurrent removal of a child can also interrupt rmtree.
+        if os.path.lexists(path):
+            _diagnose("remove scratch directory", exc)
+            return False
+    except OSError as exc:
+        _diagnose("remove scratch directory", exc)
+        return False
+    return True
+
+
 def pid_alive(pid):
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
         return False
-    except (PermissionError, ValueError, OverflowError):
+    except (PermissionError, ValueError, OverflowError) as exc:
+        _diagnose("probe process", exc)
         return True
     return True
 
@@ -103,7 +124,8 @@ def valid_address(address):
         return False
     try:
         ipaddress.IPv6Address(address)
-    except ValueError:
+    except ValueError as exc:
+        _diagnose("validate IPv6", exc)
         return False
     return True
 
@@ -413,9 +435,11 @@ class Audit:
                 return []
             with state_lock(self.path):
                 records = self._records(min(n, 10))
-        except ToolError:
+        except ToolError as exc:
+            _diagnose("verify audit log", exc)
             return [self.corrupt]
-        except OSError:
+        except OSError as exc:
+            _diagnose("read audit log", exc)
             return ["audit log unavailable"]
         out = []
         for r in records:
@@ -459,7 +483,8 @@ def read_config(path, label, *, optional=False):
         TypeError,
         OverflowError,
         RecursionError,
-    ):
+    ) as exc:
+        _diagnose("read configuration", exc)
         raise ToolError("cannot read %s as YAML" % label) from None
     if not isinstance(data, dict):
         raise ToolError("%s must contain a mapping" % label)
@@ -641,9 +666,8 @@ def check_inventory(cfg):
                     with open(fp) as f:
                         data = yaml.load(f, Loader=lint.Loader) or {}
                 except (OSError, yaml.YAMLError) as e:
-                    bad.append(
-                        "%s: not readable YAML (%s)" % (rel, str(e).splitlines()[0])
-                    )
+                    _diagnose("parse inventory variables", e)
+                    bad.append("%s: not readable YAML (%s)" % (rel, type(e).__name__))
                     continue
                 if not isinstance(data, dict):
                     bad.append("%s: not a mapping of variables" % rel)
@@ -789,7 +813,8 @@ def unsafe_cmd(cmd):
     `false` or `1` would arrive as a bool or a number: a leading space keeps it a string and changes nothing."""
     try:
         plain = isinstance(yaml.safe_load(cmd), str)
-    except yaml.YAMLError:
+    except yaml.YAMLError as exc:
+        _diagnose("classify command scalar", exc)
         plain = True
     return "!unsafe " + json.dumps(cmd if plain else " " + cmd)
 
@@ -810,7 +835,8 @@ def parse_json_output(out):
         if line.startswith("ASM_JSON:"):
             try:
                 return json.loads(line[len("ASM_JSON:") :])
-            except ValueError:
+            except ValueError as exc:
+                _diagnose("decode playbook result", exc)
                 return None
     return None
 
@@ -879,7 +905,8 @@ def run_playbook(
                 timeout=timeout,
                 stdin=subprocess.DEVNULL,
             )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _diagnose("run playbook", exc)
         return None, "ansible-playbook timed out after %ds" % timeout, -1
     doc = parse_json_output(p.stdout)
     err = (p.stderr or "").strip()
@@ -899,23 +926,25 @@ def scratch(cfg, prefix):
 def list_targets(cfg, playbook, limit):
     """Exact hosts a playbook would run on, via ansible-playbook --list-hosts."""
     d = scratch(cfg, "list")
-    vf = os.path.join(d, "vars.yml")
-    write_vars(vf, "look")
-    cmd = [cfg.playbook_bin, playbook, "--list-hosts", "-e", "@" + vf]
-    if limit:
-        cmd += ["--limit", limit]
-    env = ansible_env(cfg)
-    env["ANSIBLE_STDOUT_CALLBACK"] = "default"
-    p = subprocess.run(
-        cmd,
-        cwd=cfg.project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        stdin=subprocess.DEVNULL,
-    )
-    shutil.rmtree(d, ignore_errors=True)
+    try:
+        vf = os.path.join(d, "vars.yml")
+        write_vars(vf, "look")
+        cmd = [cfg.playbook_bin, playbook, "--list-hosts", "-e", "@" + vf]
+        if limit:
+            cmd += ["--limit", limit]
+        env = ansible_env(cfg)
+        env["ANSIBLE_STDOUT_CALLBACK"] = "default"
+        p = subprocess.run(
+            cmd,
+            cwd=cfg.project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+    finally:
+        _remove_scratch(d)
     if p.returncode != 0:
         raise ToolError(
             "could not list the hosts: %s"
@@ -1006,7 +1035,10 @@ class Approvals:
         try:
             with open(self.path) as f:
                 return json.load(f)
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            _diagnose("read approvals", exc)
             return {}
 
     def approved(self, h, playbook, targets):
@@ -1095,11 +1127,12 @@ def _stop_approver(proc):
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         else:
             proc.kill()
-    except (OSError, ProcessLookupError):
+    except (OSError, ProcessLookupError) as exc:
+        _diagnose("stop approver group", exc)
         try:
             proc.kill()
-        except OSError:
-            pass
+        except OSError as exc:
+            _diagnose("stop approver", exc)
 
 
 def cancel_approvers(request_id):
@@ -1169,7 +1202,8 @@ def ask(cfg, title, text, *, chat_message=None):
                 start_new_session=True,
             )
         except OSError as e:
-            return False, "approver failed to start: %s" % e
+            _diagnose("start approver", e)
+            return False, "approver failed to start: %s" % type(e).__name__
         try:
             if request_id is not None:
                 with _APPROVER_LOCK:
@@ -1179,11 +1213,12 @@ def ask(cfg, title, text, *, chat_message=None):
                 _stop_approver(proc)
                 try:
                     proc.communicate(timeout=5)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    _diagnose("drain cancelled approver", exc)
                 return False, "request cancelled"
             _, err = proc.communicate(request, timeout=600)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            _diagnose("wait for approver", exc)
             _stop_approver(proc)
             proc.communicate()
             return False, "approver timed out"
@@ -1410,7 +1445,7 @@ def imported_playbooks(project, entry):
         except (OSError, yaml.YAMLError) as e:
             raise ToolError(
                 "cannot read approved playbook dependency %s: %s"
-                % (rel, str(e).splitlines()[0])
+                % (rel, type(e).__name__)
             ) from e
         files[path] = data
         for play in docs if isinstance(docs, list) else ():
@@ -1597,7 +1632,8 @@ def params_schema(path):
     try:
         with open(path) as f:
             docs = yaml.load(f, Loader=lint.Loader)
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError) as exc:
+        _diagnose("parse parameters", exc)
         return {}
     if isinstance(docs, list) and docs and isinstance(docs[0], dict):
         p = (docs[0].get("vars") or {}).get("asm_params")
@@ -1871,7 +1907,8 @@ def routeros_commands(path):
     try:
         with open(path) as f:
             docs = yaml.load(f, Loader=lint.Loader) or []
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError) as exc:
+        _diagnose("read router commands", exc)
         return []
     out = []
 
@@ -1906,7 +1943,8 @@ def non_raw_tasks(path):
     try:
         with open(path) as f:
             docs = yaml.load(f, Loader=lint.Loader) or []
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError) as exc:
+        _diagnose("read raw tasks", exc)
         return []
     out = []
     meta = {
@@ -2043,7 +2081,8 @@ def posix_receipt(rc, text, job_id, expected, directory, reason=None):
             fmt = "%Y-%m-%dT%H:%M:%SZ"
             if time.strftime(fmt, time.strptime(last[1], fmt)) != last[1]:
                 return None
-        except ValueError:
+        except ValueError as exc:
+            _diagnose("parse receipt timestamp", exc)
             return None
     else:
         return None
@@ -2218,7 +2257,10 @@ def check_names(cfg, kind):
             for f in os.listdir(d)
             if f.endswith(ext) and CHECK_NAME_RE.match(f[: -len(ext)])
         )
-    except OSError:
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        _diagnose("list checks", exc)
         names = []
     return names
 
@@ -2486,8 +2528,8 @@ def pending_jobs(cfg):
                         data = src.read(18)
                         if re.fullmatch(rb"[0-9a-f]{8,16}\n", data):
                             prior = data[:-1].decode("ascii")
-            except OSError:
-                pass
+            except OSError as exc:
+                _diagnose("read pending hold", exc)
         jobs.add(prior)
     return sorted(jobs)
 
@@ -2595,7 +2637,8 @@ def retained_records(jobs, current=None):
                 record = json.load(stream, object_pairs_hook=unique_fields)
             if not isinstance(record, dict) or record.get("id") != name:
                 raise ValueError()
-        except (OSError, ValueError, RecursionError):
+        except (OSError, ValueError, RecursionError) as exc:
+            _diagnose("read retained job", exc)
             record = None
         yield name, record
 
@@ -2729,7 +2772,8 @@ class HostLocks:
             return []
         try:
             port = int(port)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _diagnose("parse lock port", exc)
             port = 22
         tags = set(self._host_tag(address, port))
         keys = []
@@ -2741,7 +2785,10 @@ class HostLocks:
                         continue
                     if tags.intersection(fields[0].lower().split(",")):
                         keys.append(fields[1] + " " + fields[2])
-        except OSError:
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            _diagnose("read host pins", exc)
             return []
         return keys
 
@@ -2758,7 +2805,10 @@ class HostLocks:
             return {}
         try:
             return hosts_of(load_inventory(self.cfg))
-        except (OSError, ValueError, TypeError, yaml.YAMLError):
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            _diagnose("read lock inventory", exc)
             return {}
 
     def acquire(self, hosts, inventory=None):
@@ -2804,7 +2854,8 @@ class HostLocks:
                         try:
                             with open(path) as f:
                                 owner = f.read().strip()
-                        except OSError:
+                        except OSError as exc:
+                            _diagnose("read lock owner", exc)
                             owner = ""
                         if owner and owner != host:
                             where = "%s (the same host as %s)" % (owner, host)
@@ -2846,8 +2897,8 @@ class HostLocks:
             # LOCK_UN would also unlock a surviving worker's duplicate.
             try:
                 os.close(fd)
-            except OSError:
-                pass
+            except OSError as exc:
+                _diagnose("close host lock", exc)
         self.fds = []
 
 
@@ -2984,7 +3035,8 @@ class Server:
     def _record_result(self, tool, **fields):
         try:
             self.audit.write(tool, **fields)
-        except (ToolError, OSError):
+        except (ToolError, OSError) as exc:
+            _diagnose("write audit", exc)
             self.audit_failed = True
 
     def _mutate(self, method, args):
@@ -3295,7 +3347,7 @@ class Server:
             cmd, capture_output=True, text=True, timeout=40, stdin=subprocess.DEVNULL
         )
         if not (os.path.exists(kh) and os.path.getsize(kh) > 0):
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError(
                 "could not reach %s as %s: %s"
                 % (address, look_u, (p.stderr.strip() or "no answer")[-400:])
@@ -3307,17 +3359,17 @@ class Server:
             len(row.split()) < 3 or row.split()[0].lower() not in labels
             for row in new_keys.splitlines()
         ):
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError("first-contact key does not match the requested route")
         result = subprocess.run(
             ["ssh-keygen", "-lf", "-"], input=new_keys, capture_output=True, text=True
         )
         fp = result.stdout.strip() if result.returncode == 0 else ""
         if not fp:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError("no valid SSH key fingerprint to display for approval")
         if p.returncode != 0:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError(
                 "%s answered but the %s account %s could not log in: %s"
                 % (
@@ -3328,21 +3380,21 @@ class Server:
                 )
             )
         if create_look and "SUDO-OK" not in p.stdout:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError(
                 "create_look needs a change account that can sudo without a password; %s cannot"
                 % change_u
             )
         warn = ""
         if kind == "linux" and "SYNOLOGY" in p.stdout:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError(
                 'this is a Synology NAS: add it with kind="synology" (DSM\'s Python is too old for '
                 "Ansible, so the server changes it over plain SSH, and DSM lets only administrators log in "
                 "over SSH, so look_user may be the same as change_user)"
             )
         if shared_ok:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise ToolError(
                 "look_user and change_user are two different accounts on the host: one that can only "
                 "read, one that can change things (sudo); the look account must not be root. "
@@ -3399,20 +3451,20 @@ class Server:
         if getattr(self.cfg, "ask_in_chat", None) is not None:
             message = host_approval_message(title, details + warn + allow, fp)
             if not message:
-                shutil.rmtree(d, ignore_errors=True)
+                _remove_scratch(d)
                 raise ToolError("no valid SSH key fingerprint to display for approval")
         ok, how = ask(self.cfg, title, text, chat_message=message)
         if not ok:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             reason = approval_stop(how)
             self._record_result("hosts", event="add-stopped")
             return "Not added: %s." % reason
         try:
             check_request(self.cfg)
         except ToolError:
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             raise
-        shutil.rmtree(d, ignore_errors=True)
+        _remove_scratch(d)
         # re-read under the lock: another add may have finished while this one waited for the user
         with state_lock(os.path.join(self.cfg.state, "inventory")):
             inv = load_inventory(self.cfg)
@@ -3662,14 +3714,15 @@ class Server:
                     what if okay else "FAILED: %s" % (st.get("msg") or err)[-300:],
                 )
             )
-        shutil.rmtree(d, ignore_errors=True)
+        _remove_scratch(d)
         return "\n".join(out)
 
     # ---- tool: look
     def _read_warning(self, event):
         try:
             self.audit.write("look", event=event)
-        except (ToolError, OSError):
+        except (ToolError, OSError) as exc:
+            _diagnose("write audit", exc)
             return self.audit_warning + "\n"
         return ""
 
@@ -4133,7 +4186,8 @@ class Server:
                         stdin=(lib + "\n" + script) if lib else script,
                     )
             except Exception as e:  # one host's failure must not hide the others
-                rc, body = 1, "check failed: %s" % e
+                _diagnose("run host check", e)
+                rc, body = 1, "check failed: %s" % type(e).__name__
             head = "check %s | %.1fs%s" % (
                 name,
                 time.time() - t0,
@@ -4218,7 +4272,7 @@ class Server:
         doc, err, rc = run_playbook(
             self.cfg, pb, vf, timeout=int(a.get("timeout") or 120)
         )
-        shutil.rmtree(d, ignore_errors=True)
+        _remove_scratch(d)
         if doc is None:
             raise ToolError("ansible failed: %s" % err[-2000:])
         per = {}
@@ -4369,7 +4423,7 @@ class Server:
                     timeout=60,
                     stdin=subprocess.DEVNULL,
                 )
-                shutil.rmtree(d, ignore_errors=True)
+                _remove_scratch(d)
                 msg.append(
                     "Syntax: ok."
                     if p.returncode == 0
@@ -4450,7 +4504,8 @@ class Server:
                         return b""
                     result.check_returncode()
                     return result.stdout
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, subprocess.SubprocessError) as exc:
+                    _diagnose("inspect project history", exc)
                     state = (
                         "file changed, commit unconfirmed; inspect Git status and history"
                         if changed
@@ -4654,7 +4709,7 @@ class Server:
         doc, err, rc = run_playbook(
             self.cfg, path, vf, limit=limit, check=True, timeout=600, extra=tag_args
         )
-        shutil.rmtree(d, ignore_errors=True)
+        _remove_scratch(d)
         if doc is None:
             raise ToolError("the plan could not run: %s" % err[-2500:])
         plan = summarize_plan(doc)
@@ -4826,7 +4881,7 @@ class Server:
             runner.cfg = stage_project(self.cfg, rel, directory)
             return runner._plan_text(a)
         finally:
-            shutil.rmtree(directory, ignore_errors=True)
+            _remove_scratch(directory)
 
     def _background(self, kind, label, fn, a, still, *, wait_for_result=True):
         """Run fn in a thread; answer within wait_s, else a job id (a desktop call waits ~80 s at most)."""
@@ -4859,11 +4914,13 @@ class Server:
                             outcome["checked_exit"] = True
                         outcome["text"] = "Plan job: %s\n%s" % (job_id, result)
             except ToolError as e:
+                _diagnose("run background tool", e)
                 outcome = {"status": "failed", "error": str(e)}
             except Exception as e:  # noqa: BLE001 - reported to the caller, not raised in a thread
+                _diagnose("run background tool", e)
                 outcome = {
                     "status": "failed",
-                    "error": "%s: %s" % (type(e).__name__, e),
+                    "error": type(e).__name__,
                 }
             j = self._load_job(job_id)
             j.update(outcome, finished=time.time())
@@ -4994,7 +5051,7 @@ class Server:
             runner.cfg = stage_project(self.cfg, rel, directory)
             job_id, ready = runner._start_apply(a, directory)
         except Exception:
-            shutil.rmtree(directory, ignore_errors=True)
+            _remove_scratch(directory)
             raise
         if self._load_job(job_id).get("approval") != "chat":
             # An external approver asks from inside this call and the plugin binds the card to it;
@@ -5543,7 +5600,10 @@ class Server:
             if verifier.returncode == 0:
                 locks.settle(job_id, targets, results)
         except Exception as e:
-            error = "%s: %s" % (type(e).__name__, e)
+            _diagnose("run guarded job", e)
+            error = type(e).__name__
+            if isinstance(e, ToolError):
+                error += ": " + str(e)
             if dispatched:
                 self._set(
                     job_id,
@@ -5567,7 +5627,7 @@ class Server:
             if locks is not None:
                 locks.release()
             if directory is not None:
-                shutil.rmtree(directory, ignore_errors=True)
+                _remove_scratch(directory)
             ready.set()
 
     def _kind_of(self, targets):
@@ -6126,6 +6186,7 @@ class Server:
                     host_vars, user, kh, "/export terse", key=key, timeout=120
                 )
             except (OSError, UnicodeError) as exc:
+                _diagnose("export router configuration", exc)
                 note("%s: export failed (%s)" % (host, type(exc).__name__))
                 return None
             if not ok or re.search(r"(?im)^\s*#\s*error\b", text):
@@ -6165,6 +6226,7 @@ class Server:
             try:
                 sess.open()
             except Exception as e:
+                _diagnose("enter safe mode", e)
                 r.update(
                     outcome="not-armed",
                     detail="could not enter Safe Mode (%s)" % type(e).__name__,
@@ -6202,6 +6264,7 @@ class Server:
                     writer_deadline=expires - min(2, window * 0.1),
                 )
             except Exception as exc:
+                _diagnose("run router playbook", exc)
                 doc = None
                 r["writer_error"] = type(exc).__name__
             finally:
@@ -6219,6 +6282,7 @@ class Server:
             try:
                 self._routeros_checks(r, host, hv, doc, rc, checks, expires)
             except Exception as exc:
+                _diagnose("verify router change", exc)
                 r.update(
                     outcome="unverified",
                     detail="execution or checks interrupted (%s)" % type(exc).__name__,
@@ -6234,6 +6298,7 @@ class Server:
                         timeout=min(10, max(0, expires - time.monotonic()))
                     )
                 except Exception as exc:
+                    _diagnose("probe safe mode", exc)
                     sess.revert()
                     r.update(
                         outcome="unverified",
@@ -6258,6 +6323,7 @@ class Server:
                         try:
                             r["released"] = sess.commit(expires)
                         except routeros.ConsoleError as exc:
+                            _diagnose("release safe mode", exc)
                             sess.kill()
                             r.update(
                                 outcome="unverified",
@@ -6319,7 +6385,8 @@ class Server:
     def _complete_job(self, job_id, job):
         try:
             self.audit.finish(job_id, job["results"])
-        except (ToolError, OSError):
+        except (ToolError, OSError) as exc:
+            _diagnose("audit job", exc)
             job["audit_failed"] = True
         self._save_job(job)
 
@@ -6463,7 +6530,8 @@ class Server:
                 )
             ):
                 raise ValueError()
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError) as exc:
+            _diagnose("validate job record", exc)
             return False
         return True
 
@@ -6614,7 +6682,7 @@ class Server:
             vf = os.path.join(d, "vars.yml")
             write_vars(vf, "change")
             rdoc, err, rc = run_playbook(self.cfg, pb, vf, timeout=120)
-            shutil.rmtree(d, ignore_errors=True)
+            _remove_scratch(d)
             for h in failed_mid:
                 e = (
                     ((rdoc or {}).get("tasks") or [{}])[-1].get("hosts", {}).get(h, {})
@@ -6680,7 +6748,7 @@ class Server:
                         elif parts[0] == "revert-failed" and entry.get("id") == job_id:
                             results[host].update(outcome="revert-failed", detail=last)
             finally:
-                shutil.rmtree(d, ignore_errors=True)
+                _remove_scratch(d)
         check_settlement(
             job_id, job["targets"], results, observation, job.get("observer_plan")
         )
@@ -6766,7 +6834,10 @@ class Server:
             try:
                 with open(os.path.join(jd, "progress.log")) as f:
                     prog = f.read().splitlines()[-12:]
-            except OSError:
+            except FileNotFoundError:
+                prog = []
+            except OSError as exc:
+                _diagnose("read progress", exc)
                 prog = []
             lines.append("Still running. Latest:")
             lines.extend("  " + x for x in prog)
@@ -6914,7 +6985,8 @@ class Server:
         for jid in os.listdir(self.cfg.jobs):
             try:
                 job = self._load_job(jid)
-            except ToolError:
+            except ToolError as exc:
+                _diagnose("read job history", exc)
                 continue
             if self._displayable_job(job, jid):
                 yield job
@@ -7034,12 +7106,13 @@ class Server:
                     check_inventory(job_cfg)
                 doc, err, rc = run_playbook(job_cfg, pb, vf, timeout=120)
             finally:
-                shutil.rmtree(d, ignore_errors=True)
+                _remove_scratch(d)
             # Emergency recovery must remain available even with a damaged log.
             try:
                 self.audit.write("job", event=action, job=job_id)
                 warning = ""
-            except (ToolError, OSError):
+            except (ToolError, OSError) as exc:
+                _diagnose("audit recovery", exc)
                 warning = self.audit_warning + "\n"
             if doc is None:
                 raise ToolError(err[-1500:])
@@ -7266,7 +7339,8 @@ try {
     def t_status(self, a):
         try:
             count = len(hosts_of(load_inventory(self.cfg)))
-        except ToolError:
+        except ToolError as exc:
+            _diagnose("count hosts", exc)
             count = None
         holds = pending_jobs(self.cfg)
         observer_mode = getattr(self.cfg, "observer_socket", None) is not None
@@ -7341,7 +7415,8 @@ try {
         elif a.get("hosts"):
             try:
                 guard_status = self.t_look({"hosts": a["hosts"], "read": "guard"})
-            except ToolError:
+            except ToolError as exc:
+                _diagnose("read guard", exc)
                 lines.append("host checks unavailable: guard read failed")
             else:
                 lines.append("\nSafety net on the hosts:\n" + guard_status)
@@ -7932,7 +8007,8 @@ def main():
             continue
         try:
             req = json.loads(line)
-        except ValueError:
+        except ValueError as exc:
+            _diagnose("decode request", exc)
             send(
                 {
                     "jsonrpc": "2.0",
@@ -7954,7 +8030,8 @@ def main():
                 if stopped:
                     try:
                         server.audit.write("approval-cancel", event="withdrawn")
-                    except (ToolError, OSError):
+                    except (ToolError, OSError) as exc:
+                        _diagnose("audit request", exc)
                         print(server.audit_warning, file=sys.stderr)
             continue
         if rid is None:
@@ -8050,9 +8127,11 @@ def main():
                         check_request(runner.cfg)
                         text, err = getattr(runner, handlers[name])(args), False
                 except ToolError as e:
+                    _diagnose("run tool", e)
                     text, err = str(e), True
                 except Exception as e:  # report, don't die
-                    text, err = "internal error: %s: %s" % (type(e).__name__, e), True
+                    _diagnose("run tool", e)
+                    text, err = "internal error: %s" % type(e).__name__, True
                 try:
                     if (
                         request is not None

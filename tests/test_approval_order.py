@@ -1,6 +1,7 @@
 """Apply asks before remote work and arms the guard only after a successful dry run."""
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -26,14 +27,7 @@ class ApprovalOrderTest(unittest.TestCase):
         cfg = self.server.cfg
         cfg.playbook_bin = sys.executable
         script = Path(cfg.project, "writer.py")
-        script.write_text("""import os, time
-if not os.fork():
-    open('started', 'w').close()
-    time.sleep(1.3)
-    open('late', 'w').close()
-else:
-    time.sleep(5)
-""")
+        script.write_text(self.writer_fixture)
         session = Mock(state="safe", exited=False)
         events = []
         kill = os.killpg
@@ -59,30 +53,63 @@ else:
         self.assertEqual(session.state, "reverted")
         session.commit.assert_not_called()
         self.assertEqual(self.server._save_job.call_args.args[0]["results"]["web"]["outcome"], "unverified")
-        time.sleep(1.4)
-        self.assertFalse(Path(cfg.project, "late").exists())
+        self.check_writer_stopped("started")
 
-    def test_router_writer_closed_pipes(self):
-        script = """import os, time, sys
+    # A slow parent can still be running when a fixed sleep expires. Only allow the
+    # child to attempt its late write after the controller has returned.
+    writer_fixture = """import fcntl, os, sys, time
+code = sys.argv[1]
+label = "child" + code if code in ("0", "1") else "started"
 if os.fork() == 0:
     os.close(1)
     os.close(2)
-    open('child' + sys.argv[1], 'w').close()
-    time.sleep(0.7)
-    open('late', 'w').close()
+    with open(label + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        open(label, "w").close()
+        end = time.monotonic() + 15
+        while not os.path.exists(label + ".release") and time.monotonic() < end:
+            time.sleep(0.01)
+        suffix = ".late" if os.path.exists(label + ".release") else ".expired"
+        open(label + suffix, "w").close()
 else:
-    while not os.path.exists('child' + sys.argv[1]):
+    if label == "started":
+        time.sleep(15)
+    end = time.monotonic() + 10
+    while not os.path.exists(label) and time.monotonic() < end:
         time.sleep(0.01)
-    sys.exit(int(sys.argv[1]))
+    sys.exit(int(code))
 """
+
+    def check_writer_stopped(self, label):
+        root = Path(self.server.cfg.project)
+        self.assertTrue((root / label).exists())
+        (root / (label + ".release")).touch()
+        with (root / (label + ".lock")).open() as lock:
+            end = time.monotonic() + 3
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), end, "child still holding its lock")
+                    time.sleep(0.01)
+        self.assertFalse((root / (label + ".expired")).exists(), "fixture deadline expired")
+        self.assertFalse((root / (label + ".late")).exists(), "late write after return")
+
+    def test_router_writer_closed_pipes(self):
         with patch.object(asm.subprocess, "Popen", self.real_popen):
             for code in (0, 1):
-                result = asm.routeros.run_writer([sys.executable, "-c", script, str(code)],
+                result = asm.routeros.run_writer([sys.executable, "-c", self.writer_fixture, str(code)],
                                                  cwd=self.server.cfg.project, env=os.environ.copy(),
                                                  expires=time.monotonic() + 10)
                 self.assertEqual(result.returncode, code)
-        time.sleep(0.8)
-        self.assertFalse(Path(self.server.cfg.project, "late").exists())
+                self.check_writer_stopped("child" + str(code))
+
+    def test_router_writer_detects_unprotected_child(self):
+        with self.real_popen([sys.executable, "-c", self.writer_fixture, "0"], cwd=self.server.cfg.project) as parent:
+            self.assertEqual(parent.wait(timeout=12), 0)
+        with self.assertRaisesRegex(AssertionError, "late write after return"):
+            self.check_writer_stopped("child0")
 
     def test_router_writer_cleanup_failure(self):
         for denied in (False, True):

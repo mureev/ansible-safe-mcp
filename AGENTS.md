@@ -1,7 +1,11 @@
-# Ansible Safe MCP
+# RollbackTimer + Ansible Safe MCP
 
 Start with the [README](README.md) for the Python stdio server, Ansible collection and SSH dependencies.
 Use the [task guide](docs/task-guide.md) for project setup, platform limits, rollback coverage and examples.
+
+For standalone Linux playbooks, start with the [RollbackTimer collection](collections/ansible_collections/rollbacktimer/guard/README.md).
+For MCP changes, [choose an existing playbook](docs/task-guide.md#project-setup) with `playbook(action="list")`
+and `playbook(action="read", path=...)` before considering a new play or one-off.
 
 ## Install
 

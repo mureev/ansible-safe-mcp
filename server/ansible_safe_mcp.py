@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Constantine Mureev
 # MIT License (see LICENSE)
-"""ansible-safe-mcp: run Ansible from Claude. Every change undoes itself unless it's confirmed.
+"""Ansible Safe MCP previews and runs playbooks with scoped approvals.
 
-A local stdio MCP server. Reads use the configured look account; changes run once their playbook version is
-approved, under the rollbacktimer.guard safety net: a revert timer on the host, cancelled only after a fresh
-connection proves the host still works.
+The local stdio server uses the configured look account for reads. On Linux,
+rollbacktimer.guard arms a host timer before changes. Confirmation requires
+a fresh connection and the configured checks. Verify any recovery independently.
 
 Needs Python 3.10+ with ansible-core 2.17+ (and PyYAML, which ansible-core brings) in the same environment.
 """

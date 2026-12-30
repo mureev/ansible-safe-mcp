@@ -26,8 +26,6 @@ approve_also: [../stacks]
 
 ## How a change runs
 
-![Five gates between Claude and your hosts](gates.svg)
-
 For an ordinary apply, a separate plan is optional. [Observer mode](observer.md) requires a reviewed plan
 and both IDs even with saved approval. Pass `planId` and `jobId` from the same attempt as
 `plan_id` and `plan_job_id`. Check the final settle result after host confirmation. If recovery is
@@ -73,7 +71,8 @@ already-running services or through external APIs need their own recovery proced
 
 ## What it looks like
 
-<img src="readme-session.svg" width="760" alt="A Claude session where a router change that cut SSH undid itself at the deadline.">
+These examples illustrate decisions in an MCP client. For a live Linux exercise, use the
+[standalone RollbackTimer lab](../rollbacktimer/lab/README.md).
 
 **A routine change**
 
@@ -85,15 +84,13 @@ already-running services or through external APIs need their own recovery proced
 > **Claude:** web-1: armed (10 min), applied, nginx and the app answer over a fresh connection, confirmed.
 > web-2: same, confirmed. Both done; nothing left pending.
 
-**A change that would have locked you out**
+**A failed Linux deployment**
 
-> **You:** Move the router's management to VLAN 99 and stop SSH on the LAN.
+> **You:** Update the web configuration. Check the health endpoint before confirming.
 >
-> **Claude:** *(plan)* 3 changes on edge-router. Approve? → applied under a 10-minute window → a fresh SSH
-> connection times out, so I can't confirm. The rollback is due at 21:14. I will check the result then.
->
-> *(ten minutes later)* edge-router is reachable again and reports change `7f3a` reverted at 21:14. The plan had no
-> untagged port for this Mac on VLAN 99. Here is the fixed plan.
+> **Agent:** I can still log in, but the configured URL check failed. I requested rollback.
+> Before trying again, I’ll match the guard result to this job and check the restored
+> configuration and health endpoint through a fresh connection.
 
 **Remote hands, for the one-off job outside observer mode**
 
@@ -179,7 +176,7 @@ lose before a change that touches it; the plan says when a playbook does.
 | **Red Hat's Ansible development tools MCP server** (in the VS Code extension) | For writing playbooks: lint, scaffold, docs. No rollback, no host management, no approval model. A good companion to this one. |
 | **Community `ansible-mcp` servers** | Thin wrappers around `ansible-playbook`. They either never ask or ask about everything, have no rollback, and run whatever playbook Claude wrote, including the parts that execute on your Mac. |
 | **Claude Code on the server** | One host at a time, Linux or macOS only, no routers, and no undo when the change cuts its own connection. |
-| **Plain Ansible with `block`/`rescue`** | The rescue runs on the controller. If the change cut the controller off, it never runs. |
+| **Plain Ansible with `block`/`rescue`** | A failed task can trigger `rescue`. An [unreachable host](https://docs.ansible.com/projects/ansible/latest/playbook_guide/playbooks_blocks.html#handling-errors-with-blocks) does not. A timer armed on the host can still run. |
 
 ## The collection: rollback for any Ansible user
 

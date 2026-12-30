@@ -5,7 +5,7 @@
 1. Ask other clients to stop dispatch. Use `status`, then `job` for every pending change.
    Resolve active timers and uncertain results before replacing any implementation.
 2. Keep the prior reviewed source and protect the existing project and state directories.
-   Follow [installation](../AGENTS.md#install) from the selected version. Reconnect each client.
+   Follow [installation](task-guide.md#install) from the selected version. Reconnect each client.
 3. On macOS check installed files with `bash install.sh --check`. Check the handshake.
    For chat approvals, run `approval_probe` and deliberately decline. Clients without MCP forms
    may report `unsupported`. Test other approval channels separately with a deliberate rejection
@@ -21,7 +21,7 @@
 |---|---|
 | Enrollment and connection test | The configured accounts. Setup can change privileges. Verify the pinned identity independently. |
 | Built-in reads | The configured look account. Its actual rights depend on the platform and enrollment. A shared administrator account can write. |
-| Saved checks | See [checks](../AGENTS.md#checks). Read-only intent does not constrain a privileged script. |
+| Saved checks | See [checks](task-guide.md#checks). Read-only intent does not constrain a privileged script. |
 | Plan, change and recovery | The change account may be used for dry runs as well as writes. A preview of raw commands does not execute them. |
 | Backup | May use administrator credentials to export configuration or read protected files. Keep the output private. |
 

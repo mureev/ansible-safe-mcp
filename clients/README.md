@@ -14,6 +14,13 @@ MCP elicitation needs one. `ASM_APPROVER` is the general seam for those: the ser
 `{"title", "text"}` on stdin and treats exit 0 as approval, exit 1 as a decline and anything else as a broken
 channel. The full contract is [docs/approvers.md](../docs/approvers.md).
 
-A saved local approval still decides **whether** the server asks: an unchanged playbook version never prompts, and a
-channel that cannot ask denies the change rather than applying it. An external approver's yes is not saved, so that
-channel asks for each run.
+## When the server asks
+
+Clients sharing server state can reuse a signed local approval for a matching version and scope.
+For an apply, check the captured inputs, approved host set, tags, checks, rollback paths and services
+in the [task guide](../docs/task-guide.md#how-a-change-runs). A different scope can require approval
+even if the playbook file is unchanged. [Project checks](../docs/task-guide.md#checks) have their own scope.
+
+A Codex form or external approver authorizes one operation. With chat approvals enabled,
+[policy](../docs/chat-approval.md#enable-in-codex) can require a fresh decision even on an exact match.
+If a required decision is unavailable, the operation stops.

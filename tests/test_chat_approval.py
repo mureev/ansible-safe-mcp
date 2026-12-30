@@ -1,4 +1,5 @@
 """Exercise MCP chat approvals over stdio with a scripted client and no SSH."""
+
 import json
 import os
 from pathlib import Path
@@ -11,27 +12,39 @@ import threading
 import unittest
 from unittest.mock import patch
 
-SERVER = Path(__file__).resolve().parents[1] / 'server/ansible_safe_mcp.py'
+SERVER = Path(__file__).resolve().parents[1] / "server/ansible_safe_mcp.py"
 
 
 class ChatApprovalTest(unittest.TestCase):
-    def start(self, capability, version='2025-11-25', *, apply_fixture=False):
+    def start(self, capability, version="2025-11-25", *, apply_fixture=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         folder = Path(temporary.name)
-        self.state = folder / 'state'
-        entry = [__file__, '--apply-fixture'] if apply_fixture else [str(SERVER)]
-        self.process = subprocess.Popen([sys.executable, '-B', *entry], text=True, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        env={**os.environ, 'ASM_STATE': str(self.state),
-                                             'ASM_PROJECT': str(folder / 'project')})
+        self.state = folder / "state"
+        entry = [__file__, "--apply-fixture"] if apply_fixture else [str(SERVER)]
+        self.process = subprocess.Popen(
+            [sys.executable, "-B", *entry],
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={
+                **os.environ,
+                "ASM_STATE": str(self.state),
+                "ASM_PROJECT": str(folder / "project"),
+            },
+        )
         self.addCleanup(self.close)
         self.messages = Queue()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
-        self.send(id=1, method='initialize', params={'protocolVersion': version, 'capabilities': capability})
-        self.assertEqual(self.receive()['result']['protocolVersion'], version)
-        self.send(method='notifications/initialized')
+        self.send(
+            id=1,
+            method="initialize",
+            params={"protocolVersion": version, "capabilities": capability},
+        )
+        self.assertEqual(self.receive()["result"]["protocolVersion"], version)
+        self.send(method="notifications/initialized")
 
     def read(self):
         for line in self.process.stdout:
@@ -46,284 +59,433 @@ class ChatApprovalTest(unittest.TestCase):
             stream.close()
 
     def send(self, **message):
-        self.process.stdin.write(json.dumps({'jsonrpc': '2.0', **message}) + '\n')
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
         self.process.stdin.flush()
 
     def receive(self):
         return self.messages.get(timeout=8)
 
     def probe(self, request_id):
-        self.send(id=request_id, method='tools/call', params={'name': 'approval_probe', 'arguments': {'timeout_s': 5}})
+        self.send(
+            id=request_id,
+            method="tools/call",
+            params={"name": "approval_probe", "arguments": {"timeout_s": 5}},
+        )
         return self.receive()
 
     def assert_outcome(self, result, tool_id, state):
-        self.assertEqual(result['id'], tool_id)
-        self.assertFalse(result['result']['isError'])
-        self.assertEqual(result['result']['content'][0]['text'], f'Chat approval test: {state}. No hosts were contacted.')
+        self.assertEqual(result["id"], tool_id)
+        self.assertFalse(result["result"]["isError"])
+        self.assertEqual(
+            result["result"]["content"][0]["text"],
+            f"Chat approval test: {state}. No hosts were contacted.",
+        )
 
     def test_explicit_decision_is_returned_to_the_originating_tool(self):
-        self.start({'elicitation': {'form': {}}})
+        self.start({"elicitation": {"form": {}}})
         first = self.probe(2)
         second = self.probe(3)
-        self.assertEqual(first['method'], 'elicitation/create')
-        self.assertEqual(first['params']['mode'], 'form')
-        self.assertEqual(first['params']['requestedSchema']['required'], ['decision'])
-        self.assertNotEqual(first['id'], second['id'])
-        self.send(id=second['id'], result={'action': 'accept', 'content': {'decision': 'Approve once'}})
-        self.assert_outcome(self.receive(), 3, 'approved')
-        self.send(id=first['id'], result={'action': 'accept', 'content': {'decision': 'Decline'}})
-        self.assert_outcome(self.receive(), 2, 'declined')
+        self.assertEqual(first["method"], "elicitation/create")
+        self.assertEqual(first["params"]["mode"], "form")
+        self.assertEqual(first["params"]["requestedSchema"]["required"], ["decision"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.send(
+            id=second["id"],
+            result={"action": "accept", "content": {"decision": "Approve once"}},
+        )
+        self.assert_outcome(self.receive(), 3, "approved")
+        self.send(
+            id=first["id"],
+            result={"action": "accept", "content": {"decision": "Decline"}},
+        )
+        self.assert_outcome(self.receive(), 2, "declined")
 
     def test_bare_automatic_accept_is_invalid(self):
-        self.start({'elicitation': {}})
+        self.start({"elicitation": {}})
         request = self.probe(2)
-        self.send(id=request['id'], result={'action': 'accept', 'content': {}})
-        self.assert_outcome(self.receive(), 2, 'invalid')
+        self.send(id=request["id"], result={"action": "accept", "content": {}})
+        self.assert_outcome(self.receive(), 2, "invalid")
 
     def test_missing_form_support_is_reported_without_request(self):
-        self.start({'elicitation': {'url': {}}})
-        self.assert_outcome(self.probe(2), 2, 'unsupported')
+        self.start({"elicitation": {"url": {}}})
+        self.assert_outcome(self.probe(2), 2, "unsupported")
 
     def test_client_decline_does_not_claim_the_user_declined(self):
-        self.start({'elicitation': {'form': {}}})
+        self.start({"elicitation": {"form": {}}})
         card = self.probe(2)
-        self.send(id=card['id'], result={'action': 'decline'})
-        self.assert_outcome(self.receive(), 2, 'not-approved')
+        self.send(id=card["id"], result={"action": "decline"})
+        self.assert_outcome(self.receive(), 2, "not-approved")
 
     def test_legacy_form_omits_mode(self):
-        self.start({'elicitation': {}}, '2025-06-18')
+        self.start({"elicitation": {}}, "2025-06-18")
         request = self.probe(2)
-        self.assertNotIn('mode', request['params'])
-        self.send(id=request['id'], result={'action': 'cancel'})
-        self.assert_outcome(self.receive(), 2, 'dismissed')
+        self.assertNotIn("mode", request["params"])
+        self.send(id=request["id"], result={"action": "cancel"})
+        self.assert_outcome(self.receive(), 2, "dismissed")
 
     def test_parent_cancellation_cancels_the_card(self):
-        self.start({'elicitation': {}})
+        self.start({"elicitation": {}})
         request = self.probe(2)
-        self.send(method='notifications/cancelled', params={'requestId': 2})
+        self.send(method="notifications/cancelled", params={"requestId": 2})
         cancellation = self.receive()
-        self.assertEqual(cancellation['method'], 'notifications/cancelled')
-        self.assertEqual(cancellation['params']['requestId'], request['id'])
-        self.send(id=request['id'], result={'action': 'accept', 'content': {'decision': 'Approve once'}})
-        self.send(id=3, method='ping')
-        self.assertEqual(self.receive()['id'], 3)
+        self.assertEqual(cancellation["method"], "notifications/cancelled")
+        self.assertEqual(cancellation["params"]["requestId"], request["id"])
+        self.send(
+            id=request["id"],
+            result={"action": "accept", "content": {"decision": "Approve once"}},
+        )
+        self.send(id=3, method="ping")
+        self.assertEqual(self.receive()["id"], 3)
 
     def test_timeout_removes_card_and_ignores_late_decision(self):
-        self.start({'elicitation': {}})
+        self.start({"elicitation": {}})
         request = self.probe(2)
         cancellation = self.receive()
-        self.assertEqual(cancellation['method'], 'notifications/cancelled')
-        self.assertEqual(cancellation['params']['requestId'], request['id'])
-        self.assert_outcome(self.receive(), 2, 'expired')
-        self.send(id=request['id'], result={'action': 'accept', 'content': {'decision': 'Approve once'}})
-        self.send(id=3, method='ping')
-        self.assertEqual(self.receive()['id'], 3)
+        self.assertEqual(cancellation["method"], "notifications/cancelled")
+        self.assertEqual(cancellation["params"]["requestId"], request["id"])
+        self.assert_outcome(self.receive(), 2, "expired")
+        self.send(
+            id=request["id"],
+            result={"action": "accept", "content": {"decision": "Approve once"}},
+        )
+        self.send(id=3, method="ping")
+        self.assertEqual(self.receive()["id"], 3)
 
-    def test_apply_requires_fresh_card_and_rejects_replayed_or_cancelled_decisions(self):
-        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
-        apply = {'name': 'apply', 'arguments': {'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'wait_s': 0}}
-        approved = {'action': 'accept', 'content': {'decision': 'Approve once'}}
+    def test_apply_requires_fresh_card_and_rejects_replayed_or_cancelled_decisions(
+        self,
+    ):
+        self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+        apply = {
+            "name": "apply",
+            "arguments": {
+                "playbook": "playbooks/demo.yml",
+                "limit": "fixture",
+                "wait_s": 0,
+            },
+        }
+        approved = {"action": "accept", "content": {"decision": "Approve once"}}
 
-        self.send(id=2, method='tools/call', params=apply)
+        self.send(id=2, method="tools/call", params=apply)
         first = self.receive()
-        self.assertEqual(first['method'], 'elicitation/create')
-        self.assertEqual(first['params']['message'], 'Run once on fixture?\ndemo.yml\nRollback · 10m')
-        self.send(id=first['id'], result={'action': 'decline'})
+        self.assertEqual(first["method"], "elicitation/create")
+        self.assertEqual(
+            first["params"]["message"], "Run once on fixture?\ndemo.yml\nRollback · 10m"
+        )
+        self.send(id=first["id"], result={"action": "decline"})
         response = self.receive()
-        self.assertEqual(response['id'], 2)
-        self.assertTrue(response['result']['isError'])
-        self.assertIn('nothing ran', response['result']['content'][0]['text'])
-        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+        self.assertEqual(response["id"], 2)
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("nothing ran", response["result"]["content"][0]["text"])
+        self.assertEqual(list((self.state / "jobs").iterdir()), [])
 
-        self.send(id=3, method='tools/call', params=apply)
+        self.send(id=3, method="tools/call", params=apply)
         second = self.receive()
-        self.assertNotEqual(first['id'], second['id'])
-        self.send(id=first['id'], result=approved)
-        self.send(id=4, method='ping')
-        self.assertEqual(self.receive()['id'], 4)
-        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
-        self.send(method='notifications/cancelled', params={'requestId': 3})
+        self.assertNotEqual(first["id"], second["id"])
+        self.send(id=first["id"], result=approved)
+        self.send(id=4, method="ping")
+        self.assertEqual(self.receive()["id"], 4)
+        self.assertEqual(list((self.state / "jobs").iterdir()), [])
+        self.send(method="notifications/cancelled", params={"requestId": 3})
         cancellation = self.receive()
-        self.assertEqual(cancellation['method'], 'notifications/cancelled')
-        self.assertEqual(cancellation['params']['requestId'], second['id'])
-        self.send(id=second['id'], result=approved)
+        self.assertEqual(cancellation["method"], "notifications/cancelled")
+        self.assertEqual(cancellation["params"]["requestId"], second["id"])
+        self.send(id=second["id"], result=approved)
 
-        self.send(id=5, method='tools/call', params=apply)
+        self.send(id=5, method="tools/call", params=apply)
         third = self.receive()
-        self.assertNotEqual(second['id'], third['id'])
-        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
-        self.send(id=third['id'], result=approved)
+        self.assertNotEqual(second["id"], third["id"])
+        self.assertEqual(list((self.state / "jobs").iterdir()), [])
+        self.send(id=third["id"], result=approved)
         response = self.receive()
-        self.assertEqual(response['id'], 5)
-        self.assertFalse(response['result']['isError'])
-        job = re.search(r'Job ([a-f0-9]+)', response['result']['content'][0]['text'])[1]
-        self.send(id=6, method='tools/call', params={'name': 'job', 'arguments': {'id': job, 'wait_s': 5}})
+        self.assertEqual(response["id"], 5)
+        self.assertFalse(response["result"]["isError"])
+        job = re.search(r"Job ([a-f0-9]+)", response["result"]["content"][0]["text"])[1]
+        self.send(
+            id=6,
+            method="tools/call",
+            params={"name": "job", "arguments": {"id": job, "wait_s": 5}},
+        )
         response = self.receive()
-        self.assertIn('fixture stopped before SSH', response['result']['content'][0]['text'])
-        self.assertNotIn('planId', response['result']['structuredContent'])
+        self.assertIn(
+            "fixture stopped before SSH", response["result"]["content"][0]["text"]
+        )
+        self.assertNotIn("planId", response["result"]["structuredContent"])
 
-        self.send(id=7, method='tools/call', params=apply)
+        self.send(id=7, method="tools/call", params=apply)
         retry = self.receive()
-        self.assertEqual(retry['method'], 'elicitation/create')
-        self.assertNotEqual(retry['id'], third['id'])
-        self.send(id=retry['id'], result={'action': 'cancel'})
+        self.assertEqual(retry["method"], "elicitation/create")
+        self.assertNotEqual(retry["id"], third["id"])
+        self.send(id=retry["id"], result={"action": "cancel"})
         response = self.receive()
-        self.assertTrue(response['result']['isError'])
-        self.assertEqual([path.name for path in (self.state / 'jobs').iterdir()], [job])
+        self.assertTrue(response["result"]["isError"])
+        self.assertEqual([path.name for path in (self.state / "jobs").iterdir()], [job])
 
     def test_apply_card_stays_short_and_plan_shows_the_full_scope(self):
-        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        self.start({"elicitation": {"form": {}}}, apply_fixture=True)
         args = {
-            'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'window': '35m',
-            'why': 'Проверить копию приложения.\n\nВременное окружение.',
-            'checks': ['ssh', 'url:https://example.invalid/health'],
-            'paths': ['/var/lib/example/restore.json'], 'services': ['example.service']}
-        self.send(id=2, method='tools/call', params={'name': 'plan', 'arguments': args})
-        plan = self.receive()['result']
-        self.assertFalse(plan['isError'])
-        details = plan['content'][0]['text']
-        self.assertRegex(details, r'playbooks/demo\.yml on fixture\nversion [a-f0-9]{12}:')
-        self.assertIn('Why · Проверить копию приложения. Временное окружение.', details)
-        self.assertIn('Rollback window · 35m', details)
-        self.assertIn('Verification\n• ssh\n• url:https://example.invalid/health', details)
-        self.assertIn('Additional rollback paths\n• /var/lib/example/restore.json', details)
-        self.assertIn('Restart on rollback\n• example.service', details)
+            "playbook": "playbooks/demo.yml",
+            "limit": "fixture",
+            "window": "35m",
+            "why": "Проверить копию приложения.\n\nВременное окружение.",
+            "checks": ["ssh", "url:https://example.invalid/health"],
+            "paths": ["/var/lib/example/restore.json"],
+            "services": ["example.service"],
+        }
+        self.send(id=2, method="tools/call", params={"name": "plan", "arguments": args})
+        plan = self.receive()["result"]
+        self.assertFalse(plan["isError"])
+        details = plan["content"][0]["text"]
+        self.assertRegex(
+            details, r"playbooks/demo\.yml on fixture\nversion [a-f0-9]{12}:"
+        )
+        self.assertIn("Why · Проверить копию приложения. Временное окружение.", details)
+        self.assertIn("Rollback window · 35m", details)
+        self.assertIn(
+            "Verification\n• ssh\n• url:https://example.invalid/health", details
+        )
+        self.assertIn(
+            "Additional rollback paths\n• /var/lib/example/restore.json", details
+        )
+        self.assertIn("Restart on rollback\n• example.service", details)
 
-        plan_id = re.search(r'^Plan ID: ([a-f0-9]{64})$', details, re.MULTILINE).group(1)
-        summary = plan['structuredContent']
-        self.assertEqual(summary['kind'], 'plan')
-        self.assertEqual(summary['status'], 'done')
-        self.assertEqual(summary['playbook'], 'playbooks/demo.yml')
-        self.assertEqual(summary['targets'], ['fixture'])
-        self.assertRegex(summary['version'], r'^[a-f0-9]{64}$')
-        self.assertEqual(summary['planId'], plan_id)
-        self.assertEqual(summary['windowSeconds'], 2100)
-        self.assertEqual(summary['outcomes'], {'fixture': 'no-result'})
-        self.send(id=8, method='tools/call', params={'name': 'job', 'arguments': {'id': summary['jobId']}})
-        completed = self.receive()['result']
-        self.assertEqual(completed['structuredContent'], summary)
-        self.assertEqual(completed['content'], plan['content'])
-        self.send(id=9, method='tools/call', params={'name': 'job', 'arguments': {'action': 'list'}})
-        self.assertEqual(self.receive()['result']['structuredContent'], {'jobs': [summary]})
-        reviewed = {**args, 'plan_id': plan_id}
-        self.send(id=3, method='tools/call', params={'name': 'apply', 'arguments': {**reviewed, 'window': '40m'}})
+        plan_id = re.search(r"^Plan ID: ([a-f0-9]{64})$", details, re.MULTILINE).group(
+            1
+        )
+        summary = plan["structuredContent"]
+        self.assertEqual(summary["kind"], "plan")
+        self.assertEqual(summary["status"], "done")
+        self.assertEqual(summary["playbook"], "playbooks/demo.yml")
+        self.assertEqual(summary["targets"], ["fixture"])
+        self.assertRegex(summary["version"], r"^[a-f0-9]{64}$")
+        self.assertEqual(summary["planId"], plan_id)
+        self.assertEqual(summary["windowSeconds"], 2100)
+        self.assertEqual(summary["outcomes"], {"fixture": "no-result"})
+        self.send(
+            id=8,
+            method="tools/call",
+            params={"name": "job", "arguments": {"id": summary["jobId"]}},
+        )
+        completed = self.receive()["result"]
+        self.assertEqual(completed["structuredContent"], summary)
+        self.assertEqual(completed["content"], plan["content"])
+        self.send(
+            id=9,
+            method="tools/call",
+            params={"name": "job", "arguments": {"action": "list"}},
+        )
+        self.assertEqual(
+            self.receive()["result"]["structuredContent"], {"jobs": [summary]}
+        )
+        reviewed = {**args, "plan_id": plan_id}
+        self.send(
+            id=3,
+            method="tools/call",
+            params={"name": "apply", "arguments": {**reviewed, "window": "40m"}},
+        )
         rejected = self.receive()
-        self.assertEqual(rejected['id'], 3)
-        self.assertTrue(rejected['result']['isError'])
-        self.assertIn('does not match the reviewed Plan ID', rejected['result']['content'][0]['text'])
+        self.assertEqual(rejected["id"], 3)
+        self.assertTrue(rejected["result"]["isError"])
+        self.assertIn(
+            "does not match the reviewed Plan ID",
+            rejected["result"]["content"][0]["text"],
+        )
 
-        self.send(id=4, method='tools/call', params={'name': 'apply', 'arguments': reviewed})
+        self.send(
+            id=4, method="tools/call", params={"name": "apply", "arguments": reviewed}
+        )
         card = self.receive()
-        self.assertEqual(card['method'], 'elicitation/create')
-        self.assertEqual(card['params']['message'], 'Run once on fixture?\ndemo.yml\nRollback · 35m')
-        self.send(id=card['id'], result={'action': 'decline'})
-        self.assertIn('nothing ran', self.receive()['result']['content'][0]['text'])
-        self.assertEqual(len(list((self.state / 'jobs').iterdir())), 1)  # Only the read-only plan.
+        self.assertEqual(card["method"], "elicitation/create")
+        self.assertEqual(
+            card["params"]["message"], "Run once on fixture?\ndemo.yml\nRollback · 35m"
+        )
+        self.send(id=card["id"], result={"action": "decline"})
+        self.assertIn("nothing ran", self.receive()["result"]["content"][0]["text"])
+        self.assertEqual(
+            len(list((self.state / "jobs").iterdir())), 1
+        )  # Only the read-only plan.
 
-        self.send(id=10, method='tools/call', params={'name': 'apply', 'arguments': reviewed})
+        self.send(
+            id=10, method="tools/call", params={"name": "apply", "arguments": reviewed}
+        )
         request = self.receive()
-        self.send(id=request['id'], result={'action': 'accept', 'content': {'decision': 'Approve once'}})
-        result = self.receive()['result']
-        job = re.search(r'Job ([a-f0-9]+)', result['content'][0]['text'])[1]
-        self.send(id=11, method='tools/call', params={'name': 'job', 'arguments': {'id': job, 'wait_s': 5}})
-        saved = self.receive()['result']['structuredContent']
-        self.assertEqual(saved['kind'], 'apply')
-        self.assertEqual(saved['planId'], plan_id)
-        self.assertEqual(saved['status'], 'failed')
-        self.send(id=12, method='tools/call', params={'name': 'job', 'arguments': {'action': 'list'}})
-        jobs = self.receive()['result']['structuredContent']['jobs']
-        self.assertEqual([item for item in jobs if item['jobId'] == job], [saved])
+        self.send(
+            id=request["id"],
+            result={"action": "accept", "content": {"decision": "Approve once"}},
+        )
+        result = self.receive()["result"]
+        job = re.search(r"Job ([a-f0-9]+)", result["content"][0]["text"])[1]
+        self.send(
+            id=11,
+            method="tools/call",
+            params={"name": "job", "arguments": {"id": job, "wait_s": 5}},
+        )
+        saved = self.receive()["result"]["structuredContent"]
+        self.assertEqual(saved["kind"], "apply")
+        self.assertEqual(saved["planId"], plan_id)
+        self.assertEqual(saved["status"], "failed")
+        self.send(
+            id=12,
+            method="tools/call",
+            params={"name": "job", "arguments": {"action": "list"}},
+        )
+        jobs = self.receive()["result"]["structuredContent"]["jobs"]
+        self.assertEqual([item for item in jobs if item["jobId"] == job], [saved])
 
-    def test_plan_and_apply_reject_the_same_invalid_inputs_before_approval_or_remote_plan(self):
-        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
-        args = {'playbook': 'playbooks/demo.yml', 'limit': 'fixture'}
-        for field, invalid in [('checks', 'ssh'), ('paths', '/'), ('services', 'x'), ('window', '0s')]:
-            for name in ('plan', 'apply'):
+    def test_plan_and_apply_reject_the_same_invalid_inputs_before_approval_or_remote_plan(
+        self,
+    ):
+        self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+        args = {"playbook": "playbooks/demo.yml", "limit": "fixture"}
+        for field, invalid in [
+            ("checks", "ssh"),
+            ("paths", "/"),
+            ("services", "x"),
+            ("window", "0s"),
+        ]:
+            for name in ("plan", "apply"):
                 with self.subTest(field=field, tool=name):
-                    self.send(id=2, method='tools/call', params={
-                        'name': name, 'arguments': {**args, field: invalid}})
+                    self.send(
+                        id=2,
+                        method="tools/call",
+                        params={"name": name, "arguments": {**args, field: invalid}},
+                    )
                     message = self.receive()
-                    self.assertEqual(message['id'], 2)
-                    self.assertTrue(message['result']['isError'])
-                    self.assertIn(field + ':', message['result']['content'][0]['text'])
-        self.assertEqual(len(list((self.state / 'jobs').iterdir())), 4)  # Only failed Plan records.
+                    self.assertEqual(message["id"], 2)
+                    self.assertTrue(message["result"]["isError"])
+                    self.assertIn(field + ":", message["result"]["content"][0]["text"])
+        self.assertEqual(
+            len(list((self.state / "jobs").iterdir())), 4
+        )  # Only failed Plan records.
 
     def test_older_protocol_keeps_result_and_tool_definitions_text_only(self):
-        self.start({}, '2025-03-26', apply_fixture=True)
-        self.send(id=2, method='tools/list')
-        self.assertFalse(any('outputSchema' in tool for tool in self.receive()['result']['tools']))
-        self.send(id=3, method='tools/call', params={'name': 'job', 'arguments': {'action': 'list'}})
-        result = self.receive()['result']
-        self.assertEqual(result['content'][0]['text'], 'No jobs yet.')
-        self.assertNotIn('structuredContent', result)
+        self.start({}, "2025-03-26", apply_fixture=True)
+        self.send(id=2, method="tools/list")
+        self.assertFalse(
+            any("outputSchema" in tool for tool in self.receive()["result"]["tools"])
+        )
+        self.send(
+            id=3,
+            method="tools/call",
+            params={"name": "job", "arguments": {"action": "list"}},
+        )
+        result = self.receive()["result"]
+        self.assertEqual(result["content"][0]["text"], "No jobs yet.")
+        self.assertNotIn("structuredContent", result)
 
     def test_long_plan_keeps_its_job_id_and_completed_summary(self):
-        with patch.dict(os.environ, {'ASM_TEST_PLAN_DELAY': '6'}):
+        with patch.dict(os.environ, {"ASM_TEST_PLAN_DELAY": "6"}):
             self.start({}, apply_fixture=True)
-        self.send(id=2, method='tools/call', params={'name': 'plan', 'arguments': {
-            'playbook': 'playbooks/slow.yml', 'limit': 'fixture', 'wait_s': 5}})
-        pending = self.receive()['result']['structuredContent']
-        self.assertEqual(pending['status'], 'running')
-        self.assertEqual(pending['playbook'], 'playbooks/slow.yml')
-        self.assertNotIn('planId', pending)
-        self.send(id=3, method='tools/call', params={'name': 'job', 'arguments': {
-            'id': pending['jobId'], 'wait_s': 5}})
-        completed = self.receive()['result']['structuredContent']
-        self.assertEqual(completed['jobId'], pending['jobId'])
-        self.assertEqual(completed['status'], 'done')
-        self.assertEqual(completed['targets'], ['fixture'])
-        self.assertRegex(completed['planId'], r'^[a-f0-9]{64}$')
+        self.send(
+            id=2,
+            method="tools/call",
+            params={
+                "name": "plan",
+                "arguments": {
+                    "playbook": "playbooks/slow.yml",
+                    "limit": "fixture",
+                    "wait_s": 5,
+                },
+            },
+        )
+        pending = self.receive()["result"]["structuredContent"]
+        self.assertEqual(pending["status"], "running")
+        self.assertEqual(pending["playbook"], "playbooks/slow.yml")
+        self.assertNotIn("planId", pending)
+        self.send(
+            id=3,
+            method="tools/call",
+            params={"name": "job", "arguments": {"id": pending["jobId"], "wait_s": 5}},
+        )
+        completed = self.receive()["result"]["structuredContent"]
+        self.assertEqual(completed["jobId"], pending["jobId"])
+        self.assertEqual(completed["status"], "done")
+        self.assertEqual(completed["targets"], ["fixture"])
+        self.assertRegex(completed["planId"], r"^[a-f0-9]{64}$")
 
     def test_t2_hands_and_host_setup_all_use_the_chat_channel(self):
-        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
+        self.start({"elicitation": {"form": {}}}, apply_fixture=True)
         calls = (
-            ('apply', {'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'tags': ['t2']},
-             'Run once on fixture?'),
-            ('hands', {'hosts': 'fixture', 'why': 'fixture operation', 'steps': ['true'],
-                       'paths': ['/var/lib/example/demo']}, 'Run once on fixture?'),
-            ('hosts', {'action': 'setup', 'name': 'fixture'}, 'Let the look account read Docker'),
+            (
+                "apply",
+                {"playbook": "playbooks/demo.yml", "limit": "fixture", "tags": ["t2"]},
+                "Run once on fixture?",
+            ),
+            (
+                "hands",
+                {
+                    "hosts": "fixture",
+                    "why": "fixture operation",
+                    "steps": ["true"],
+                    "paths": ["/var/lib/example/demo"],
+                },
+                "Run once on fixture?",
+            ),
+            (
+                "hosts",
+                {"action": "setup", "name": "fixture"},
+                "Let the look account read Docker",
+            ),
         )
         for request_id, (name, args, title) in enumerate(calls, start=2):
             with self.subTest(tool=name):
-                self.send(id=request_id, method='tools/call', params={'name': name, 'arguments': args})
+                self.send(
+                    id=request_id,
+                    method="tools/call",
+                    params={"name": name, "arguments": args},
+                )
                 card = self.receive()
-                self.assertEqual(card['method'], 'elicitation/create')
-                self.assertTrue(card['params']['message'].startswith(title))
-                self.send(id=card['id'], result={'action': 'decline'})
+                self.assertEqual(card["method"], "elicitation/create")
+                self.assertTrue(card["params"]["message"].startswith(title))
+                self.send(id=card["id"], result={"action": "decline"})
                 response = self.receive()
-                self.assertEqual(response['id'], request_id)
-                text = response['result']['content'][0]['text']
-                self.assertIn('the client returned decline', text)
-                self.assertNotIn('the user declined', text)
-                self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+                self.assertEqual(response["id"], request_id)
+                text = response["result"]["content"][0]["text"]
+                self.assertIn("the client returned decline", text)
+                self.assertNotIn("the user declined", text)
+                self.assertEqual(list((self.state / "jobs").iterdir()), [])
 
     def test_an_unsupported_chat_client_cannot_revert_to_a_local_prompt(self):
-        self.start({'elicitation': {'url': {}}}, apply_fixture=True)
-        self.send(id=2, method='tools/call', params={'name': 'apply', 'arguments': {
-            'playbook': 'playbooks/demo.yml', 'limit': 'fixture', 'tags': ['t2']}})
+        self.start({"elicitation": {"url": {}}}, apply_fixture=True)
+        self.send(
+            id=2,
+            method="tools/call",
+            params={
+                "name": "apply",
+                "arguments": {
+                    "playbook": "playbooks/demo.yml",
+                    "limit": "fixture",
+                    "tags": ["t2"],
+                },
+            },
+        )
         response = self.receive()
-        self.assertEqual(response['id'], 2)
-        self.assertTrue(response['result']['isError'])
-        self.assertIn('chat approval unsupported', response['result']['content'][0]['text'])
-        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+        self.assertEqual(response["id"], 2)
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn(
+            "chat approval unsupported", response["result"]["content"][0]["text"]
+        )
+        self.assertEqual(list((self.state / "jobs").iterdir()), [])
 
     def test_grouped_checks_use_distinct_cards_and_cancel_before_dispatch(self):
-        self.start({'elicitation': {'form': {}}}, apply_fixture=True)
-        self.send(id=2, method='tools/call', params={'name': 'look', 'arguments': {
-            'hosts': 'all', 'check': 'reviewed'}})
+        self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+        self.send(
+            id=2,
+            method="tools/call",
+            params={"name": "look", "arguments": {"hosts": "all", "check": "reviewed"}},
+        )
         first = self.receive()
-        self.assertIn('Run check on fixture?', first['params']['message'])
-        approved = {'action': 'accept', 'content': {'decision': 'Approve once'}}
-        self.send(id=first['id'], result=approved)
+        self.assertIn("Run check on fixture?", first["params"]["message"])
+        approved = {"action": "accept", "content": {"decision": "Approve once"}}
+        self.send(id=first["id"], result=approved)
         second = self.receive()
-        self.assertIn('Run check on fixture-mac?', second['params']['message'])
-        self.assertNotEqual(first['id'], second['id'])
-        self.send(id=first['id'], result=approved)
-        self.send(method='notifications/cancelled', params={'requestId': 2})
+        self.assertIn("Run check on fixture-mac?", second["params"]["message"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.send(id=first["id"], result=approved)
+        self.send(method="notifications/cancelled", params={"requestId": 2})
         closed = self.receive()
-        self.assertEqual(closed['method'], 'notifications/cancelled')
-        self.assertEqual(closed['params']['requestId'], second['id'])
-        self.assertEqual(list((self.state / 'jobs').iterdir()), [])
+        self.assertEqual(closed["method"], "notifications/cancelled")
+        self.assertEqual(closed["params"]["requestId"], second["id"])
+        self.assertEqual(list((self.state / "jobs").iterdir()), [])
 
 
 def run_apply_fixture():
@@ -333,42 +495,54 @@ def run_apply_fixture():
     class FixtureController(asm.Server):
         def __init__(self):
             super().__init__()
-            for name in ('demo.yml', 'slow.yml'):
-                (Path(self.cfg.project) / 'playbooks' / name).write_text(
-                    '- hosts: fixture\n  gather_facts: false\n  tasks: []\n')
-            host = {'ansible_host': 'fixture.invalid', 'asm_kind': 'linux',
-                    'asm_look_user': 'viewer', 'asm_change_user': 'operator'}
-            self.cfg.known_hosts = str(Path(self.cfg.state) / 'fixture-pins')
-            Path(self.cfg.known_hosts).write_text('fixture.invalid ssh-ed25519 fixture\n')
-            mac = {**host, 'ansible_host': 'fixture-mac.invalid', 'asm_kind': 'macos'}
-            asm.save_inventory(self.cfg, {'all': {'hosts': {'fixture': host, 'fixture-mac': mac}}})
-            for kind in ('linux', 'macos'):
-                checks = Path(self.cfg.project) / 'checks' / kind
+            for name in ("demo.yml", "slow.yml"):
+                (Path(self.cfg.project) / "playbooks" / name).write_text(
+                    "- hosts: fixture\n  gather_facts: false\n  tasks: []\n"
+                )
+            host = {
+                "ansible_host": "fixture.invalid",
+                "asm_kind": "linux",
+                "asm_look_user": "viewer",
+                "asm_change_user": "operator",
+            }
+            self.cfg.known_hosts = str(Path(self.cfg.state) / "fixture-pins")
+            Path(self.cfg.known_hosts).write_text(
+                "fixture.invalid ssh-ed25519 fixture\n"
+            )
+            mac = {**host, "ansible_host": "fixture-mac.invalid", "asm_kind": "macos"}
+            asm.save_inventory(
+                self.cfg, {"all": {"hosts": {"fixture": host, "fixture-mac": mac}}}
+            )
+            for kind in ("linux", "macos"):
+                checks = Path(self.cfg.project) / "checks" / kind
                 checks.mkdir(parents=True, exist_ok=True)
-                (checks / 'reviewed.sh').write_text('printf fixture\n')
+                (checks / "reviewed.sh").write_text("printf fixture\n")
             self.cfg.chat_approvals = True
-            self.cfg.chat_policy = str(Path(self.cfg.state) / 'chat-policy.json')
+            self.cfg.chat_policy = str(Path(self.cfg.state) / "chat-policy.json")
 
         def _plan(self, *args, require_success=False, **kwargs):
             if require_success:
-                raise asm.ToolError('fixture stopped before SSH')
+                raise asm.ToolError("fixture stopped before SSH")
             return {}
 
         def _approve(self, *args, **kwargs):
-            raise AssertionError('local dialog called for a selected chat approval')
+            raise AssertionError("local dialog called for a selected chat approval")
 
         def _install_look_allowlist(self, *args, **kwargs):
-            raise AssertionError('host setup ran without explicit approval')
+            raise AssertionError("host setup ran without explicit approval")
 
         def _run_checks(self, *args, **kwargs):
-            raise AssertionError('fixture checks must stop before SSH')
+            raise AssertionError("fixture checks must stop before SSH")
 
-    with patch.object(asm, 'Server', FixtureController), patch.object(asm, 'list_targets', return_value=['fixture']):
+    with (
+        patch.object(asm, "Server", FixtureController),
+        patch.object(asm, "list_targets", return_value=["fixture"]),
+    ):
         asm.main()
 
 
-if __name__ == '__main__':
-    if sys.argv[1:] == ['--apply-fixture']:
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--apply-fixture"]:
         run_apply_fixture()
     else:
         unittest.main()

@@ -16,6 +16,7 @@ A one-line trace per call lands in ~/.dsh/ansible-safe-approver.log (outcomes
 only, without request or reply text) so a failing bridge can be diagnosed without the
 server's captured stderr.
 """
+
 import json
 import os
 import socket
@@ -23,7 +24,9 @@ import sys
 import time
 
 HOME = os.environ.get("DSH_HOME", os.path.expanduser("~/.dsh"))
-SOCK = os.environ.get("ASM_DSH_APPROVAL_SOCK", os.path.join(HOME, "ansible-safe-approval.sock"))
+SOCK = os.environ.get(
+    "ASM_DSH_APPROVAL_SOCK", os.path.join(HOME, "ansible-safe-approval.sock")
+)
 LOG = os.path.join(HOME, "ansible-safe-approver.log")
 LOG_LIMIT = 256 * 1024
 DEFAULT_WAIT = 590.0

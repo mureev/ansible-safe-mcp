@@ -3,6 +3,7 @@
 
 They run it against a stand-in socket, so no hosts, no Ansible and no DeepSeek Harness are needed.
 """
+
 import json
 import os
 import socket
@@ -70,25 +71,37 @@ class ApproverTest(unittest.TestCase):
 
     def run_script(self, payload, sock=None, wait="5"):
         env = dict(os.environ)
-        env.update({
-            "DSH_HOME": self.home,
-            "ASM_DSH_APPROVAL_SOCK": sock or self.sock,
-            "ASM_DSH_APPROVAL_WAIT": wait,
-        })
+        env.update(
+            {
+                "DSH_HOME": self.home,
+                "ASM_DSH_APPROVAL_SOCK": sock or self.sock,
+                "ASM_DSH_APPROVAL_WAIT": wait,
+            }
+        )
         return subprocess.run(
             [sys.executable, "-I", "-B", SCRIPT],
-            input=payload, text=True, capture_output=True, env=env, timeout=30,
+            input=payload,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
         )
 
     def test_approve(self):
-        with Bridge(self.sock, {"decision": "approve", "outcome": "allowed-once"}) as bridge:
-            result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))
+        with Bridge(
+            self.sock, {"decision": "approve", "outcome": "allowed-once"}
+        ) as bridge:
+            result = self.run_script(
+                json.dumps({"title": "Run it?", "text": "details"})
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(bridge.request, {"title": "Run it?", "text": "details"})
 
     def test_decline(self):
         with Bridge(self.sock, {"decision": "deny", "outcome": "rejected"}):
-            result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))
+            result = self.run_script(
+                json.dumps({"title": "Run it?", "text": "details"})
+            )
         self.assertEqual(result.returncode, 1)
         self.assertIn("declined", result.stderr)
 
@@ -96,7 +109,9 @@ class ApproverTest(unittest.TestCase):
         for index, outcome in enumerate(("cancelled", "unavailable")):
             sock = os.path.join(self.home, "approval-%d.sock" % index)
             with Bridge(sock, {"decision": "deny", "outcome": outcome}):
-                result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}), sock=sock)
+                result = self.run_script(
+                    json.dumps({"title": "Run it?", "text": "details"}), sock=sock
+                )
             self.assertEqual(result.returncode, 2, outcome)
             self.assertIn("no decision", result.stderr)
 
@@ -106,11 +121,15 @@ class ApproverTest(unittest.TestCase):
         self.assertIn("bridge unavailable", result.stderr)
 
     def test_malformed_payload_denies_without_connecting(self):
-        with Bridge(self.sock, {"decision": "approve", "outcome": "allowed-once"}) as bridge:
+        with Bridge(
+            self.sock, {"decision": "approve", "outcome": "allowed-once"}
+        ) as bridge:
             result = self.run_script("not json")
         self.assertEqual(result.returncode, 2)
         self.assertIn("unreadable request", result.stderr)
-        self.assertIsNone(bridge.request, "a malformed request must not reach the bridge")
+        self.assertIsNone(
+            bridge.request, "a malformed request must not reach the bridge"
+        )
 
     def test_non_object_payload_denies(self):
         result = self.run_script("[]")
@@ -124,7 +143,9 @@ class ApproverTest(unittest.TestCase):
 
     def test_answer_socket_without_reply_denies(self):
         with Bridge(self.sock, None):
-            result = self.run_script(json.dumps({"title": "Run it?", "text": "details"}))
+            result = self.run_script(
+                json.dumps({"title": "Run it?", "text": "details"})
+            )
         self.assertEqual(result.returncode, 2)
 
     def test_log_is_private_and_records_the_outcome(self):
@@ -140,10 +161,16 @@ class ApproverTest(unittest.TestCase):
 
     def test_only_one_complete_approval_is_valid(self):
         valid = b'{"decision":"approve","outcome":"allowed-once"}'
-        for i, frame in enumerate((valid, valid + b"\n" + valid + b"\n", b'{"decision":"approve"}\n',
-                                   b'{"decision":"approve","outcome":"cancelled"}\n',
-                                   b'{"decision":"deny","decision":"approve","outcome":"allowed-once"}\n',
-                                   valid + b" " * 4096 + b"\n")):
+        for i, frame in enumerate(
+            (
+                valid,
+                valid + b"\n" + valid + b"\n",
+                b'{"decision":"approve"}\n',
+                b'{"decision":"approve","outcome":"cancelled"}\n',
+                b'{"decision":"deny","decision":"approve","outcome":"allowed-once"}\n',
+                valid + b" " * 4096 + b"\n",
+            )
+        ):
             sock = os.path.join(self.home, f"{i}.sock")
             with Bridge(sock, lambda conn: conn.sendall(frame)):
                 result = self.run_script('{"title":"test","text":"details"}', sock)
@@ -153,8 +180,9 @@ class ApproverTest(unittest.TestCase):
         def slow(conn):
             for _ in range(5):
                 conn.sendall(b" ")
-                time.sleep(.08)
+                time.sleep(0.08)
             conn.sendall(b'{"decision":"approve","outcome":"allowed-once"}\n')
+
         with Bridge(self.sock, slow):
             result = self.run_script('{"title":"test","text":"details"}', wait="0.25")
         self.assertEqual(result.returncode, 2)

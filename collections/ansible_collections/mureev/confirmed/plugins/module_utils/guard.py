@@ -6,17 +6,22 @@
 The real work happens in GUARD_SH, a POSIX sh script installed on the host. It has to be sh, not Python: the
 revert runs from a timer long after Ansible has gone, possibly after a reboot, and must need nothing but the host.
 """
+
 from __future__ import annotations
 
 import os
 import re
 import tempfile
 
-DEFAULT_DIR = '/var/db/ansible-confirmed' if os.uname().sysname == 'Darwin' else '/var/lib/ansible-confirmed'
+DEFAULT_DIR = (
+    "/var/db/ansible-confirmed"
+    if os.uname().sysname == "Darwin"
+    else "/var/lib/ansible-confirmed"
+)
 MIN_WINDOW = 5
 MAX_WINDOW = 24 * 3600
 
-GUARD_SH = r'''#!/bin/sh
+GUARD_SH = r"""#!/bin/sh
 # ansible-confirmed guard (mureev.confirmed collection). Commit-confirmed for Linux hosts:
 #   guard.sh arm ID SECONDS REQDIR   snapshot what REQDIR lists, start a revert timer ON THIS HOST
 #   guard.sh confirm [ID]            keep the change: stop the timer, drop the snapshot
@@ -636,9 +641,9 @@ case "$cmd" in
   run-armed) run_armed "$@" ;;
   *) echo "error=usage: arm ID SECONDS REQDIR | confirm [ID] | revert WHY [ID] | extend SECONDS [ID] | boot | status"; exit 2 ;;
 esac
-'''
+"""
 
-_WINDOW_RE = re.compile(r'^\s*(\d+)\s*([smh]?)\s*$')
+_WINDOW_RE = re.compile(r"^\s*(\d+)\s*([smh]?)\s*$")
 
 
 def parse_window(value):
@@ -648,27 +653,31 @@ def parse_window(value):
     else:
         m = _WINDOW_RE.match(str(value))
         if not m:
-            raise ValueError("window must look like 600, 90s, 10m or 1h, not %r" % (value,))
-        secs = int(m.group(1)) * {'': 1, 's': 1, 'm': 60, 'h': 3600}[m.group(2)]
+            raise ValueError(
+                "window must look like 600, 90s, 10m or 1h, not %r" % (value,)
+            )
+        secs = int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
     if not MIN_WINDOW <= secs <= MAX_WINDOW:
-        raise ValueError("window must be between %ds and %ds" % (MIN_WINDOW, MAX_WINDOW))
+        raise ValueError(
+            "window must be between %ds and %ds" % (MIN_WINDOW, MAX_WINDOW)
+        )
     return secs
 
 
 def parse_output(out):
     data = {}
     for line in out.splitlines():
-        k, sep, v = line.partition('=')
-        if sep and k and k.replace('_', '').isalnum():
+        k, sep, v = line.partition("=")
+        if sep and k and k.replace("_", "").isalnum():
             data[k] = v
-    for k in ('deadline', 'remaining'):
+    for k in ("deadline", "remaining"):
         if k in data:
             try:
                 data[k] = int(data[k])
             except ValueError:
                 pass
-    if 'timer_alive' in data:
-        data['timer_alive'] = data['timer_alive'] == 'yes'
+    if "timer_alive" in data:
+        data["timer_alive"] = data["timer_alive"] == "yes"
     return data
 
 
@@ -676,16 +685,16 @@ def install(module, state_dir):
     """Write guard.sh into state_dir if it is missing or different. Returns its path."""
     os.makedirs(state_dir, mode=0o755, exist_ok=True)
     os.chmod(state_dir, 0o755)
-    path = os.path.join(state_dir, 'guard.sh')
+    path = os.path.join(state_dir, "guard.sh")
     try:
         with open(path) as f:
             same = f.read() == GUARD_SH
     except OSError:
         same = False
     if not same:
-        fd, tmp = tempfile.mkstemp(prefix='.guard.', dir=state_dir)
+        fd, tmp = tempfile.mkstemp(prefix=".guard.", dir=state_dir)
         try:
-            with os.fdopen(fd, 'w') as f:
+            with os.fdopen(fd, "w") as f:
                 f.write(GUARD_SH)
             os.chmod(tmp, 0o700)
             os.replace(tmp, path)
@@ -697,50 +706,63 @@ def install(module, state_dir):
 
 def run(module, state_dir, *args):
     path = install(module, state_dir)
-    rc, out, err = module.run_command(['/bin/sh', path] + [str(a) for a in args],
-                                      environ_update={'ANSIBLE_CONFIRMED_DIR': state_dir})
+    rc, out, err = module.run_command(
+        ["/bin/sh", path] + [str(a) for a in args],
+        environ_update={"ANSIBLE_CONFIRMED_DIR": state_dir},
+    )
     data = parse_output(out)
     return rc, data, out, err
 
 
 def read_state(state_dir):
     """Read-only view of the guard state, for any user (the files it reads are 0644)."""
+
     def read(name):
         try:
             with open(os.path.join(state_dir, name)) as f:
                 return f.read().strip()
         except OSError:
             return None
+
     import time
-    st = {'state': 'idle'}
-    armed = read('armed')
+
+    st = {"state": "idle"}
+    armed = read("armed")
     if armed:
         parts = armed.split()
-        st['state'] = 'armed'
-        st['id'] = parts[0]
+        st["state"] = "armed"
+        st["id"] = parts[0]
         if len(parts) > 1 and parts[1].isdigit():
-            st['deadline'] = int(parts[1])
-            st['remaining'] = st['deadline'] - int(time.time())
-            st['deadline_iso'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(st['deadline']))
-        st['backend'] = read('backend')
-        pid = read('timer.pid')
-        if st['backend'] == 'detached':
-            st['timer_alive'] = bool(pid and pid.isdigit() and os.path.isdir('/proc/' + pid))
+            st["deadline"] = int(parts[1])
+            st["remaining"] = st["deadline"] - int(time.time())
+            st["deadline_iso"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(st["deadline"])
+            )
+        st["backend"] = read("backend")
+        pid = read("timer.pid")
+        if st["backend"] == "detached":
+            st["timer_alive"] = bool(
+                pid and pid.isdigit() and os.path.isdir("/proc/" + pid)
+            )
     else:
-        markers = (('reverting', 'reverting'),)
+        markers = (("reverting", "reverting"),)
         try:
-            markers += tuple((name, 'extending') for name in os.listdir(state_dir) if name.startswith('extending.'))
+            markers += tuple(
+                (name, "extending")
+                for name in os.listdir(state_dir)
+                if name.startswith("extending.")
+            )
         except OSError:
             pass
-        if read('backend') == 'systemd':
-            markers += (('committed', 'confirmed'),)
-        markers += (('confirming', 'confirming'),)
+        if read("backend") == "systemd":
+            markers += (("committed", "confirmed"),)
+        markers += (("confirming", "confirming"),)
         for marker, state in markers:
             record = read(marker)
             if record:
                 st.update(state=state, id=record.split()[0])
                 break
-    last = read('last')
+    last = read("last")
     if last:
-        st['last'] = last
+        st["last"] = last
     return st

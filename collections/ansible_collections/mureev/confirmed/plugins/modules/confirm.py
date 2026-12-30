@@ -4,7 +4,7 @@
 # MIT License (see LICENSE)
 from __future__ import annotations
 
-DOCUMENTATION = r'''
+DOCUMENTATION = r"""
 module: confirm
 short_description: Keep an armed change, after proving the host still works over a fresh connection
 description:
@@ -41,14 +41,14 @@ options:
 notes:
   - Needs root (C(become)). Skipped in check mode.
 author: Constantine Mureev (@mureev)
-'''
+"""
 
-EXAMPLES = r'''
+EXAMPLES = r"""
 - mureev.confirmed.confirm:
     checks: [ssh, service:nginx, url:http://127.0.0.1/health]
-'''
+"""
 
-RETURN = r'''
+RETURN = r"""
 state:
   description: C(confirmed), or C(idle) when nothing was armed.
   type: str
@@ -61,7 +61,7 @@ checks:
   description: Each check and whether it passed.
   type: list
   returned: always
-'''
+"""
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.mureev.confirmed.plugins.module_utils import guard
@@ -71,21 +71,25 @@ def main():
     # The action plugin does the fresh connection and the checks, then calls this module to stop the timer.
     module = AnsibleModule(
         argument_spec=dict(
-            id=dict(type='str'),
-            checks=dict(type='list', elements='str', default=['ssh']),
-            revert_on_failure=dict(type='bool', default=True),
-            fresh_connection=dict(type='bool', default=True),
-            state_dir=dict(type='path', default=guard.DEFAULT_DIR),
+            id=dict(type="str"),
+            checks=dict(type="list", elements="str", default=["ssh"]),
+            revert_on_failure=dict(type="bool", default=True),
+            fresh_connection=dict(type="bool", default=True),
+            state_dir=dict(type="path", default=guard.DEFAULT_DIR),
         ),
         supports_check_mode=True,
     )
     if module.check_mode:
-        module.exit_json(changed=False, skipped=True, msg='check mode: nothing confirmed')
-    rc, data, out, err = guard.run(module, module.params['state_dir'], 'confirm', module.params['id'] or '')
+        module.exit_json(
+            changed=False, skipped=True, msg="check mode: nothing confirmed"
+        )
+    rc, data, out, err = guard.run(
+        module, module.params["state_dir"], "confirm", module.params["id"] or ""
+    )
     if rc != 0:
-        module.fail_json(msg=data.get('error') or err.strip() or out.strip(), **data)
-    module.exit_json(changed=data.get('state') == 'confirmed', **data)
+        module.fail_json(msg=data.get("error") or err.strip() or out.strip(), **data)
+    module.exit_json(changed=data.get("state") == "confirmed", **data)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

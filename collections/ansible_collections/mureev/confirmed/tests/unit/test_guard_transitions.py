@@ -1,4 +1,5 @@
 """Exercise the POSIX guard with a fake scheduler, without system services or root."""
+
 import fcntl
 import importlib.util
 import os
@@ -16,7 +17,7 @@ SPEC = importlib.util.spec_from_file_location(
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 
-FAKE_SCHEDULER = r'''
+FAKE_SCHEDULER = r"""
 PLIST="$D/test.plist"
 has_systemd() {
   if [ "${MARK_CONTENDER:-}" = yes ]; then : > "$D/contender-started"; fi
@@ -80,21 +81,30 @@ now() {
   fi
   date +%s
 }
-'''
+"""
 
 
 class GuardTransitions(unittest.TestCase):
     def test_systemd_schedule_sets_explicit_timer_accuracy(self):
         body = guard.GUARD_SH.split("\nschedule() {", 1)[1].split("\n}", 1)[0]
-        script = """
+        script = (
+            """
 backend() { echo systemd; }
 systemctl() { return 0; }
 fake_run() { printf '%s\\n' "$@"; return "$RESULT"; }
 UNIT=sample
-schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 example"
+schedule() {"""
+            + body.replace("systemd-run ", "fake_run ")
+            + "\n}\nschedule 30 example"
+        )
         for code in (0, 1):
-            result = subprocess.run(["sh", "-c", script], env=dict(os.environ, RESULT=str(code)),
-                                    capture_output=True, text=True, timeout=5)
+            result = subprocess.run(
+                ["sh", "-c", script],
+                env=dict(os.environ, RESULT=str(code)),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
             self.assertEqual(result.returncode, code, result.stderr)
             args = result.stdout.splitlines()
             self.assertIn("--timer-property=AccuracySec=1s", args)
@@ -103,10 +113,21 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
 
     def test_plist_without_loaded_daemon_is_not_a_timer(self):
         body = guard.GUARD_SH.split("timer_alive() {", 1)[1].split("\n}", 1)[0]
-        script = 'PLIST="$1"; backend() { echo launchd; }; launchctl() { return "$2_status"; }; timer_alive() {' + body
+        script = (
+            'PLIST="$1"; backend() { echo launchd; }; launchctl() { return "$2_status"; }; timer_alive() {'
+            + body
+        )
         for status, expected in ((1, "no"), (0, "yes")):
-            result = subprocess.check_output(["sh", "-c", script.replace('"$2_status"', str(status)) +
-                                              "\n}\ntimer_alive", "fixture", str(self.script)], text=True)
+            result = subprocess.check_output(
+                [
+                    "sh",
+                    "-c",
+                    script.replace('"$2_status"', str(status)) + "\n}\ntimer_alive",
+                    "fixture",
+                    str(self.script),
+                ],
+                text=True,
+            )
             self.assertEqual(result.strip(), expected)
 
     def setUp(self):
@@ -133,9 +154,14 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
     def test_lock_helper_releases_the_inherited_descriptor(self):
         path = self.state / "test.lock"
         with path.open("w") as owner, path.open("r+") as contender:
+
             def invoke(flag):
-                subprocess.run([self.state / "flock", flag, str(owner.fileno())],
-                               pass_fds=(owner.fileno(),), check=True, timeout=5)
+                subprocess.run(
+                    [self.state / "flock", flag, str(owner.fileno())],
+                    pass_fds=(owner.fileno(),),
+                    check=True,
+                    timeout=5,
+                )
 
             invoke("-x")
             with self.assertRaises(BlockingIOError):
@@ -146,9 +172,13 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
     def run_guard(self, *args, background=False, **env):
         command = ["/bin/sh", str(self.script), *map(str, args)]
         environment = dict(os.environ, **env)
-        environment.update(ANSIBLE_CONFIRMED_DIR=str(self.state),
-                           PATH=str(self.state) + os.pathsep + environment.get("PATH", ""))
-        options = dict(env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        environment.update(
+            ANSIBLE_CONFIRMED_DIR=str(self.state),
+            PATH=str(self.state) + os.pathsep + environment.get("PATH", ""),
+        )
+        options = dict(
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         if background:
             return subprocess.Popen(command, **options)
         return subprocess.run(command, timeout=10, **options)
@@ -169,18 +199,32 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
 
     def test_arm_requires_clean_manager_before_snapshot_and_boot_setup(self):
         clean = "Id=fixture.service\nNeedDaemonReload=no"
-        for index, value in enumerate(("", "Id=incomplete", clean + "\n\n" + clean,
-                                      clean + "\n\nId=other.service\nNeedDaemonReload=yes",
-                                      "NeedDaemonReload=no\nId=fixture.service")):
+        for index, value in enumerate(
+            (
+                "",
+                "Id=incomplete",
+                clean + "\n\n" + clean,
+                clean + "\n\nId=other.service\nNeedDaemonReload=yes",
+                "NeedDaemonReload=no\nId=fixture.service",
+            )
+        ):
             request = self.request("fixture" + str(index))
-            result = self.run_guard("arm", "current", 120, request, MANAGER=value,
-                                    SHOW_RC="1" if index == 4 else "0")
+            result = self.run_guard(
+                "arm",
+                "current",
+                120,
+                request,
+                MANAGER=value,
+                SHOW_RC="1" if index == 4 else "0",
+            )
             self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
             self.assertFalse(request.exists())
             self.assertFalse((self.state / "snap").exists())
             self.assertFalse((self.state / "armed").exists())
         (self.state / "queried").unlink()
-        result = self.run_guard("arm", "current", 120, self.request("late"), LATE_EDIT="yes")
+        result = self.run_guard(
+            "arm", "current", 120, self.request("late"), LATE_EDIT="yes"
+        )
         self.assertEqual(result.returncode, 5)
         self.assertFalse((self.state / "schedules").exists())
         self.assertFalse((self.state / "armed").exists())
@@ -188,11 +232,19 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
     def test_partial_or_changing_manager_cannot_arm(self):
         one = "fixture.service loaded active running"
         two = one + "\nother.timer loaded active waiting"
-        for index, env in enumerate((dict(LISTING=two), dict(AFTER_LIST=two),
-                                     dict(LISTING=two, AFTER_LIST=one),
-                                     dict(AFTER_LIST="replacement.service loaded active running"),
-                                     dict(LISTING=one + "\n" + one), dict(LIST_RC="1"), dict(PARTIAL="yes"),
-                                     dict(MANAGER="Id=fixture.service\nNeedDaemonReload=yes"), dict(LISTING=""))):
+        for index, env in enumerate(
+            (
+                dict(LISTING=two),
+                dict(AFTER_LIST=two),
+                dict(LISTING=two, AFTER_LIST=one),
+                dict(AFTER_LIST="replacement.service loaded active running"),
+                dict(LISTING=one + "\n" + one),
+                dict(LIST_RC="1"),
+                dict(PARTIAL="yes"),
+                dict(MANAGER="Id=fixture.service\nNeedDaemonReload=yes"),
+                dict(LISTING=""),
+            )
+        ):
             with self.subTest(env=env):
                 (self.state / "queried").unlink(missing_ok=True)
                 request = self.request("incomplete" + str(index))
@@ -203,21 +255,38 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
                 self.assertFalse((self.state / "snap").exists())
 
     def test_pending_manager_edits_do_not_block_recovery(self):
-        result = self.run_guard("arm", "current", 120, self.request("fixture"),
-                                LISTING="fixture.service loaded active running\nother.timer loaded active waiting",
-                                MANAGER="NeedDaemonReload=no\nId=other.timer\n\nId=fixture.service\nNeedDaemonReload=no")
+        result = self.run_guard(
+            "arm",
+            "current",
+            120,
+            self.request("fixture"),
+            LISTING="fixture.service loaded active running\nother.timer loaded active waiting",
+            MANAGER="NeedDaemonReload=no\nId=other.timer\n\nId=fixture.service\nNeedDaemonReload=no",
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.run_guard("revert", "timeout", "current", SHOW_RC="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_two_concurrent_arms_preserve_the_first_snapshot(self):
-        first = self.run_guard("arm", "first", 120, self.request("first"),
-                               background=True, PAUSE_BEFORE_ARM="yes")
+        first = self.run_guard(
+            "arm",
+            "first",
+            120,
+            self.request("first"),
+            background=True,
+            PAUSE_BEFORE_ARM="yes",
+        )
         second = None
         try:
             self.wait_for("snapshot-ready")
-            second = self.run_guard("arm", "second", 120, self.request("second"),
-                                    background=True, MARK_CONTENDER="yes")
+            second = self.run_guard(
+                "arm",
+                "second",
+                120,
+                self.request("second"),
+                background=True,
+                MARK_CONTENDER="yes",
+            )
             self.wait_for("contender-started")
         finally:
             (self.state / "resume").touch()
@@ -227,7 +296,9 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         self.assertEqual(first.returncode, 0, first_out + first_err)
         self.assertEqual(second.returncode, 3, second_out + second_err)
         self.assertTrue((self.state / "armed").read_text().startswith("first "))
-        self.assertEqual((self.state / "snap/absent").read_text(), str(self.state / "first") + "\n")
+        self.assertEqual(
+            (self.state / "snap/absent").read_text(), str(self.state / "first") + "\n"
+        )
         self.assertEqual((self.state / "schedules").read_text(), "120 first\n")
 
     def test_extend_checks_id_before_changing_the_deadline(self):
@@ -242,7 +313,9 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         extended = self.run_guard("extend", 600, "current")
         self.assertEqual(extended.returncode, 0, extended.stdout + extended.stderr)
         self.assertIn("id=current", extended.stdout)
-        self.assertEqual((self.state / "schedules").read_text(), "120 current\n600 current\n")
+        self.assertEqual(
+            (self.state / "schedules").read_text(), "120 current\n600 current\n"
+        )
 
     def test_late_timer_cannot_revert_another_id(self):
         armed = self.run_guard("arm", "new", 120, self.request("new"))
@@ -255,8 +328,18 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         body = guard.GUARD_SH.split("\nschedule() {", 1)[1].split("\n}", 1)[0]
         command = body.split("nohup setsid ", 1)[1].split("</dev/null", 1)[0]
         self.script.write_text('printf "%s\\n" "$@"\n')
-        result = subprocess.run(["sh", "-c", 'D=$1; secs=0; timer_id=previous; ' + command,
-                                 "fixture", str(self.state)], capture_output=True, text=True, timeout=5)
+        result = subprocess.run(
+            [
+                "sh",
+                "-c",
+                "D=$1; secs=0; timer_id=previous; " + command,
+                "fixture",
+                str(self.state),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["revert", "timeout", "previous"])
 
@@ -272,7 +355,9 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         self.assertFalse((self.state / "armed").exists())
 
     def test_systemd_arm_requires_boot_recovery(self):
-        result = self.run_guard("arm", "current", 120, self.request("current"), FAIL_BOOT_UNIT="yes")
+        result = self.run_guard(
+            "arm", "current", 120, self.request("current"), FAIL_BOOT_UNIT="yes"
+        )
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertIn("could not enable boot recovery", result.stdout)
         self.assertFalse((self.state / "armed").exists())
@@ -359,8 +444,12 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
 
     def test_deadline_before_timer_dispatch(self):
         for backend in ("detached", "systemd", "launchd"):
-            for action, start, end in [("confirm", 100, 100), ("confirm", 99, 101),
-                                       ("extend", 101, 101), ("extend", 99, 100)]:
+            for action, start, end in [
+                ("confirm", 100, 100),
+                ("confirm", 99, 101),
+                ("extend", 101, 101),
+                ("extend", 99, 100),
+            ]:
                 with self.subTest(backend=backend, action=action, start=start):
                     job = f"{backend}-{action}-{start}"
                     armed = self.run_guard("arm", job, 120, self.request(job))
@@ -370,11 +459,19 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
                     (self.state / "clock").write_text(str(start))
                     target = self.state / job
                     target.write_text("candidate")
-                    args = ("confirm", job) if action == "confirm" else ("extend", 30, job)
-                    result = self.run_guard(*args, AFTER_STOP=str(end), AFTER_CANCEL=str(end))
-                    self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+                    args = (
+                        ("confirm", job) if action == "confirm" else ("extend", 30, job)
+                    )
+                    result = self.run_guard(
+                        *args, AFTER_STOP=str(end), AFTER_CANCEL=str(end)
+                    )
+                    self.assertEqual(
+                        result.returncode, 6, result.stdout + result.stderr
+                    )
                     self.assertIn("state=reverted", result.stdout)
-                    self.assertIn(f" {job} (expired-", (self.state / "last").read_text())
+                    self.assertIn(
+                        f" {job} (expired-", (self.state / "last").read_text()
+                    )
                     self.assertFalse(target.exists())
                     self.assertFalse((self.state / "snap").exists())
 
@@ -387,7 +484,9 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
             (self.state / "clock").write_text("99")
             target = self.state / backend
             target.write_text("candidate")
-            result = self.run_guard("confirm", backend, AFTER_STOP="99", AFTER_CANCEL="101")
+            result = self.run_guard(
+                "confirm", backend, AFTER_STOP="99", AFTER_CANCEL="101"
+            )
             self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
             self.assertFalse(target.exists())
 
@@ -403,18 +502,29 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
     def test_interrupted_confirmation_is_not_idle_without_a_transition_lock(self):
         for backend in ("launchd", "detached"):
             with self.subTest(backend=backend):
-                self.assertEqual(self.run_guard("arm", backend, 120, self.request(backend)).returncode, 0)
+                self.assertEqual(
+                    self.run_guard(
+                        "arm", backend, 120, self.request(backend)
+                    ).returncode,
+                    0,
+                )
                 (self.state / "backend").write_text(backend + "\n")
                 stopped = self.run_guard("confirm", backend, CANCEL_EXIT="after")
                 self.assertEqual(stopped.returncode, 98)
                 self.assertIn("state=confirming", self.run_guard("status").stdout)
-                self.assertEqual(guard.read_state(str(self.state))["state"], "confirming")
+                self.assertEqual(
+                    guard.read_state(str(self.state))["state"], "confirming"
+                )
                 self.assertEqual(self.run_guard("confirm", backend).returncode, 5)
-                self.assertEqual(self.run_guard("revert", "manual", backend).returncode, 7)
+                self.assertEqual(
+                    self.run_guard("revert", "manual", backend).returncode, 7
+                )
                 self.assertTrue((self.state / "snap").exists())
                 # The fixture knows the original process has exited. Restore the fixture manually.
                 (self.state / "confirming").rename(self.state / "armed")
-                self.assertEqual(self.run_guard("revert", "manual", backend).returncode, 0)
+                self.assertEqual(
+                    self.run_guard("revert", "manual", backend).returncode, 0
+                )
 
     def test_interrupted_extension_is_visible_and_recoverable(self):
         for backend in ("detached", "launchd"):
@@ -425,16 +535,33 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
                 (self.state / "backend").write_text(backend + "\n")
                 target = self.state / name
                 target.write_text("candidate")
-                stopped = self.run_guard("extend", 300, name, CANCEL_EXIT=phase, AFTER_CANCEL="101")
-                self.assertEqual(stopped.returncode, 98, stopped.stdout + stopped.stderr)
-                self.assertIn("state=extending\nid=" + name, self.run_guard("status").stdout)
+                stopped = self.run_guard(
+                    "extend", 300, name, CANCEL_EXIT=phase, AFTER_CANCEL="101"
+                )
+                self.assertEqual(
+                    stopped.returncode, 98, stopped.stdout + stopped.stderr
+                )
+                self.assertIn(
+                    "state=extending\nid=" + name, self.run_guard("status").stdout
+                )
                 state = guard.read_state(str(self.state))
                 self.assertEqual((state["state"], state["id"]), ("extending", name))
                 self.assertEqual(self.run_guard("confirm", name).returncode, 5)
-                self.assertEqual(self.run_guard("arm", "other", 120, self.request("other")).returncode, 3)
-                self.assertEqual(self.run_guard("revert", "manual", "previous").returncode, 3)
+                self.assertEqual(
+                    self.run_guard(
+                        "arm", "other", 120, self.request("other")
+                    ).returncode,
+                    3,
+                )
+                self.assertEqual(
+                    self.run_guard("revert", "manual", "previous").returncode, 3
+                )
                 self.assertTrue(target.exists())
-                result = self.run_guard("boot") if phase == "before" else self.run_guard("revert", "manual", name)
+                result = (
+                    self.run_guard("boot")
+                    if phase == "before"
+                    else self.run_guard("revert", "manual", name)
+                )
                 self.assertIn("state=reverted", result.stdout)
                 self.assertFalse(target.exists())
 
@@ -476,7 +603,9 @@ schedule() {""" + body.replace("systemd-run ", "fake_run ") + "\n}\nschedule 30 
         armed = self.run_guard("arm", "current", 120, self.request(target.name))
         self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
         target.write_text("updated\n")
-        stopped = self.run_guard("confirm", "current", **{f"INTERRUPT_{phase}_COMMIT": "yes"})
+        stopped = self.run_guard(
+            "confirm", "current", **{f"INTERRUPT_{phase}_COMMIT": "yes"}
+        )
         self.assertEqual(stopped.returncode, 99, stopped.stdout + stopped.stderr)
         return target
 

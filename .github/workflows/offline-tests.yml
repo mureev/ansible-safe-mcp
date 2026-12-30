@@ -114,3 +114,54 @@ jobs:
             git archive HEAD ci .gitleaks.toml trivy.yaml .semgrep.yml | tar -x -C "$policy"
           fi
           bash "$policy/ci/check.sh" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  merge-gate:
+    name: Merge gate
+    needs: [offline, powershell-fixture, collection, security]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    steps:
+      - name: Require each job in this attempt to succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/merge-jobs.json"
+          python3 - "$RUNNER_TEMP/merge-jobs.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          expected = {
+              "Offline tests (ubuntu-latest, Ansible 2.17.14)",
+              "Offline tests (ubuntu-latest, Ansible 2.21.6)",
+              "Offline tests (macos-26-intel, Ansible 2.17.14)",
+              "Offline tests (macos-26-intel, Ansible 2.21.6)",
+              "Windows guard simulation on Linux",
+              "Collection on Ansible 2.17.14",
+              "Collection on Ansible 2.18.20",
+              "Collection on Ansible 2.19.15",
+              "Collection on Ansible 2.20.12",
+              "Collection on Ansible 2.21.7",
+              "Collection on Ansible 2.22.1",
+              "Compare security findings",
+          }
+          report = json.loads(Path(sys.argv[1]).read_text())
+          jobs = report["jobs"]
+          by_name = {job["name"]: job for job in jobs}
+          if len(by_name) != len(jobs) or len(jobs) != report["total_count"]:
+              sys.exit("Incomplete or duplicate CI results. Rerun all jobs.")
+          by_name.pop("Merge gate", None)
+          missing = expected - by_name.keys()
+          if missing:
+              sys.exit(f"Missing CI jobs: {', '.join(sorted(missing))}. Rerun all jobs.")
+          if by_name.keys() - expected:
+              sys.exit("Unexpected CI jobs. Check the workflow and merge gate together.")
+          for name in sorted(expected):
+              result = by_name[name]
+              if (result["status"], result["conclusion"]) != ("completed", "success"):
+                  sys.exit(f"{name} did not complete successfully. Rerun all jobs.")
+          print(f"Verified {len(expected)} successful jobs in this attempt.")
+          PY

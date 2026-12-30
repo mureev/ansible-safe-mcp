@@ -19,6 +19,7 @@ Mode, "] <SAFE>". Ported from infra-bridge, where it guards real changes.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import select
@@ -28,6 +29,11 @@ import tempfile
 import subprocess
 import threading
 import time
+
+
+def _failure(operation, exc):
+    logging.getLogger(__name__).warning("%s failed (%s)", operation, type(exc).__name__)
+
 
 ANSI = re.compile(
     r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x1b[=>]|\x07"
@@ -118,7 +124,8 @@ def run_command(host, user, known_hosts, command, key=None, timeout=60):
             timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _failure("RouterOS command", exc)
         return False, "timed out after %ds" % timeout
     out = ANSI.sub("", (p.stdout or "") + (p.stderr or "")).replace("\r", "")
     return p.returncode == 0 and not ERROR.search(out), out
@@ -134,7 +141,8 @@ def ssh_exec(host, user, known_hosts, command, key=None, timeout=60, stdin=None)
             timeout=timeout,
             input=stdin if stdin is not None else "",
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _failure("SSH command", exc)
         return 124, "timed out after %ds" % timeout
     return p.returncode, ANSI.sub("", (p.stdout or "") + (p.stderr or "")).replace(
         "\r", ""
@@ -151,7 +159,8 @@ def ssh_exec_bytes(host, user, known_hosts, command, key=None, timeout=300):
             timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _failure("SSH transfer", exc)
         return 124, b"", "timed out after %ds" % timeout
     return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
 
@@ -187,7 +196,8 @@ class SafeModeSession:
         while True:
             try:
                 chunk = os.read(fd, 4096)
-            except OSError:
+            except OSError as exc:
+                _failure("Console read", exc)
                 chunk = b""
             if not chunk:
                 break
@@ -215,8 +225,11 @@ class SafeModeSession:
             try:
                 self.proc.stdin.write(s.encode())
                 self.proc.stdin.flush()
-            except (BrokenPipeError, OSError):
-                pass
+            except OSError as exc:
+                _failure("Console write", exc)
+                return False
+            return True
+        return False
 
     def _last(self):
         t = self.buf.rstrip(" \t")
@@ -335,7 +348,8 @@ class SafeModeSession:
                     min(15, expires - time.monotonic()),
                     "Safe Mode to be released",
                 )
-            except ConsoleError:
+            except ConsoleError as exc:
+                _failure("Verify Safe Mode release", exc)
                 self.state = "unverified"
             else:
                 self.state = "committed"
@@ -369,8 +383,8 @@ class SafeModeSession:
         if self.proc and not self.exited:
             try:
                 self.proc.terminate()
-            except OSError:
-                pass
+            except OSError as exc:
+                _failure("Terminate console", exc)
             for _ in range(25):
                 if self.exited or self.proc.poll() is not None:
                     break
@@ -378,8 +392,10 @@ class SafeModeSession:
             if self.proc.poll() is None:
                 try:
                     self.proc.kill()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _failure("Kill console", exc)
+                    return False
+        return True
 
 
 def check_kind(command):

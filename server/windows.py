@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+import logging
 import os
 import re
 import subprocess
@@ -79,11 +80,8 @@ def decode_output(stdout):
         if line.startswith("~"):
             body = line[1:]
             if re.match(r"^[A-Za-z0-9+/]*={0,2}$", body) and len(body) % 4 == 0:
-                try:
-                    out.append(base64.b64decode(body).decode("utf-8", "replace"))
-                    continue
-                except ValueError:
-                    pass
+                out.append(base64.b64decode(body).decode("utf-8", "replace"))
+                continue
         if line:
             out.append(line)
     return "\n".join(out)
@@ -91,10 +89,9 @@ def decode_output(stdout):
 
 def decode_console(data):
     """PowerShell's own errors arrive in the console's OEM code page (cp866 on a Russian Windows), not UTF-8."""
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
+    text = data.decode("utf-8", "surrogateescape")
+    if not re.search(r"[\udc80-\udcff]", text):
+        return text
 
     def score(s):
         return sum(
@@ -123,7 +120,10 @@ def win_exec(host, user, known_hosts, script, key=None, timeout=120):
             timeout=timeout,
             input=stdin.encode("utf-8") if stdin else None,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        logging.getLogger(__name__).warning(
+            "Windows execution failed (%s)", type(exc).__name__
+        )
         return 124, "timed out after %ds" % timeout
     text = decode_output(p.stdout.decode("utf-8", "replace"))
     err = decode_console(p.stderr).strip()
@@ -216,6 +216,9 @@ def seconds_left(data):
         deadline = datetime.strptime(
             data["deadline_iso"], "%Y-%m-%dT%H:%M:%SZ"
         ).replace(tzinfo=timezone.utc)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError) as exc:
+        logging.getLogger(__name__).warning(
+            "Invalid Windows deadline (%s)", type(exc).__name__
+        )
         return 0
     return int((deadline - datetime.now(timezone.utc)).total_seconds())

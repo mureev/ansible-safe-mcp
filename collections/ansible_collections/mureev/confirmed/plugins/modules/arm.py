@@ -124,7 +124,7 @@ def main():
     try:
         secs = guard.parse_window(p["window"])
     except ValueError as e:
-        module.fail_json(msg=str(e))
+        module.fail_json(msg="Invalid arm window (%s)" % type(e).__name__)
     cid = p["id"] or uuid.uuid4().hex[:8]
     sd = p["state_dir"].rstrip("/")
     paths = []
@@ -169,7 +169,10 @@ def main():
             f.write("1\n" if p["fence"] else "0\n")
         rc, data, out, err = guard.run(module, sd, "arm", cid, secs, req)
     finally:
-        shutil.rmtree(req, ignore_errors=True)
+        try:
+            shutil.rmtree(req)
+        except OSError as exc:
+            module.warn("Guard request cleanup failed (%s)" % type(exc).__name__)
     if rc != 0 or data.get("state") != "armed":
         module.fail_json(
             msg="not armed: %s" % (data.get("error") or err.strip() or out.strip()),

@@ -55,7 +55,7 @@ def main():
     try:
         secs = guard.parse_window(module.params["window"])
     except ValueError as e:
-        module.fail_json(msg=str(e))
+        module.fail_json(msg="Invalid extend window (%s)" % type(e).__name__)
     if module.check_mode:
         module.exit_json(changed=True, msg="would extend to %ds" % secs)
     rc, data, out, err = guard.run(

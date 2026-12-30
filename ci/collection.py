@@ -22,6 +22,13 @@ CLOCK = "test_guard_transitions.GuardTransitions.test_"
 CASES = [
     (
         ACTION,
+        'and r.get("id") == want',
+        'and (not args.get("require_observer") or r.get("id") == want)',
+        ENTRY + "automatic_revert_rejects_conflicting_receipts",
+        "accepted unbound automatic revert",
+    ),
+    (
+        ACTION,
         'if args.get("fresh_connection", True):',
         "if False:",
         ENTRY + "checks_follow_reset_and_only_then_confirm_observed_id",

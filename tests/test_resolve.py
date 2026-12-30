@@ -85,3 +85,7 @@ class ResolutionTest(unittest.TestCase):
                 (Path(output) / "collection-2.22.1/requirements.txt").read_text(),
                 "ansible-core==2.22.1\n",
             )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+rules:
+  - id: python-dynamic-code
+    languages: [python]
+    message: Avoid executing dynamic Python code
+    severity: ERROR
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+  - id: python-shell-dispatch
+    languages: [python]
+    message: Use an argument vector for local subprocesses
+    severity: ERROR
+    pattern-either:
+      - pattern: subprocess.$F(..., shell=True, ...)
+      - pattern: os.system(...)
+  - id: python-unsafe-deserialization
+    languages: [python]
+    message: Avoid unsafe object deserialization
+    severity: ERROR
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: yaml.unsafe_load(...)
+  - id: node-dynamic-code
+    languages: [javascript]
+    message: Avoid dynamic evaluation
+    severity: ERROR
+    pattern: eval(...)

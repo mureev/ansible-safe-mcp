@@ -147,8 +147,9 @@ class ActionModule(ActionBase):
                 "Verify recovery independently.",
             )
 
-        fresh = args.get("fresh_connection", True)
-        if fresh:
+        connection = "the connection"
+        if args.get("fresh_connection", True):
+            connection = "a fresh connection"
             try:
                 self._connection.reset()
             except Exception as e:
@@ -156,7 +157,6 @@ class ActionModule(ActionBase):
                     "confirm: reset failed: %s", type(e).__name__
                 )
                 return pending_attempt("the SSH connection could not be reset")
-        connection = "a fresh connection" if fresh else "the connection"
         try:
             ping = self._module("ansible.builtin.ping", {}, task_vars)
         except (AnsibleConnectionFailure, AnsibleError) as e:

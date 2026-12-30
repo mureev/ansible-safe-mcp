@@ -158,6 +158,39 @@ class PlanAndHands(Project):
     def plan(self, **args):
         return self.server.t_plan({"playbook": PLAY, "params": PARAMS, **args})
 
+    def test_background_collision_never_reuses_or_repeats_work(self):
+        old = Path(self.server.cfg.jobs, "01010000abcd")
+        old.mkdir()
+        marker = old / "job.json"
+        marker.write_text("original")
+        work = Mock(return_value="complete")
+        with patch.object(asm, "_job_candidate", return_value=old.name) as candidate:
+            with self.assertRaisesRegex(asm.ToolError, "unique job ID"):
+                self.server._background("read", "query", work, {}, "waiting")
+            self.assertEqual(candidate.call_count, 8)
+            work.assert_not_called()
+        with patch.object(
+            asm, "_job_candidate", side_effect=[old.name, "01010000abce"]
+        ):
+            self.assertEqual(
+                self.server._background("read", "query", work, {}, "waiting"),
+                "complete",
+            )
+        work.assert_called_once_with()
+        self.assertEqual(marker.read_text(), "original")
+
+    def test_job_directory_permission_failure_is_not_a_collision(self):
+        with (
+            patch.object(asm, "_job_candidate") as candidate,
+            patch.object(asm.os, "mkdir", side_effect=PermissionError) as mkdir,
+            patch.object(asm.os, "makedirs"),
+        ):
+            candidate.return_value = "01010000abcd"
+            with self.assertRaises(PermissionError):
+                asm.reserve_job(self.server.cfg.jobs)
+            mkdir.assert_called_once()
+            candidate.assert_called_once()
+
     def test_review_and_replay_bind_values_to_plan_id(self):
         def preview(cfg, path, vf, **options):
             self.assertNotEqual(Path(path), self.project / PLAY)

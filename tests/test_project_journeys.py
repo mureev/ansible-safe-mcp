@@ -158,6 +158,55 @@ class PlanAndHands(Project):
     def plan(self, **args):
         return self.server.t_plan({"playbook": PLAY, "params": PARAMS, **args})
 
+    def test_signed_approval_reuse_and_chat_boundaries(self):
+        cfg = self.server.cfg
+        cfg.ask_in_chat = Mock()
+        cfg.chat_policy = str(self.project.parent / "fresh.json")
+        self.ask.return_value = (False, "chat approval declined")
+        request = dict(playbook=PLAY, params=PARAMS, wait_s=5)
+        changed = dict(request, params=dict(PARAMS, workers=5))
+        with patch.object(asm.Server, "_plan", return_value={}):
+            first = self.plan().structured
+            second = self.plan(params=changed["params"]).structured
+            shorter = self.plan(window="5m").structured
+        self.assertEqual(shorter["windowSeconds"], 300)
+        self.assertEqual(first["version"], shorter["version"])
+        self.assertNotEqual(first["planId"], shorter["planId"])
+        self.assertEqual(first["version"], second["version"])
+        self.assertNotEqual(first["planId"], second["planId"])
+        self.server.approvals.add(first["version"], PLAY, ["web"], "dialog")
+        self.server.approvals = asm.Approvals(cfg)
+        record = Path(self.server.approvals.path).read_bytes()
+
+        with patch.object(
+            asm.Server, "_plan", side_effect=asm.ToolError("fixture stop")
+        ) as preview:
+            for args in (request, changed, dict(request, window="5m")):
+                self.assertIn("fixture stop", self.server.t_apply(args))
+            self.ask.assert_not_called()
+            self.assertEqual(preview.call_count, 3)
+            self.assertEqual(
+                [call.args[2]["workers"] for call in preview.call_args_list], [4, 5, 4]
+            )
+
+            with self.assertRaisesRegex(asm.ToolError, "nothing ran"):
+                self.server.t_apply(dict(request, paths=["/etc/nginx"]))
+            self.ask.assert_called_once()
+            self.ask.reset_mock()
+            policy = Path(cfg.chat_policy)
+            review = asm.approval_scope.apply_review_id(
+                first["version"], dict(PARAMS, tier="blue"), first["windowSeconds"]
+            )
+            digest = asm.approval_scope.apply_digest(cfg.project, review)
+            policy.write_text(json.dumps({"digests": [digest]}))
+            policy.chmod(0o600)
+            with self.assertRaisesRegex(asm.ToolError, "nothing ran"):
+                self.server.t_apply(request)
+            self.ask.assert_called_once()
+            self.assertEqual(preview.call_count, 3)
+        self.assertEqual(Path(self.server.approvals.path).read_bytes(), record)
+        self.run_play.assert_not_called()
+
     def test_background_collision_never_reuses_or_repeats_work(self):
         old = Path(self.server.cfg.jobs, "01010000abcd")
         old.mkdir()

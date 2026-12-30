@@ -21,6 +21,11 @@ For an apply, check the captured inputs, approved host set, tags, checks, rollba
 in the [task guide](../docs/task-guide.md#how-a-change-runs). A different scope can require approval
 even if the playbook file is unchanged. [Project checks](../docs/task-guide.md#checks) have their own scope.
 
+For a repeated task, reuse the narrowest matching playbook. A saved local approval can
+cover different validated parameter values and rollback windows. Each change still needs
+its own matching plan ID if you supply one. Keep the requested scope and health checks.
+If the service changes, verify that its checks still cover the intended service.
+
 A Codex form or external approver authorizes one operation. With chat approvals enabled,
 [policy](../docs/chat-approval.md#enable-in-codex) can require a fresh decision even on an exact match.
 If a required decision is unavailable, the operation stops.

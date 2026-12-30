@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import secrets
 import socket
@@ -42,6 +43,9 @@ def request(endpoint, scope, phase, timeout=5):
                 if not data:
                     return reply == expected and time.monotonic() < deadline
                 reply += data
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning(
+            "Observer request failed (%s)", type(exc).__name__
+        )
         return False
     return False

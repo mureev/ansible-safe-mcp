@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -72,7 +73,10 @@ def _read_private(path):
             return None
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        logging.getLogger(__name__).warning(
+            "Read approval policy failed (%s)", type(exc).__name__
+        )
         return None
 
 

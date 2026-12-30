@@ -653,9 +653,7 @@ def parse_window(value):
     else:
         m = _WINDOW_RE.match(str(value))
         if not m:
-            raise ValueError(
-                "window must look like 600, 90s, 10m or 1h, not %r" % (value,)
-            )
+            raise ValueError("window must look like 600, 90s, 10m or 1h")
         secs = int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
     if not MIN_WINDOW <= secs <= MAX_WINDOW:
         raise ValueError(
@@ -671,11 +669,8 @@ def parse_output(out):
         if sep and k and k.replace("_", "").isalnum():
             data[k] = v
     for k in ("deadline", "remaining"):
-        if k in data:
-            try:
-                data[k] = int(data[k])
-            except ValueError:
-                pass
+        if k in data and re.fullmatch(r"[+-]?[0-9]{1,20}", data[k]):
+            data[k] = int(data[k])
     if "timer_alive" in data:
         data["timer_alive"] = data["timer_alive"] == "yes"
     return data
@@ -689,8 +684,12 @@ def install(module, state_dir):
     try:
         with open(path) as f:
             same = f.read() == GUARD_SH
-    except OSError:
+    except FileNotFoundError:
         same = False
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(
+            "Read installed guard failed (%s)" % type(exc).__name__
+        ) from None
     if not same:
         fd, tmp = tempfile.mkstemp(prefix=".guard.", dir=state_dir)
         try:
@@ -721,8 +720,12 @@ def read_state(state_dir):
         try:
             with open(os.path.join(state_dir, name)) as f:
                 return f.read().strip()
-        except OSError:
+        except FileNotFoundError:
             return None
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(
+                "Read guard state failed (%s)" % type(exc).__name__
+            ) from None
 
     import time
 
@@ -752,8 +755,12 @@ def read_state(state_dir):
                 for name in os.listdir(state_dir)
                 if name.startswith("extending.")
             )
-        except OSError:
-            pass
+        except FileNotFoundError:
+            return {"state": "idle"}
+        except OSError as exc:
+            raise RuntimeError(
+                "List guard state failed (%s)" % type(exc).__name__
+            ) from None
         if read("backend") == "systemd":
             markers += (("committed", "confirmed"),)
         markers += (("confirming", "confirming"),)

@@ -10,6 +10,7 @@ This is defense in depth; running Ansible itself inside a macOS sandbox comes ne
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 
@@ -322,6 +323,12 @@ def _scan_str(s, file, where, out):
             out.append(Finding(file=file, where=where, rule=rule, text=s[:160]))
 
 
+def _finding(rel, operation, exc):
+    reason = "%s: %s" % (operation, type(exc).__name__)
+    logging.getLogger(__name__).warning("Lint failed (%s)", reason)
+    return Finding(file=rel, where="", rule=reason)
+
+
 def lint_tree(project, roots=("playbooks", "roles"), *, fenced=False):
     """Lint every file under the given project folders. Returns a list of findings (empty means clean)."""
     out = []
@@ -371,7 +378,8 @@ def lint_tree(project, roots=("playbooks", "roles"), *, fenced=False):
                     try:
                         with open(path, encoding="utf-8", errors="replace") as f:
                             text = f.read(2_000_000)
-                    except OSError:
+                    except OSError as exc:
+                        out.append(_finding(rel, "unreadable template", exc))
                         continue
                     for lineno, line in enumerate(text.splitlines(), 1):
                         _scan_str(line, rel, "line %d" % lineno, out)
@@ -383,19 +391,23 @@ def lint_yaml_file(path, rel, *, fenced=False):
         with open(path, encoding="utf-8") as f:
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
-        return [Finding(file=rel, where="", rule="unreadable: %s" % e)]
+        return [_finding(rel, "unreadable", e)]
     return lint_yaml_text(text, rel, fenced=fenced)
 
 
 def lint_yaml_text(text, rel, *, fenced=False):
     try:
         docs = list(yaml.load_all(text, Loader=Loader))
-    except yaml.YAMLError as e:
-        return [
-            Finding(
-                file=rel, where="", rule="not valid YAML: %s" % str(e).splitlines()[0]
-            )
-        ]
+    except (
+        yaml.YAMLError,
+        ValueError,
+        TypeError,
+        LookupError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ) as e:
+        return [_finding(rel, "not valid YAML", e)]
     out = []
     for doc in docs:
         _scan(doc, rel, "", out, fenced)

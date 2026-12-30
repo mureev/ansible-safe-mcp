@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 
 from ansible.errors import AnsibleConnectionFailure, AnsibleError
 from ansible.plugins.action import ActionBase
@@ -135,7 +137,9 @@ class ActionModule(ActionBase):
             try:
                 self._connection.reset()
             except Exception as e:
-                self._display.vvv("confirm: reset failed: %s" % e)
+                logging.getLogger(__name__).warning(
+                    "confirm: reset failed: %s" % type(e).__name__
+                )
                 result.update(
                     failed=True,
                     confirmed=False,
@@ -147,13 +151,16 @@ class ActionModule(ActionBase):
         try:
             ping = self._module("ansible.builtin.ping", {}, task_vars)
         except (AnsibleConnectionFailure, AnsibleError) as e:
+            logging.getLogger(__name__).warning(
+                "confirm: fresh connection failed: %s" % type(e).__name__
+            )
             result.update(
                 failed=True,
                 confirmed=False,
                 deadline_iso=deadline,
                 msg="NOT CONFIRMED: a fresh connection to the host failed (%s). "
                 "The host will undo change %s at %s."
-                % (str(e).splitlines()[0][:200], st.get("id"), deadline),
+                % (type(e).__name__, st.get("id"), deadline),
             )
             return result
         if ping.get("failed") or ping.get("unreachable"):
@@ -172,7 +179,16 @@ class ActionModule(ActionBase):
             try:
                 ok, detail = self._check(str(c), task_vars)
             except (AnsibleConnectionFailure, AnsibleError) as e:
-                ok, detail = False, "error: %s" % str(e).splitlines()[0][:200]
+                logging.getLogger(__name__).warning(
+                    "confirm: check failed: %s" % type(e).__name__
+                )
+                # Only report a fixed category. Connection errors can carry commands.
+                category = (
+                    "timeout"
+                    if re.search(r"\b(timeouts?|timed out)\b", str(e), re.I)
+                    else "error"
+                )
+                ok, detail = False, "%s: %s" % (category, type(e).__name__)
             results.append({"check": c, "ok": ok, "detail": detail})
             if not ok:
                 failed.append(c)
@@ -191,7 +207,10 @@ class ActionModule(ActionBase):
                     and scope["host"] == task_vars["inventory_hostname"]
                     and observer.request(endpoint, scope, "verify")
                 )
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError) as exc:
+                logging.getLogger(__name__).warning(
+                    "confirm: observer configuration failed: %s" % type(exc).__name__
+                )
                 ok = False
             results.append(
                 {

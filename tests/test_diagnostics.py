@@ -110,6 +110,59 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(asm.list_targets(self.cfg, "site.yml", None), ["web"])
         self.assertEqual(list((self.root / "tmp").iterdir()), [])
 
+    def test_syntax_check_reports_only_exit_code_and_removes_vars(self):
+        server = asm.Server.__new__(asm.Server)
+        server.cfg = self.cfg
+        request = dict(
+            action="write", path="playbooks/demo.yml", content="- hosts: web\n"
+        )
+        result = subprocess.CompletedProcess([], 4, "private-marker", "private-marker")
+        with (
+            patch.object(server, "_record_result"),
+            patch.object(asm, "ansible_env", return_value={}),
+            patch.object(asm.subprocess, "run", return_value=result) as run,
+        ):
+            response = server._playbook(request)
+            self.assertIn(
+                "Syntax check failed: ansible-playbook exited with code 4.", response
+            )
+            self.assertNotIn("private-marker", response)
+            self.assertIn("--syntax-check", run.call_args.args[0])
+            result.returncode = 0
+            self.assertIn("Syntax: ok.", server._playbook(request))
+            run.side_effect = subprocess.TimeoutExpired(["private-marker"], 60)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                server._playbook(request)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
+    def test_partial_vars_removed_before_any_dispatch(self):
+        server = asm.Server.__new__(asm.Server)
+        server.cfg = self.cfg
+        job = dict(status="running", targets=["web"])
+
+        def partial(path, *_):
+            Path(path).write_text("private-marker")
+            raise PermissionError()
+
+        with (
+            patch.object(server, "_load_job", return_value=job),
+            patch.object(asm, "check_inventory"),
+            patch.object(asm, "load_inventory"),
+            patch.object(asm, "hosts_of", return_value={"web": {}}),
+            patch.object(asm, "write_vars", side_effect=partial),
+            patch.object(asm, "run_playbook") as run,
+        ):
+            for operation in (
+                lambda: server._test_host("web"),
+                lambda: server._look_ansible("web", "guard", [], {}),
+                lambda: server.t_job(dict(id="abcd1234", action="revert")),
+                lambda: server.t_job(dict(id="abcd1234", action="extend")),
+            ):
+                with self.assertRaises(PermissionError):
+                    operation()
+                self.assertEqual(list((self.root / "tmp").iterdir()), [])
+            run.assert_not_called()
+
     def test_timeout_does_not_log_command_or_retry(self):
         timeout = subprocess.TimeoutExpired(["private-marker"], 2)
         with (

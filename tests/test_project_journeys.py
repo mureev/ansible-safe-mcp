@@ -483,14 +483,16 @@ class Read(Project):
         lib = "checks/linux/_lib.sh"
         self.write(lib, "report() { date; }")
         self.ask.side_effect = [(True, "dialog"), (False, "declined")]
-        self.ssh.side_effect = [(0, "online"), TimeoutError("no reply")]
+        self.ssh.side_effect = [(0, "online"), TimeoutError("no reply: private-marker")]
         request = dict(hosts="web", check="state")
         self.assertIn("online", self.server.t_look(request))
         self.assertEqual(self.ssh.call_args.args[1], "operator")
         self.assertEqual(
             self.ssh.call_args.kwargs["stdin"], "report() { date; }\nreport"
         )
-        self.assertIn("check failed: no reply", self.server.t_look(request))
+        failure = self.server.t_look(request)
+        self.assertIn("check failed: TimeoutError", failure)
+        self.assertNotIn("private-marker", failure)
         self.ask.assert_called_once()
         self.write(lib, "report() { uptime; }")
         self.assertIn("not run", self.server.t_look(request))

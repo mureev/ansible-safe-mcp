@@ -2502,7 +2502,7 @@ else:
         )
         self.server.cfg.observer_socket = "/fixture"
         self.context(patch.object(asm.observer, "request", return_value=True))
-        self.server._finish.side_effect = OSError("lost report")
+        self.server._finish.side_effect = OSError("lost report: private-marker")
         self.server._apply_flow(
             jid,
             "/test.yml",
@@ -2538,7 +2538,10 @@ else:
             self.assertEqual(report.structured["status"], status)
             for message in (str(report), report.structured["reason"]):
                 self.assertIn("before retrying", message)
-                self.assertIn("lost report", message)
+                self.assertIn(
+                    "OSError" if status == "interrupted" else "lost report", message
+                )
+                self.assertNotIn("private-marker", message)
                 self.assertNotIn("did not run", message)
             self.assertNotIn("outcomes", report.structured)
 
@@ -2549,7 +2552,7 @@ else:
 
         def sync(fd):
             if os.path.samestat(os.fstat(fd), parent.stat()):
-                raise OSError("parent sync failed")
+                raise OSError("parent sync failed: private-marker")
             real_sync(fd)
 
         with (
@@ -2560,7 +2563,9 @@ else:
         request.assert_not_called()
         self.server._plan.assert_not_called()
         self.launch.assert_not_called()
-        self.assertIn("parent sync failed", self.server._set.call_args.kwargs["error"])
+        failure = self.server._set.call_args.kwargs
+        self.assertEqual(failure["error"], "OSError")
+        self.assertNotIn("private-marker", str(failure))
         self.server.cfg.observer_socket = None
         self.run_flow()
         self.launch.assert_not_called()
@@ -2703,22 +2708,25 @@ else:
             patch.object(
                 asm.HostLocks,
                 "_sync_dirs",
-                side_effect=[None, OSError("record sync failed")],
+                side_effect=[None, OSError("record sync failed: private-marker")],
             ),
         ):
             self.run_flow()
         self.launch.assert_not_called()
-        self.assertIn("record sync failed", self.server._set.call_args.kwargs["error"])
+        failure = self.server._set.call_args.kwargs
+        self.assertEqual(failure["error"], "OSError")
+        self.assertNotIn("private-marker", str(failure))
         self.assertEqual(asm.pending_jobs(self.server.cfg), ["unknown"])
 
     def test_failed_launch_precedes_dispatch(self):
-        self.launch.side_effect = FileNotFoundError("missing runner")
+        self.launch.side_effect = FileNotFoundError("missing runner: private-marker")
         self.run_flow()
         self.server._finish.assert_not_called()
         failure = self.server._set.call_args.kwargs
         self.assertEqual(failure["status"], "failed")
         self.assertIn("before guarded execution", failure["detail"])
-        self.assertIn("missing runner", failure["error"])
+        self.assertEqual(failure["error"], "FileNotFoundError")
+        self.assertNotIn("private-marker", str(failure))
 
     def test_failed_dry_run_skips_the_guarded_apply(self):
         self.server._plan.side_effect = asm.ToolError("dry run failed")

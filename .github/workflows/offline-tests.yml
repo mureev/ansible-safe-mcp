@@ -31,7 +31,9 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: >-
-          python -m pip install --only-binary=:all: coverage==7.10.7 PyYAML==6.0.3 ansible-core==${{ matrix.ansible }}
+          python -m pip install --only-binary=:all: ruff==0.14.10 coverage==7.10.7 PyYAML==6.0.3 ansible-core==${{ matrix.ansible }}
+      - name: Check Python lint and formatting
+        run: bash tests/python-quality.sh
       - name: Test Python suites and enforce line coverage
         run: bash tests/python-coverage.sh
       - name: Test the DeepSeek Harness plugin

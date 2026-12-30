@@ -62,6 +62,54 @@ class DiagnosticTests(unittest.TestCase):
         )
         self.assertNotIn("private-marker", str(log.output))
 
+    def test_plan_cleans_partial_vars_and_runner_failure(self):
+        server = asm.Server.__new__(asm.Server)
+        server.cfg = self.cfg
+
+        def partial(path, *_):
+            Path(path).write_text("private-marker")
+            raise PermissionError()
+
+        for target, failure in (
+            ("write_vars", partial),
+            ("run_playbook", PermissionError()),
+        ):
+            with (
+                patch.object(asm, target, side_effect=failure),
+                self.assertRaises(PermissionError),
+            ):
+                server._plan("site.yml", "web", {})
+            self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
+    def test_unstructured_output_never_becomes_a_diagnostic(self):
+        server = asm.Server.__new__(asm.Server)
+        server.cfg = self.cfg
+        result = subprocess.CompletedProcess([], 2, "private-marker", "private-marker")
+        with (
+            patch.object(asm, "ansible_env", return_value={}),
+            patch.object(asm.subprocess, "run", return_value=result),
+        ):
+            with self.assertRaises(asm.ToolError) as error:
+                asm.list_targets(self.cfg, "site.yml", None)
+            self.assertIn("exit 2", str(error.exception))
+            self.assertNotIn("private-marker", str(error.exception))
+            for rc in (2, 0):
+                result.returncode = rc
+                with self.assertRaises(asm.ToolError) as error:
+                    server._plan("site.yml", "web", {})
+                self.assertIn(
+                    "no valid ASM_JSON report (exit %d)" % rc, str(error.exception)
+                )
+                self.assertNotIn("private-marker", str(error.exception))
+                result.stdout = 'private-marker\nASM_JSON:{"tasks":[]}'
+                doc, err, actual = asm.run_playbook(self.cfg, "site.yml", "vars")
+                self.assertEqual((doc, actual), ({"tasks": []}, rc))
+                self.assertEqual(err, "ansible-playbook failed (exit 2)" if rc else "")
+                result.stdout = "private-marker"
+            result.stdout = "hosts (1):\n  web"
+            self.assertEqual(asm.list_targets(self.cfg, "site.yml", None), ["web"])
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
     def test_timeout_does_not_log_command_or_retry(self):
         timeout = subprocess.TimeoutExpired(["private-marker"], 2)
         with (

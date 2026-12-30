@@ -1043,6 +1043,15 @@ def scratch(cfg, prefix):
     return d
 
 
+@contextmanager
+def temporary_scratch(cfg, prefix):
+    directory = scratch(cfg, prefix)
+    try:
+        yield directory
+    finally:
+        _remove_scratch(directory)
+
+
 def list_targets(cfg, playbook, limit):
     """Exact hosts a playbook would run on, via ansible-playbook --list-hosts."""
     d = scratch(cfg, "list")
@@ -3791,49 +3800,50 @@ class Server:
                     % (account, "logs in" if ok else "FAILED: %s" % txt.strip()[-300:])
                 )
             return "\n".join(out)
-        d = scratch(self.cfg, "test")
-        pb = os.path.join(d, "test.yml")
-        out = []
-        for account, become in (("look", False), ("change", True)):
-            if kind == "routeros":
-                task = "    - ansible.builtin.raw: /system identity print\n"
-            else:
-                task = "    - ansible.builtin.ping:\n"
-            with open(pb, "w") as f:
-                f.write(
-                    "- hosts: %s\n  gather_facts: false\n  become: %s\n  tasks:\n%s"
+        with temporary_scratch(self.cfg, "test") as d:
+            pb = os.path.join(d, "test.yml")
+            out = []
+            for account, become in (("look", False), ("change", True)):
+                if kind == "routeros":
+                    task = "    - ansible.builtin.raw: /system identity print\n"
+                else:
+                    task = "    - ansible.builtin.ping:\n"
+                with open(pb, "w") as f:
+                    f.write(
+                        "- hosts: %s\n  gather_facts: false\n  become: %s\n  tasks:\n%s"
+                        % (
+                            name,
+                            "true" if become and kind in ANSIBLE_KINDS else "false",
+                            task,
+                        )
+                    )
+                vf = os.path.join(d, "vars.yml")
+                write_vars(vf, account)
+                with open(vf, "a") as f:
+                    f.write(
+                        "\nansible_ssh_args: "
+                        + json.dumps(ssh_args(self.cfg, fresh=True))
+                        + "\n"
+                    )
+                doc, err, rc = run_playbook(self.cfg, pb, vf, timeout=90)
+                st = (
+                    ((doc or {}).get("tasks") or [{}])[-1]
+                    .get("hosts", {})
+                    .get(name, {})
+                    if doc
+                    else {}
+                )
+                okay = st.get("status") in ("ok", "changed")
+                what = "logs in" + (
+                    " and can sudo" if become and kind in ANSIBLE_KINDS else ""
+                )
+                out.append(
+                    "%s account: %s"
                     % (
-                        name,
-                        "true" if become and kind in ANSIBLE_KINDS else "false",
-                        task,
+                        account,
+                        what if okay else "FAILED: %s" % (st.get("msg") or err)[-300:],
                     )
                 )
-            vf = os.path.join(d, "vars.yml")
-            write_vars(vf, account)
-            with open(vf, "a") as f:
-                f.write(
-                    "\nansible_ssh_args: "
-                    + json.dumps(ssh_args(self.cfg, fresh=True))
-                    + "\n"
-                )
-            doc, err, rc = run_playbook(self.cfg, pb, vf, timeout=90)
-            st = (
-                ((doc or {}).get("tasks") or [{}])[-1].get("hosts", {}).get(name, {})
-                if doc
-                else {}
-            )
-            okay = st.get("status") in ("ok", "changed")
-            what = "logs in" + (
-                " and can sudo" if become and kind in ANSIBLE_KINDS else ""
-            )
-            out.append(
-                "%s account: %s"
-                % (
-                    account,
-                    what if okay else "FAILED: %s" % (st.get("msg") or err)[-300:],
-                )
-            )
-        _remove_scratch(d)
         return "\n".join(out)
 
     # ---- tool: look
@@ -4359,39 +4369,38 @@ class Server:
         return sorted(out)
 
     def _look_ansible(self, pattern, read, tasks, a):
-        d = scratch(self.cfg, "look")
-        pb = os.path.join(d, "look.yml")
-        body = [
-            "- hosts: %s" % json.dumps(pattern),
-            "  gather_facts: false",
-            "  tasks:",
-        ]
-        if read == "guard":
-            body += [
-                "    - mureev.confirmed.status:",
-                '      when: asm_kind | default("linux") == "linux"',
+        with temporary_scratch(self.cfg, "look") as d:
+            pb = os.path.join(d, "look.yml")
+            body = [
+                "- hosts: %s" % json.dumps(pattern),
+                "  gather_facts: false",
+                "  tasks:",
             ]
-        for kind, c in tasks:
-            mod = (
-                "ansible.builtin.shell"
-                if kind in ANSIBLE_KINDS
-                else "ansible.builtin.raw"
+            if read == "guard":
+                body += [
+                    "    - mureev.confirmed.status:",
+                    '      when: asm_kind | default("linux") == "linux"',
+                ]
+            for kind, c in tasks:
+                mod = (
+                    "ansible.builtin.shell"
+                    if kind in ANSIBLE_KINDS
+                    else "ansible.builtin.raw"
+                )
+                body += [
+                    "    - name: %s" % kind,
+                    "      %s: %s" % (mod, unsafe_cmd(c)),
+                    "      changed_when: false",
+                    "      failed_when: false",
+                    '      when: asm_kind | default("linux") == "%s"' % kind,
+                ]
+            with open(pb, "w") as f:
+                f.write("\n".join(body) + "\n")
+            vf = os.path.join(d, "vars.yml")
+            write_vars(vf, "look")
+            doc, err, rc = run_playbook(
+                self.cfg, pb, vf, timeout=int(a.get("timeout") or 120)
             )
-            body += [
-                "    - name: %s" % kind,
-                "      %s: %s" % (mod, unsafe_cmd(c)),
-                "      changed_when: false",
-                "      failed_when: false",
-                '      when: asm_kind | default("linux") == "%s"' % kind,
-            ]
-        with open(pb, "w") as f:
-            f.write("\n".join(body) + "\n")
-        vf = os.path.join(d, "vars.yml")
-        write_vars(vf, "look")
-        doc, err, rc = run_playbook(
-            self.cfg, pb, vf, timeout=int(a.get("timeout") or 120)
-        )
-        _remove_scratch(d)
         if doc is None:
             raise ToolError("ansible failed: %s" % err[-2000:])
         per = {}
@@ -4528,26 +4537,25 @@ class Server:
         else:
             msg.append("Lint: clean.")
             if rel.endswith((".yml", ".yaml")) and rel.count(os.sep) == 1:
-                d = scratch(cfg, "syntax")
-                vf = os.path.join(d, "vars.yml")
-                write_vars(vf, "look")
-                env = ansible_env(cfg)
-                env["ANSIBLE_STDOUT_CALLBACK"] = "default"
-                p = subprocess.run(
-                    [cfg.playbook_bin, path, "--syntax-check", "-e", "@" + vf],
-                    cwd=cfg.project,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    stdin=subprocess.DEVNULL,
-                )
-                _remove_scratch(d)
+                with temporary_scratch(cfg, "syntax") as d:
+                    vf = os.path.join(d, "vars.yml")
+                    write_vars(vf, "look")
+                    env = ansible_env(cfg)
+                    env["ANSIBLE_STDOUT_CALLBACK"] = "default"
+                    p = subprocess.run(
+                        [cfg.playbook_bin, path, "--syntax-check", "-e", "@" + vf],
+                        cwd=cfg.project,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        stdin=subprocess.DEVNULL,
+                    )
                 msg.append(
                     "Syntax: ok."
                     if p.returncode == 0
-                    else "Syntax check failed:\n"
-                    + (p.stderr.strip() or p.stdout.strip())[-1500:]
+                    else "Syntax check failed: ansible-playbook exited with code %d."
+                    % p.returncode
                 )
                 schema = params_schema(path)
                 if schema:
@@ -7157,24 +7165,21 @@ class Server:
                 hosts = []
             if not hosts:
                 raise ToolError("no unconfirmed hosts for this job")
-            d = scratch(self.cfg, action)
-            pb = os.path.join(d, "x.yml")
-            with open(pb, "w") as f:
-                f.write(
-                    "- hosts: %s\n  gather_facts: false\n  become: true\n  tasks:\n%s"
-                    % (json.dumps(":".join(hosts)), task)
-                )
-            vf = os.path.join(d, "vars.yml")
-            write_vars(vf, "change")
-            try:
+            with temporary_scratch(self.cfg, action) as d:
+                pb = os.path.join(d, "x.yml")
+                with open(pb, "w") as f:
+                    f.write(
+                        "- hosts: %s\n  gather_facts: false\n  become: true\n  tasks:\n%s"
+                        % (json.dumps(":".join(hosts)), task)
+                    )
+                vf = os.path.join(d, "vars.yml")
+                write_vars(vf, "change")
                 job_cfg = copy(self.cfg)
                 captured = os.path.join(self.cfg.jobs, job_id, "inventory.yml")
                 if os.path.isfile(captured):
                     job_cfg.inventory = captured
                     check_inventory(job_cfg)
                 doc, err, rc = run_playbook(job_cfg, pb, vf, timeout=120)
-            finally:
-                _remove_scratch(d)
             # Emergency recovery must remain available even with a damaged log.
             try:
                 self.audit.write("job", event=action, job=job_id)

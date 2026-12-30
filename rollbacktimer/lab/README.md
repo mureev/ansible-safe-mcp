@@ -46,10 +46,17 @@ finish. Use a controller outside the VM with Bash, OpenSSH and Ansible.
 
 ## Run the four cases
 
-From the source root, follow the [build instructions](../../collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive)
-through `ansible-galaxy collection build`. Skip the install step. The runner
-creates a private collection directory and inventory on the controller
-and installs the archive there.
+From the source root, save `rollbacktimer-guard-0.1.0.tar.gz` and `SHA256SUMS`
+from [GitHub Releases](https://github.com/mureev/ansible-safe-mcp/releases) in `dist/`.
+Verify the download before running the lab.
+
+```sh
+(cd dist && shasum -a 256 -c SHA256SUMS)
+```
+
+Alternatively, [build the archive](../../collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive)
+through the `ansible-galaxy collection build` step. In either case skip installation.
+The runner installs its first argument into a private directory on the controller.
 
 ```sh
 bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.1.0.tar.gz "$lab_dir/lab-ssh.conf"

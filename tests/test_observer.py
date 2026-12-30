@@ -248,6 +248,13 @@ class Observation(unittest.TestCase):
         self.assertTrue(result.get("failed"), "accepted prior confirmation")
         self.assertFalse(result["confirmed"])
 
+        action._task.args["require_observer"] = False
+        with patch.object(ActionBase, "run", return_value={}):
+            result = action.run(task_vars=dict(inventory_hostname="web"))
+        self.assertIs(result["confirmed"], True)
+        self.assertEqual(result["id"], "job")
+        self.assertFalse(result["changed"])
+
     def test_wrong_device_receipt_cannot_inherit_requested_id(self):
         for receipt in (
             {},

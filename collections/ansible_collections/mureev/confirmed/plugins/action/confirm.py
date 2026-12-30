@@ -113,6 +113,7 @@ class ActionModule(ActionBase):
                 return dict(
                     result,
                     changed=False,
+                    confirmed=True,
                     state="confirmed",
                     id=want,
                     msg="already confirmed",
@@ -263,6 +264,7 @@ class ActionModule(ActionBase):
                     result["id"] = want
                     outcome = "reverted now"
                 elif r.get("id") == want and r.get("state") == "revert-failed":
+                    result["id"] = want
                     state = "revert-failed"
                     outcome = "needs a restore retry, snapshot retained"
                 else:

@@ -2018,7 +2018,32 @@ else:
         self.server._save_job = Mock()
         self.server._load_job.return_value = {"id": "test-job", "targets": ["web"]}
         worker = Mock(returncode=2)
+
+        def report(entry):
+            return {
+                "tasks": [
+                    dict(
+                        action="mureev.confirmed.status",
+                        hosts={"web": {"status": "ok", "changed": False, **entry}},
+                    )
+                ]
+            }
+
         observations = (
+            (
+                dict(
+                    state="reverting",
+                    id="test-job",
+                    last="revert-failed 2026-01-01T00:00:00Z test-job (timeout): snapshot retained",
+                ),
+                "revert-failed",
+            ),
+            (dict(state="idle", last="confirmed arbitrary test-job"), "not-confirmed"),
+            (
+                dict(state="armed", last="confirmed 2026-01-01T00:00:00Z test-job"),
+                "not-confirmed",
+            ),
+            (dict(state="confirmed", id="test-job", status="failed"), "not-confirmed"),
             (
                 {
                     "state": "idle",
@@ -2040,7 +2065,7 @@ else:
             ({"state": "confirmed", "id": "test-job"}, "confirmed"),
         )
         for observation, expected in observations:
-            result = {"tasks": [{"hosts": {"web": observation}}]}
+            result = report(observation)
             temporary = tempfile.mkdtemp(dir=root)
             with (
                 patch.object(asm, "scratch", return_value=temporary),
@@ -2057,7 +2082,7 @@ else:
         self.server._load_job.return_value["observer_plan"] = "bound"
         for observation, _ in observations[-2:]:
             observation = dict(observation, status="ok")
-            result = {"tasks": [{"hosts": {"web": observation}}]}
+            result = report(observation)
             with (
                 patch.object(asm, "scratch", return_value=tempfile.mkdtemp(dir=root)),
                 patch.object(asm, "run_playbook", return_value=(result, "", 0)),
@@ -2098,6 +2123,123 @@ else:
                 entry["id"] = receipt
                 report = self.server.t_job(dict(id="test-job", action="revert"))
                 self.assertEqual(report.structured["actionOutcomes"]["web"], expected)
+
+    def test_linux_confirmation_and_check_failure_receipts(self):
+        self.server._save_job = Mock()
+        jd = Path(self.server.cfg.jobs, "test-job")
+        kept = dict(
+            status="changed",
+            changed=True,
+            state="confirmed",
+            confirmed=True,
+            id="test-job",
+        )
+        undone = dict(
+            status="failed",
+            state="reverted",
+            confirmed=False,
+            reverted=True,
+            id="test-job",
+        )
+        for plan in (None, "bound"):
+            self.server._load_job.return_value = dict(
+                targets=["web"], observer_plan=plan
+            )
+            observation = (
+                ("/fixture", dict(job="test-job", host="web", plan=plan))
+                if plan
+                else None
+            )
+            for entry, rc, expected in (
+                (kept, 0, "confirmed"),
+                (kept, 1, "unverified"),
+                (dict(kept, id="other"), 0, "unverified"),
+                (dict(kept, status="failed"), 0, "unverified"),
+                (dict(kept, confirmed=None), 0, "unverified"),
+                (dict(kept, state="idle"), 0, "unverified"),
+                (dict(kept, reverted=True), 0, "unverified"),
+                (dict(status="ok"), 0, "unverified"),
+                (undone, 2, "reverted-now"),
+                (dict(undone, id="other"), 2, "not-confirmed"),
+                (dict(undone, state="unknown"), 2, "not-confirmed"),
+                (dict(undone, reverted=False), 2, "not-confirmed"),
+                (dict(undone, confirmed=True), 2, "unverified"),
+                (
+                    dict(undone, state="revert-failed", reverted=False),
+                    2,
+                    "revert-failed",
+                ),
+                (dict(status="failed", msg="already reverted"), 2, "not-confirmed"),
+            ):
+                change = self.change_doc("test-job")["tasks"]
+                receipt = dict(entry, observer_plan=plan)
+                task = dict(action="mureev.confirmed.confirm", hosts={"web": receipt})
+                log = jd / ("confirm.log" if plan else "stdout.log")
+                log.write_text(
+                    "ASM_JSON:"
+                    + json.dumps(dict(tasks=[task] if plan else change + [task]))
+                )
+                with (
+                    self.subTest(plan=plan, entry=entry, rc=rc),
+                    patch.object(asm, "run_playbook", return_value=(None, "", 1)),
+                    patch.object(asm.observer, "request", return_value=True),
+                ):
+                    result = asm.Server._finish(
+                        self.server,
+                        "test-job",
+                        Mock(returncode=rc),
+                        observed_tasks=change if plan else None,
+                        verifying=bool(plan),
+                        observation=observation,
+                    )
+                    self.assertEqual(result["web"]["outcome"], expected)
+
+    def test_linux_mid_apply_revert_and_scratch_cleanup(self):
+        self.server._save_job = Mock()
+        root = Path(self.server.cfg.jobs)
+        change = self.change_doc("test-job")
+        change["tasks"][1].update(name="copy", hosts={"web": {"status": "failed"}})
+        (root / "test-job" / "stdout.log").write_text("ASM_JSON:" + json.dumps(change))
+        last = "reverted 2030-01-01T00:00:00Z test-job (apply failed) "
+        valid = dict(
+            id="test-job", status="changed", changed=True, state="reverted", last=last
+        )
+        for plan in (None, "bound"):
+            self.server._load_job.return_value = dict(
+                targets=["web"], observer_plan=plan
+            )
+            for entry, rc, expected in (
+                (valid, 0, "reverted-now"),
+                (valid, 2, "not-confirmed"),
+                (dict(valid, id="other"), 0, "not-confirmed"),
+                (
+                    dict(valid, last=last.replace("apply failed", "timeout")),
+                    0,
+                    "not-confirmed",
+                ),
+                (
+                    dict(valid, state="revert-failed", status="failed"),
+                    2,
+                    "revert-failed",
+                ),
+            ):
+                doc = dict(
+                    tasks=[dict(action="mureev.confirmed.revert", hosts={"web": entry})]
+                )
+                with patch.object(
+                    asm, "run_playbook", side_effect=[(doc, "", rc), (None, "", 1)]
+                ) as run:
+                    result = asm.Server._finish(
+                        self.server, "test-job", Mock(returncode=2)
+                    )
+                    self.assertEqual(result["web"]["outcome"], expected)
+                    self.assertFalse(
+                        Path(run.call_args_list[0].args[1]).parent.exists()
+                    )
+        with patch.object(asm, "run_playbook", side_effect=OSError()) as run:
+            with self.assertRaises(OSError):
+                asm.Server._finish(self.server, "test-job", Mock(returncode=2))
+            self.assertFalse(Path(run.call_args.args[1]).parent.exists())
 
     def test_observed_revert_does_not_trust_error_text(self):
         self.server._save_job = Mock()

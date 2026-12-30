@@ -138,6 +138,8 @@ class CallbackModule(CallbackBase):
         e = _slim(r, result._task.no_log or r.get("_ansible_no_log"), result._task.args)
         e["status"] = status
         if self.cur is not None:
+            if host in self.cur["hosts"]:
+                self.cur["duplicate_host"] = True
             self.cur["hosts"][host] = e
         self._p(
             "%-11s %s | %s%s"

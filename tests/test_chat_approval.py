@@ -107,6 +107,29 @@ class ChatApprovalTest(unittest.TestCase):
         self.assertIn("planId as plan_id and jobId as plan_job_id", self.instructions)
         self.assertIn("before any retry", self.instructions)
 
+    def test_fresh_only_change_skips_hour_prompt(self):
+        with patch.dict(
+            os.environ, ASM_CHAT_APPROVALS="1", ASM_CHAT_SESSION_SECONDS="3600"
+        ):
+            self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+        self.send(
+            id=2,
+            method="tools/call",
+            params=dict(
+                name="apply",
+                arguments=dict(
+                    playbook="playbooks/demo.yml", limit="fixture", fresh=True
+                ),
+                _meta={"threadId": "a"},
+            ),
+        )
+        form = self.receive()
+        self.assertIn("Run once", form["params"]["message"])
+        self.assertNotIn("Approve session", str(form))
+        self.send(id=form["id"], result={"action": "decline"})
+        self.assertTrue(self.receive()["result"]["isError"])
+        self.assertFalse(list((self.state / "jobs").iterdir()))
+
     def test_upfront_hour_is_explicit_local_and_revocable(self):
         with patch.dict(
             os.environ, ASM_CHAT_APPROVALS="1", ASM_CHAT_SESSION_SECONDS="3600"
@@ -121,6 +144,9 @@ class ChatApprovalTest(unittest.TestCase):
             )
             return self.receive()
 
+        self.assertIn("before planning routine changes", self.instructions)
+        self.assertIn("fresh-only", self.instructions)
+        self.assertIn("Stop on uncertain checks", self.instructions)
         authorize = dict(action="authorize")
         run = dict(playbook="playbooks/demo.yml", limit="fixture")
         self.assertTrue(call(2, thread=None, **authorize)["result"]["isError"])

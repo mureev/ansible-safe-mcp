@@ -4691,7 +4691,7 @@ class Server:
             self._save_project_file(rel, content)
             self._record_result("playbook", event="written")
             return (
-                'Wrote %s. Run it with look(hosts=..., check="%s"); the first run of this version asks the user.'
+                'Wrote %s. Run it with look(hosts=..., check="%s"). Approval depends on policy and session scope.'
                 % (rel, parts[2].rsplit(".", 1)[0])
             )
         self._save_project_file(rel, content)
@@ -8095,8 +8095,9 @@ TOOLS = [
                     "a check script name from checks/<kind>/, e.g. docker or estate-audit"
                 ),
                 "wait_s": integer_field(
-                    "check=: seconds to wait for the answer (the first run of a script version waits for the "
-                    "user's dialog) before returning a job id (5-70). Default 60"
+                    "check=: seconds to wait for the result "
+                    "before returning a job id (5-70). Default 60. "
+                    "After a chat approval the server skips this wait."
                 ),
                 "unit": S("read=logs: a systemd unit, e.g. nginx"),
                 "container": S("read=logs: a container name"),
@@ -8290,8 +8291,8 @@ TOOLS = [
         "title": "Remote hands",
         "description": "Only for a permitted one-off without a matching playbook. Give the shell steps (RouterOS "
         "commands on routers, PowerShell on Windows), why, and the paths they touch and services to "
-        "restart. They are saved as a playbook in oneoffs/ and run like apply. The selected approval "
-        "channel asks the user, the host arms a revert, and confirmation needs a fresh connection. Prefer a "
+        "restart. They are saved as a playbook in oneoffs/ and run like apply. The same approval rules apply. "
+        "Check rollback coverage and verify the result. Prefer a "
         "real playbook for anything repeated. Disabled in observer mode." + UNTRUSTED,
         "inputSchema": {
             "type": "object",
@@ -8330,7 +8331,7 @@ TOOLS = [
         "title": "Jobs",
         "description": "Follow an apply or a long plan: status (optionally waiting wait_s), list the recent jobs, "
         "extend a confirmation window, or revert (undo the change now, while its window is open). "
-        "When chat hours are enabled, call job(action=authorize) before planning work that requires approvals. "
+        "With chat hours enabled, call job(action=authorize) before planning routine changes or project checks. Skip it for preview alone or work requiring only fresh decisions. "
         "In session mode use job(action=revoke) to stop the session, even between jobs. "
         "A job whose server stopped shows as interrupted: verify the host outcome before retrying.",
         "inputSchema": {
@@ -8516,7 +8517,9 @@ def serve(server, handlers, chat, send):
                         "serverInfo": {"name": "ansible-safe-mcp", "version": VERSION},
                         "instructions": INSTRUCTIONS
                         + (
-                            "\nChat hours enabled. At the start of authorized change or project-check tasks, call job(action=authorize) before planning. Use fresh=true for access-sensitive or uncertain changes. Never retry a refusal. Use job(action=revoke) when asked to stop."
+                            "\nChat hours enabled. State the scope and call job(action=authorize) before planning routine changes or reviewed project checks. "
+                            "Skip the hour for built-in reads, preview alone or fresh-only tasks. Use fresh=true on apply or hands for sensitive or uncertain changes, even during an hour. "
+                            "Stop on uncertain checks. Never retry a refusal. Use job(action=revoke) when asked to stop."
                             if server.cfg.chat_hour
                             else ""
                         ),

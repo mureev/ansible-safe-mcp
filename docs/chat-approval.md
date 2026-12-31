@@ -16,7 +16,8 @@ and supplies `_meta.threadId`. In the Codex server entry set `tool_timeout_sec =
 In its environment set `ASM_CHAT_APPROVALS = "1"` and `ASM_CHAT_SESSION_SECONDS = "3600"`.
 Reconnect. Do not combine with an external approver or independent observation.
 
-1. Before planning, call `job(action="authorize")`. This contacts no hosts. Choose **Approve session**
+1. Check `status` and describe the requested scope. For routine changes or reviewed project checks,
+   call `job(action="authorize")` before planning. This contacts no hosts. Choose **Approve session**
    to allow new playbooks, one-off commands and privileged project checks across all registered
    hosts and platforms in this project. The hour starts when the server receives your answer.
 2. Review each change, verification and rollback coverage. Guard behavior stays platform-specific.
@@ -26,6 +27,12 @@ Reconnect. Do not combine with an external approver or independent observation.
 3. Check `status` for expiry. Repeating authorize during the hour keeps the same deadline.
    Use `job(action="revoke")` to stop new launches. Already dispatched jobs continue.
    No session grant is written to disk. A disconnect ends the grant.
+
+Skip the hour for built-in reads, preview alone, enrollment and setup. If every change
+needs a fresh decision, go directly to the individual approval with `fresh=true` after
+review. This works in a new chat or during an active hour. Stop if a project check is
+unclear. It has no `fresh` option. Before the first hour request, ordinary approval
+rules apply. Calling `apply` directly does not start an hour.
 
 After a refused hour request, expiry or revocation, further launches require explicit reauthorization.
 A declined one-off request leaves the hour available for other work. Never retry a declined operation.

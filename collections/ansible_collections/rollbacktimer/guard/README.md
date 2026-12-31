@@ -1,5 +1,5 @@
 ---
-last_reviewed: 2026-12-30
+last_reviewed: 2026-12-31
 ---
 
 # RollbackTimer
@@ -12,17 +12,27 @@ confirm before the deadline, the host attempts to restore the snapshot.
 
 ## Install from an archive
 
-From a checkout, with Python and `ansible-core` 2.17 or newer:
+With Python and `ansible-core` 2.17 or newer, choose one archive.
+
+For the [v0.6.0 release](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.6.0),
+download the archive and `SHA256SUMS` to an empty `dist/` directory, then run
 
 ```sh
-mkdir -p dist
-ansible-galaxy collection build collections/ansible_collections/rollbacktimer/guard --output-path dist
-ansible-galaxy collection install dist/rollbacktimer-guard-0.1.0.tar.gz
+(cd dist && shasum -a 256 -c SHA256SUMS) &&
+ansible-galaxy collection install dist/rollbacktimer-guard-0.1.0.tar.gz &&
 ansible-doc rollbacktimer.guard.arm
 ```
 
-If you already have the archive, start at the install command. Ansible Galaxy
-publication of `rollbacktimer.guard` is pending.
+To build 0.2.0 (unreleased) from this checkout instead, run
+
+```sh
+mkdir -p dist &&
+ansible-galaxy collection build collections/ansible_collections/rollbacktimer/guard --output-path dist &&
+ansible-galaxy collection install dist/rollbacktimer-guard-0.2.0.tar.gz &&
+ansible-doc rollbacktimer.guard.arm
+```
+
+Ansible Galaxy publication of `rollbacktimer.guard` is pending.
 
 ## Usage
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — Ansible Safe MCP 0.7.0 and RollbackTimer 0.2.0
+
+- An operator can [approve successive plans](docs/observer.md#optional-conversation-approval)
+  for one conversation and one Linux host. Each change still needs a fresh plan,
+  independent checks and its own rollback timer. Revoking the approval stops new
+  changes. Earlier confirmed changes stay in place.
+- RollbackTimer can require a final controller decision after independent verification.
+  Use the bundled collection for conversation approvals. Standalone playbooks and
+  ordinary per-operation approvals need no configuration changes.
+- The installer preserves a Codex registration that explicitly sets `ASM_TASK_SECONDS`.
+  Check the registered command and timeout after upgrading.
+
 ## 0.6.0 — 2026-12-30
 
 - The standalone RollbackTimer collection is available as a 0.1.0 archive.

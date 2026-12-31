@@ -214,6 +214,11 @@ existing verification failure path. The ordinary two-item format is unchanged.
 
 ## Optional conversation approval
 
+This option requires MCP 0.7.0 and the bundled RollbackTimer 0.2.0 (unreleased).
+If you override `ASM_COLLECTIONS`, point it at the same checkout’s `collections/`.
+The 0.1.0 action plugin rejects the extra controller decision and requests
+rollback by default, even when the service is healthy.
+
 Use a dedicated trusted stdio process per conversation with a client that supplies
 `_meta.threadId`. Never multiplex clients or take identity from tool arguments.
 Keep controller code, state and observer policy outside agent write access.

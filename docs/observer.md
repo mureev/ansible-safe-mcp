@@ -211,3 +211,28 @@ controller. After a successful independent verification, the action requests
 `verify` there with the same scope and a new nonce. Both responses must pass
 before dispatching host confirmation. A failed second decision follows the
 existing verification failure path. The ordinary two-item format is unchanged.
+
+## Optional conversation approval
+
+Use a dedicated trusted stdio process per conversation with a client that supplies
+`_meta.threadId`. Never multiplex clients or take identity from tool arguments.
+Keep controller code, state and observer policy outside agent write access.
+Set `ASM_TASK_SECONDS=3600`, `ASM_CHAT_APPROVALS=1` and `ASM_OBSERVER_SOCKET` at
+launch. Use matching server and collection code. Allow time for preparation, the
+one-hour form and delivery of the job ID (for example `tool_timeout_sec = 3900`).
+Test a delayed `approval_probe` with an isolated client before use.
+
+The first apply asks once for this conversation, project and Linux destination.
+Time starts on receipt of explicit acceptance. Expired forms have no effect.
+Each run needs a fresh successful plan attempt, unchanged inventory and explicit
+rollback paths covering every branch. Allow time for the guard within the budget.
+The agent can change plans. The observer still needs independent policy and fresh
+evidence for each plan. Saved grants cannot replace the card. Only a settled change
+allows another write. Failed preparation before dispatch permits a new plan.
+
+Use `job(action="revoke")` even between jobs. Revocation blocks new commands and
+requests recovery during execution. Loss of the controller blocks new commands
+and confirmation. In-flight work may continue until the host guard stops writers.
+After confirmation dispatch a lost reply requires reconciliation. Earlier settled
+changes remain. Test concurrent conversations, failure, expiry and recovery on
+a disposable target before enabling this mode.

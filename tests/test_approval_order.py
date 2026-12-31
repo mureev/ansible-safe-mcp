@@ -796,7 +796,7 @@ else:
             doc["tasks"][1]["action"] = action
             self.assertFalse(asm.observed_change(doc, "job", "web"))
 
-    def run_flow(self):
+    def run_flow(self, task=None):
         self.server._apply_flow(
             "test-job",
             "/test.yml",
@@ -811,6 +811,7 @@ else:
             self.inventory,
             "Publish a config",
             self.ready,
+            task=task,
         )
 
     arm = (
@@ -1427,6 +1428,156 @@ else:
         self.assertIn(
             "independent observation", self.server._set.call_args.kwargs["error"]
         )
+
+    def session_args(self):
+        cfg = self.server.cfg
+        cfg.observer_socket = "/observer"
+        cfg.task_seconds = 3600
+        cfg.session = asm.task_window.Session(3600)
+        cfg.thread = "first"
+        cfg.source_project = cfg.project
+        cfg.chat_request = SimpleNamespace(approved_at=(time.time(), time.monotonic()))
+        cfg.ask_in_chat = Mock(return_value="approved")
+        self.server.approvals.approved.return_value = True
+        prepared = (
+            "/test.yml",
+            "playbooks/test.yml",
+            "web",
+            {},
+            ["web"],
+            ["--tags", "web"],
+        )
+        self.server._prepare = Mock(return_value=prepared)
+        self.server._save_job = Mock()
+        return dict(
+            window="60s",
+            plan_id=self.plan_record["plan_summary"]["planId"],
+            plan_job_id=self.attempt.parent.name,
+            paths=["/etc/example"],
+        )
+
+    def test_two_plans_one_session_card(self):
+        cfg = self.server.cfg
+        args = self.session_args()
+        with patch.object(asm.observer, "request", return_value=True):
+            job, ready = self.server._start_apply(args, None)
+            self.assertTrue(ready.wait(15))
+        self.assertIn("multiple plans", cfg.ask_in_chat.call_args.args[0])
+        self.assertIn("survives_reboot", (Path(cfg.jobs) / job / "run.yml").read_text())
+        self.assertEqual(
+            len(json.loads(self.launch.call_args.kwargs["env"]["ASM_OBSERVATION"])), 3
+        )
+        first = cfg.session.window
+        results = {"web": {"outcome": "confirmed"}}
+        done = dict(id=job, status="done", targets=["web"], results=results)
+        Path(cfg.jobs, job, "job.json").write_text(json.dumps(done))
+        with self.assertRaisesRegex(asm.ToolError, "attempt"):
+            self.server._start_apply(args, None)
+        second = "abc123456780"
+        record = dict(self.plan_record, id=second)
+        record["plan_summary"]["windowSeconds"] = 90
+        new_id = asm.approval_scope.plan_id("approved", ["web"], {}, 90)
+        record["plan_summary"]["planId"] = new_id
+        Path(cfg.jobs, second).mkdir()
+        Path(cfg.jobs, second, "job.json").write_text(json.dumps(record))
+        args.update(plan_job_id=second, plan_id=new_id, window="90s")
+        self.server._load_job.return_value.update(
+            reviewed_plan=new_id, reviewed_plan_job=second
+        )
+        cfg.thread = "other"
+        with self.assertRaisesRegex(asm.ToolError, "different conversation"):
+            self.server._start_apply(args, None)
+        cfg.thread = "first"
+        with patch.object(asm.observer, "request", return_value=True):
+            job, ready = self.server._start_apply(args, None)
+            self.assertTrue(ready.wait(15))
+        self.assertEqual(self.launch.call_count, 4)
+        events = [
+            c.kwargs["event"]
+            for c in self.server.audit.write.call_args_list
+            if c.args == ("apply-approval",)
+        ]
+        self.assertEqual(events, ["chat", "session"])
+        self.assertIs(cfg.session.window, first)
+        self.assertTrue(self.server.t_job({"action": "revoke"}).structured["revoked"])
+        self.assertFalse(first.live())
+        cfg.ask_in_chat.assert_called_once()
+        self.server.approvals.add.assert_not_called()
+
+    def test_failed_handoff_closes_session(self):
+        args = self.session_args()
+        session = self.server.cfg.session
+        with (
+            patch.object(asm, "reserve_job", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.server._start_apply(args, None)
+        self.assertFalse(session.busy)
+        self.assertTrue(session.closed.is_set())
+
+    def test_task_stops_before_plan_or_dispatch(self):
+        cfg = self.server.cfg
+        cfg.observer_socket = "/observer"
+        for remaining in (0, 40):
+            cfg.session = asm.task_window.Session(120)
+            task = asm.task_window.Window(
+                remaining, (time.time(), time.monotonic()), cfg.session.closed
+            )
+            with patch.object(asm.observer, "request", return_value=True):
+                self.run_flow(task)
+            failure = self.server._set.call_args.kwargs
+            self.assertFalse(failure["dispatched"])
+            self.assertIn("insufficient" if remaining else "expired", failure["error"])
+            if not remaining:
+                self.server._plan.assert_not_called()
+            self.launch.assert_not_called()
+
+    def test_disconnect_after_dispatch_holds_session(self):
+        cfg = self.server.cfg
+        cfg.observer_socket = "/observer"
+        cfg.session = asm.task_window.Session(120)
+        task = asm.task_window.Window(
+            120, (time.time(), time.monotonic()), cfg.session.closed
+        )
+
+        def disconnect(*args, **kwargs):
+            result = self.start(*args, **kwargs)
+            cfg.session.closed.set()
+            return result
+
+        self.launch.side_effect = disconnect
+        with patch.object(asm.observer, "request", return_value=True):
+            self.run_flow(task)
+        self.assertEqual(self.server._set.call_args.kwargs["status"], "interrupted")
+        self.launch.assert_called_once()
+
+    def test_task_writer(self):
+        cfg = self.server.cfg
+        cfg.session = asm.task_window.Session(120)
+        cfg.thread = "other"
+        root = Path(cfg.jobs, "test-job")
+        stamp = (time.time(), time.monotonic())
+        task = cfg.session.begin("first", cfg.project, "web", {}, root, lambda: stamp)
+        cfg.session.current = "test-job"
+        self.server._load_job.return_value.update(
+            task_expires=task.expires, status="planning"
+        )
+        revoke = dict(action="revoke")
+        with self.assertRaises(asm.ToolError):
+            self.server.t_job(revoke)
+        cfg.thread = "first"
+        with task.gate(root, None, writer_window=60) as endpoint:
+
+            def write():
+                cmd = [sys.executable, guarded_ssh.__file__, "--task", endpoint]
+                cmd.extend(["/usr/bin/true", "job", "web", "test"])
+                return self.real_popen(cmd, stderr=asm.subprocess.DEVNULL).wait(
+                    timeout=4
+                )
+
+            self.assertEqual(write(), 0)
+            self.server.t_job(revoke)
+            self.assertNotEqual(write(), 0)
 
     def test_observed_job_passes_scope_to_confirmation(self):
         self.server.cfg.observer_socket = "/example/observer"

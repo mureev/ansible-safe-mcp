@@ -51,6 +51,7 @@ from chat_approval import (  # noqa: E402
     host_approval_message,
 )
 import approval_scope  # noqa: E402
+import task_window  # noqa: E402
 import lint  # noqa: E402
 import redact  # noqa: E402
 import routeros  # noqa: E402
@@ -181,6 +182,14 @@ class Config:
         )
         self.approver = os.environ.get("ASM_APPROVER", "")
         self.chat_approvals = os.environ.get("ASM_CHAT_APPROVALS") == "1"
+        self.task_seconds = task_window.duration(
+            os.environ.get("ASM_TASK_SECONDS"),
+            self.chat_approvals,
+            self.observer_socket,
+        )
+        self.session = (
+            task_window.Session(self.task_seconds) if self.task_seconds else None
+        )
         self.chat_policy = os.path.join(
             home, ".config", "claude-mcp", "ansible-safe-mcp", "chat-policy.json"
         )
@@ -314,6 +323,7 @@ class Audit:
         "saved",
         "failed",
         "withdrawn",
+        "session",
         "lost",
         "unprotected",
         "confirmed",
@@ -2641,7 +2651,7 @@ one-off without a suitable playbook. Never bypass a hold.
 Respect project permissions. Describe the scope before apply. Use plan to preview.
 The server checks saved approvals against version, scope and policy. Follow its approval channel
 without an extra permission question.
-Never widen scope to reuse approval. A chat card covers one operation. Linux apply runs its own
+Never widen scope to reuse approval. Only an explicit session card covers multiple operations. Linux apply runs its own
 dry run after approval. SSH alone cannot verify the application. Specify the necessary checks.
 In observer mode, review the single-host Linux plan. Pass planId as plan_id and jobId as plan_job_id
 from the same attempt to apply. This mode disables hands and project edits. Review project changes
@@ -5008,6 +5018,8 @@ class Server:
         )
 
     def _approval_summary(self, approved):
+        if getattr(self.cfg, "task_seconds", None):
+            return "observed session, one card for this conversation and destination"
         if approved:
             return "approved before, apply runs without asking"
         if getattr(self.cfg, "ask_in_chat", None) is not None:
@@ -5215,6 +5227,12 @@ class Server:
         return self._job_text(self._load_job(job_id))
 
     def _start_apply(self, a, directory):
+        with ExitStack() as pending:
+            result = self._dispatch_apply(a, directory, pending)
+            pending.pop_all()
+            return result
+
+    def _dispatch_apply(self, a, directory, pending):
         path, rel, limit, params, targets, tag_args = self._prepare(a)
         kind = self._kind_of(targets)
         require_supported_kind(self.cfg, kind)
@@ -5260,8 +5278,59 @@ class Server:
                 h,
                 window,
             )
+        seconds = getattr(self.cfg, "task_seconds", None)
+        task = None
         chat_approved = False
-        if getattr(self.cfg, "ask_in_chat", None) is not None and (
+        reused = False
+        if seconds:
+            if (
+                kind != "linux"
+                or len(targets) != 1
+                or not self.cfg.observer_socket
+                or not getattr(self.cfg, "ask_in_chat", None)
+                or "approval_limit" in a
+                or not extra_paths
+                or window >= seconds
+                or self._apply_needs_fresh_chat(review)
+            ):
+                raise ToolError(
+                    "session needs chat, one observed Linux target, explicit rollback paths and a shorter guard. Fresh-per-run policy cannot be overridden"
+                )
+            host = targets[0]
+
+            reused = True
+
+            def approve_session():
+                nonlocal reused
+                reused = False
+                until = time.strftime(
+                    "%Y-%m-%d %H:%M:%SZ", time.gmtime(time.time() + 3600)
+                )
+                message = redact.redact(
+                    f"Allow this conversation to change Linux host {host} for {fmt_window(seconds)}?\n"
+                    f"Reply by {until}. Time starts on approval. Includes multiple plans in this project, with independent checks and rollback per run. "
+                    "Revoke with job(action=revoke). Completed changes stay in place."
+                )
+                ok, how = ask(self.cfg, message, "", chat_message=message)
+                if not ok:
+                    raise ToolError("%s; nothing ran" % approval_stop(how))
+                check_request(self.cfg)
+                return self.cfg.chat_request.approved_at
+
+            try:
+                task = self.cfg.session.begin(
+                    self.cfg.thread,
+                    self.cfg.source_project,
+                    host,
+                    inventory,
+                    os.path.join(self.cfg.jobs, a["plan_job_id"]),
+                    approve_session,
+                )
+                pending.callback(self.cfg.session.finish, False)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            chat_approved = True
+        elif getattr(self.cfg, "ask_in_chat", None) is not None and (
             self._apply_needs_fresh_chat(review)
             or not self.approvals.approved(h, rel, approval_targets)
         ):
@@ -5317,6 +5386,9 @@ class Server:
             job["reviewed_plan"] = reviewed_plan
             if getattr(self.cfg, "observer_socket", None) is not None:
                 job["reviewed_plan_job"] = a["plan_job_id"]
+        if task:
+            job["task_expires"] = task.expires
+            self.cfg.session.current = job_id
         if chat_approved:
             job["approval"] = "chat"
         self._save_job(job)
@@ -5342,7 +5414,7 @@ class Server:
         t = threading.Thread(
             target=self._apply_flow,
             args=args,
-            kwargs={"chat_approved": chat_approved},
+            kwargs={"chat_approved": chat_approved, "task": task, "reused": reused},
             daemon=True,
         )
         t.start()
@@ -5373,13 +5445,24 @@ class Server:
         hash_options=None,
         directory=None,
         chat_approved=False,
+        task=None,
+        reused=False,
     ):
+        settled = False
+        gate_stack = ExitStack()
         dispatched = False
         try:
             approval_targets = targets if approval_targets is None else approval_targets
             hash_options = hash_options or {}
             job = self._load_job(job_id)
             kind, tags = job["kind"], job["tags"]
+            jd = os.path.join(self.cfg.jobs, job_id)
+
+            def require_live():
+                if task and not task.available(jd):
+                    raise ToolError("task revoked, disconnected or expired")
+
+            require_live()
             require_supported_kind(self.cfg, kind)
             plan = None
             if kind == "routeros":
@@ -5419,9 +5502,9 @@ class Server:
                     "the owner now requires a fresh chat approval; submit a new apply"
                 )
             if chat_approved:
-                ok, asked, how = True, True, "chat"
+                ok, asked, how = True, not reused, "session" if reused else "chat"
                 self.audit.write(
-                    "apply-approval", event="chat", job=job_id, version=h[:12]
+                    "apply-approval", event=how, job=job_id, version=h[:12]
                 )
             elif getattr(self.cfg, "ask_in_chat", None) is not None:
                 if not self.approvals.approved(h, rel, approval_targets):
@@ -5487,6 +5570,15 @@ class Server:
                 )
 
             def verify_version():
+                if task and directory is not None:
+                    source = copy(self.cfg)
+                    source.project = self.cfg.source_project
+                    with temporary_scratch(source, "recheck") as fresh:
+                        current_cfg = stage_project(source, rel, fresh)
+                        if version_hash(
+                            current_cfg, rel, approval_targets, tags, **hash_options
+                        ) != h or self._apply_needs_fresh_chat(review):
+                            raise ToolError("session inputs or approval policy changed")
                 findings = lint.lint_tree(
                     self.cfg.project, ("playbooks", "roles", "oneoffs")
                 )
@@ -5523,6 +5615,7 @@ class Server:
 
             verify_version()
             if kind not in SERVER_GUARDED:
+                require_live()
                 self._set(job_id, status="planning", asked=asked)
                 plan = self._plan(
                     path, ":".join(targets), params, tags, require_success=True
@@ -5553,6 +5646,7 @@ class Server:
                 )
                 if job.get("reviewed_plan") != scope["plan"]:
                     raise ToolError("observer scope differs from the matched Plan ID")
+                require_live()
                 if not observer.request(endpoint, scope, "prepare"):
                     raise ToolError(
                         "independent observation unavailable or refused before arming"
@@ -5619,13 +5713,16 @@ class Server:
             with os.fdopen(
                 os.open(ssh_wrapper, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), "w"
             ) as f:
-                args = (
-                    sys.executable,
-                    os.path.join(HERE, "guarded_ssh.py"),
-                    ssh_binary,
-                    job_id,
-                )
+                args = [sys.executable, os.path.join(HERE, "guarded_ssh.py")]
+                if task:
+                    endpoint = gate_stack.enter_context(
+                        task.gate(jd, None, writer_window=window)
+                    )
+                    args.extend(["--task", endpoint])
+                args.extend([ssh_binary, job_id])
                 f.write('#!/bin/sh\nexec %s "$@"\n' % shlex.join(args))
+            if task and time.time() + window >= task.expires:
+                raise ToolError("insufficient task time for the approved guard")
             change = [
                 '- name: "safety net: arm"',
                 "  hosts: %s" % json.dumps(hosts_pat),
@@ -5644,7 +5741,13 @@ class Server:
                 (
                     "      failed_when: asm_guard_receipt is failed or asm_guard_receipt.timer_alive is not true"
                     ' or asm_guard_receipt.armed is not true or asm_guard_receipt.state != "armed"'
-                    " or asm_guard_receipt.id != %s" % json.dumps(job_id)
+                    " or asm_guard_receipt.id != %s"
+                    % json.dumps(job_id)
+                    + (
+                        f" or asm_guard_receipt.deadline > {task.expires} or asm_guard_receipt.survives_reboot is not true"
+                        if task
+                        else ""
+                    )
                 )
                 if observation
                 else "",
@@ -5684,6 +5787,7 @@ class Server:
                 open(os.path.join(jd, "stdout.log"), "w") as stdout,
                 open(os.path.join(jd, "stderr.log"), "w") as stderr,
             ):
+                require_live()
                 locks.reserve(job_id)
                 proc = subprocess.Popen(
                     cmd,
@@ -5725,8 +5829,12 @@ class Server:
                 "--limit",
                 hosts_pat,
             ]
+            proof = observation
+            if task:
+                require_live()
+                proof = (*observation, gate_stack.enter_context(task.gate(jd, scope)))
             env = dict(
-                ansible_env(self.cfg, progress), ASM_OBSERVATION=json.dumps(observation)
+                ansible_env(self.cfg, progress), ASM_OBSERVATION=json.dumps(proof)
             )
             with (
                 open(os.path.join(jd, "confirm.log"), "x") as stdout,
@@ -5751,6 +5859,7 @@ class Server:
             )
             if verifier.returncode == 0:
                 locks.settle(job_id, targets, results)
+                settled = confirmed_targets(targets, results)
         except Exception as e:
             _diagnose("run guarded job", e)
             error = type(e).__name__
@@ -5775,11 +5884,14 @@ class Server:
                     dispatched=False,
                 )
         finally:
+            gate_stack.close()
             locks = self.host_locks.pop(job_id, None)
             if locks is not None:
                 locks.release()
             if directory is not None:
                 _remove_scratch(directory)
+            if task:
+                self.cfg.session.finish(settled or not dispatched)
             ready.set()
 
     def _kind_of(self, targets):
@@ -6849,6 +6961,10 @@ class Server:
                             results[host].update(outcome=outcome)
             finally:
                 _remove_scratch(d)
+        if "task_expires" in job and confirmed_targets(job["targets"], results):
+            with open(os.path.join(jd, "task-decision")) as decision:
+                if decision.read() != "dispatch":
+                    raise ToolError("confirmation missing its session decision")
         check_settlement(
             job_id, job["targets"], results, observation, job.get("observer_plan")
         )
@@ -6909,6 +7025,11 @@ class Server:
             )
         if job.get("approval") == "temporary owner grant":
             head = "Approved by a temporary owner grant (version %s). " % v
+        elif "task_expires" in job:
+            head = "Session approval (version %s, deadline %s UTC). " % (
+                v,
+                time.strftime("%H:%M:%S", time.gmtime(job["task_expires"])),
+            )
         elif job.get("approval") == "chat":
             head = "Approved once in chat (version %s). " % v
         else:
@@ -7093,6 +7214,29 @@ class Server:
     def t_job(self, a):
         job_id = a.get("id", "")
         action = a.get("action", "status")
+        if action == "revoke":
+            if not getattr(self.cfg, "session", None):
+                raise ToolError("no session mode")
+            try:
+                current = self.cfg.session.revoke(self.cfg.thread)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            self._record_result("job", event="withdrawn", job=current)
+            reply = {"jobs": [], "revoked": True}
+            if current and task_window.claim(
+                os.path.join(self.cfg.jobs, current), "revoke"
+            ):
+                try:
+                    if self._load_job(current)["status"] == "running":
+                        recovery = self.t_job({"id": current, "action": "revert"})
+                        reply["jobs"].append(recovery.structured)
+                        return Report("Session revoked. " + str(recovery), reply)
+                except (ToolError, OSError) as exc:
+                    _diagnose("recover revoked session", exc)
+            return Report(
+                "Session revoked. Verify any in-flight change or recovery independently.",
+                reply,
+            )
         if action == "list" or not job_id:
             rows, jobs = [], []
             for j in heapq.nlargest(
@@ -7247,7 +7391,7 @@ class Server:
                     "actionOutcomes": action_outcomes,
                 },
             )
-        raise ToolError("action must be status, list, extend or revert")
+        raise ToolError("action must be status, list, extend, revert or revoke")
 
     # ---- tool: status
     def t_backup(self, a):
@@ -7563,6 +7707,8 @@ def job_summary(job):
         summary["auditFailed"] = True
     if job.get("version"):
         summary["version"] = job["version"]
+    if "task_expires" in job:
+        summary["sessionExpires"] = job["task_expires"]
     if "window" in job:
         summary["windowSeconds"] = job["window"]
     if results := job.get("results"):
@@ -7634,6 +7780,7 @@ JOB_SUMMARY_SCHEMA = {
         "version": STR,
         "planId": STR,
         "planJobId": STR,
+        "sessionExpires": {"type": "integer"},
         "windowSeconds": {"type": "integer"},
         "reason": STR,
         "outcomes": {"type": "object", "additionalProperties": STR},
@@ -7882,6 +8029,7 @@ TOOLS = [
         "When the user asks for details, show the result "
         "of plan with the same options and pass its Plan ID to apply. "
         "Reusable local approvals can cover a fixed Linux host set with approval_limit. "
+        "In observed session mode supply explicit rollback paths and fresh plan IDs per run. "
         "A chat reply is not approval. Waits up to wait_s, then returns a job id."
         + UNTRUSTED,
         "inputSchema": {
@@ -7979,14 +8127,15 @@ TOOLS = [
         "title": "Jobs",
         "description": "Follow an apply or a long plan: status (optionally waiting wait_s), list the recent jobs, "
         "extend a confirmation window, or revert (undo the change now, while its window is open). "
+        "In session mode use job(action=revoke) to stop the session, even between jobs. "
         "A job whose server stopped shows as interrupted: verify the host outcome before retrying.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": S("the job id an apply or plan returned"),
                 "action": S(
-                    "status (default), list, extend or revert",
-                    enum=["status", "list", "extend", "revert"],
+                    "status (default), list, extend, revert or revoke the whole current session",
+                    enum=["status", "list", "extend", "revert", "revoke"],
                 ),
                 "window": S("extend: the new time to confirm, e.g. 20m"),
                 "wait_s": integer_field(
@@ -8001,7 +8150,8 @@ TOOLS = [
                 {
                     "type": "object",
                     "properties": {
-                        "jobs": {"type": "array", "items": JOB_SUMMARY_SCHEMA}
+                        "revoked": {"type": "boolean"},
+                        "jobs": {"type": "array", "items": JOB_SUMMARY_SCHEMA},
                     },
                     "required": ["jobs"],
                 },
@@ -8059,7 +8209,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "timeout_s": integer_field(
-                    "seconds to wait for the card response, between 5 and 65. Default 60"
+                    "seconds to wait for the card response, between 5 and 3600. Default 60"
                 )
             },
         },
@@ -8088,6 +8238,14 @@ def main():
 
     chat = ChatApproval(send)
 
+    try:
+        serve(server, handlers, chat, send)
+    finally:
+        if server.cfg.session:
+            server.cfg.session.closed.set()
+
+
+def serve(server, handlers, chat, send):
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -8169,13 +8327,17 @@ def main():
             request = chat.begin(rid) if wants_chat else None
             deadline = time.monotonic() + 60
 
+            meta = params.get("_meta")
+            if request and isinstance(meta, dict):
+                request.thread_id = meta.get("threadId")
+
             def call(rid=rid, name=name, args=args, request=request, deadline=deadline):
                 try:
                     if name == "approval_probe":
                         timeout = args.get("timeout_s", 60)
-                        if type(timeout) is not int or not 5 <= timeout <= 65:
+                        if type(timeout) is not int or not 5 <= timeout <= 3600:
                             raise ToolError(
-                                "timeout_s must be an integer between 5 and 65"
+                                "timeout_s must be an integer between 5 and 3600"
                             )
                         example = apply_message(
                             "playbooks/backup-check.yml", "example", "15m"
@@ -8195,15 +8357,21 @@ def main():
                         runner.cfg = copy(server.cfg)
                         runner.cfg.request_id = rid
                         if request is not None:
+                            runner.cfg.thread = request.thread_id
 
                             def confirm(message):
-                                remaining = deadline - time.monotonic()
+                                remaining = (
+                                    3600
+                                    if name == "apply" and runner.cfg.session
+                                    else deadline - time.monotonic()
+                                )
                                 return (
                                     chat.confirm(request, message, remaining)
                                     if remaining > 0
                                     else "expired"
                                 )
 
+                            runner.cfg.chat_request = request
                             runner.cfg.ask_in_chat = confirm
                         # A cancellation is remembered from the moment the request arrives, even if it
                         # beats the approver process or the chat form.

@@ -27,7 +27,8 @@ its own matching plan ID if you supply one. Keep the requested scope and health 
 If the service changes, verify that its checks still cover the intended service.
 
 An external approver or a default Codex form authorizes one operation.
-[Optional conversation approval](../docs/observer.md#optional-conversation-approval) requires
+A [chat hour](../docs/chat-approval.md#one-hour-in-this-chat) can cover multiple hosts and platforms.
+[Observed conversation approval](../docs/observer.md#optional-conversation-approval) requires
 a separately operated observer and a Linux target. Check all clients sharing state before enrollment.
 
 With chat approvals enabled,

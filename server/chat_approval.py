@@ -98,6 +98,7 @@ def host_approval_message(title, details, fingerprint_output):
 class _Form:
     deadline: float
     wall: float
+    choice: str
     id: str = field(default_factory=lambda: "approval-" + secrets.token_hex(16))
     ready: threading.Event = field(default_factory=threading.Event)
     outcome: str | None = None
@@ -153,7 +154,8 @@ class ChatApproval:
                 request.form.ready.set()
             return "cancelled" if request.cancelled else request.outcome
 
-    def confirm(self, request, message, timeout):
+    def confirm(self, request, message, timeout, *, session=False):
+        choice = "Approve session" if session else "Approve once"
         params = {
             "message": message,
             "requestedSchema": {
@@ -162,7 +164,7 @@ class ChatApproval:
                     "decision": {
                         "type": "string",
                         "title": "Decision",
-                        "enum": ["Decline", "Approve once"],
+                        "enum": ["Decline", choice],
                     },
                 },
                 "required": ["decision"],
@@ -178,7 +180,7 @@ class ChatApproval:
             if not self.supported:
                 request.outcome = "unsupported"
                 return request.outcome
-            form = _Form(time.monotonic() + timeout, time.time() + timeout)
+            form = _Form(time.monotonic() + timeout, time.time() + timeout, choice)
             request.form = form
             self.pending[form.id] = form
         try:
@@ -224,7 +226,10 @@ class ChatApproval:
             action = result.get("action")
             if action == "accept":
                 content = result.get("content")
-                if content == {"decision": "Approve once"}:
+                if content in (
+                    {"decision": "Approve once"},
+                    {"decision": "Approve session"},
+                ):
                     outcome = "approved"
                 elif content == {"decision": "Decline"}:
                     outcome = "declined"
@@ -241,6 +246,8 @@ class ChatApproval:
         with self.lock:
             form = self.pending.get(request_id)
             if form is not None and form.outcome is None:
+                if outcome == "approved" and content != {"decision": form.choice}:
+                    outcome = "invalid"
                 wall, tick = time.time(), time.monotonic()
                 form.outcome = (
                     outcome if tick < form.deadline and wall < form.wall else "expired"

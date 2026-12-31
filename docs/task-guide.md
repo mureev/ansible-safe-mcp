@@ -221,12 +221,12 @@ server and the collection next to it, checks the copy answers the MCP handshake,
 `claude_desktop_config.json` and adds only the `ansible-safe` entry.
 **Codex.** When `~/.codex` exists or `ASM_CODEX=1`, the installer backs up `~/.codex/config.toml`
 and writes the `ansible-safe` entry with `tool_timeout_sec = 120`. It skips that edit if the
-entry already declares `ASM_TASK_SECONDS` in its environment. For a custom launcher,
+entry already declares `ASM_TASK_SECONDS` or `ASM_CHAT_SESSION_SECONDS` in its environment. For a custom launcher,
 follow the [upgrade instructions](runbook.md#install-or-upgrade). Reconnect after installation.
 
 The default approval channel is a local dialog. With `ASM_CHAT_APPROVALS=1`, Codex requests
 required confirmations in [chat](chat-approval.md), including T2. Claude stays on local approval.
-A form covers one operation unless you configured [conversation approval](observer.md#optional-conversation-approval)
+A form covers one operation unless you use [a chat hour](chat-approval.md#one-hour-in-this-chat) or configured [conversation approval](observer.md#optional-conversation-approval)
 for Linux with an independent observer.
 
 `--check` reports the installed copy.

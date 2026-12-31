@@ -107,6 +107,61 @@ class ChatApprovalTest(unittest.TestCase):
         self.assertIn("planId as plan_id and jobId as plan_job_id", self.instructions)
         self.assertIn("before any retry", self.instructions)
 
+    def test_upfront_hour_is_explicit_local_and_revocable(self):
+        with patch.dict(
+            os.environ, ASM_CHAT_APPROVALS="1", ASM_CHAT_SESSION_SECONDS="3600"
+        ):
+            self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+
+        def call(n, name="job", thread="a", **args):
+            self.send(
+                id=n,
+                method="tools/call",
+                params=dict(name=name, arguments=args, _meta={"threadId": thread}),
+            )
+            return self.receive()
+
+        authorize = dict(action="authorize")
+        run = dict(playbook="playbooks/demo.yml", limit="fixture")
+        self.assertTrue(call(2, thread=None, **authorize)["result"]["isError"])
+        form = call(3, **authorize)
+        self.assertIn("one hour", form["params"]["message"])
+        self.assertTrue(call(4, "apply", **run)["result"]["isError"])
+        self.send(
+            id=form["id"],
+            result=dict(action="accept", content={"decision": "Approve once"}),
+        )
+        self.assertTrue(self.receive()["result"]["isError"])
+        self.assertTrue(call(5, "apply", **run)["result"]["isError"])
+        form = call(6, **authorize)
+        self.send(
+            id=form["id"],
+            result=dict(action="accept", content={"decision": "Approve session"}),
+        )
+        accepted = self.receive()["result"]["structuredContent"]
+        self.assertEqual(call(7, **authorize)["result"]["structuredContent"], accepted)
+        self.assertTrue(call(8, "apply", thread="b", **run)["result"]["isError"])
+        self.assertTrue(call(9, thread="b", action="revoke")["result"]["isError"])
+        self.assertFalse(list((self.state / "jobs").iterdir()))
+        for i, extra in enumerate(
+            (dict(tags=["t2"]), dict(tags=["never"]), dict(fresh=True)), 10
+        ):
+            form = call(i, "apply", **run, **extra)
+            self.assertIn("Run once", form["params"]["message"])
+            self.send(id=form["id"], result={"action": "decline"})
+            self.assertTrue(self.receive()["result"]["isError"])
+        for i in (15, 17):
+            text = call(i, "apply", **run)["result"]["content"][0]["text"]
+            jid = re.search(r"Job ([a-f0-9]+)", text)[1]
+            summary = call(i + 1, id=jid, wait_s=5)["result"]["structuredContent"]
+            self.assertIn("fixture stopped", summary["reason"])
+            self.assertEqual(summary["sessionExpires"], accepted["sessionExpires"])
+        self.assertTrue(
+            call(19, action="revoke")["result"]["structuredContent"]["revoked"]
+        )
+        self.assertTrue(call(20, "apply", **run)["result"]["isError"])
+        self.assertFalse((self.state / "approvals.json").exists())
+
     def test_explicit_decision_is_returned_to_the_originating_tool(self):
         self.start({"elicitation": {"form": {}}})
         first = self.probe(2)

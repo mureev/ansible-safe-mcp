@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Ansible Safe MCP 0.7.0 and RollbackTimer 0.2.0
+## Ansible Safe MCP 0.7.0 and RollbackTimer 0.2.0 — 2026-12-31
 
 - An operator can [approve successive plans](docs/observer.md#optional-conversation-approval)
   for one conversation and one Linux host. Each change still needs a fresh plan,

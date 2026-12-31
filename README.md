@@ -15,9 +15,8 @@ RollbackTimer starts a timer on the Linux host before a change. [If SSH drops](d
 
 ## Run locally
 
-Run from the [v0.6.0 source ZIP](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.6.0) (RollbackTimer 0.1.0)
-or this checkout (MCP 0.7.0 and RollbackTimer 0.2.0, [unreleased](CHANGELOG.md)).
-[Conversation approvals](docs/observer.md#optional-conversation-approval) require the checkout and its bundled collection.
+Use the [v0.7.0 source ZIP](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.7.0) or this checkout.
+[Conversation approvals](docs/observer.md#optional-conversation-approval) require the bundled RollbackTimer 0.2.0 and an independent observer.
 
 **MCP** · Expect `id: 1` and the server name and version in `result.serverInfo`. No host required.
 

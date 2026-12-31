@@ -14,16 +14,16 @@ confirm before the deadline, the host attempts to restore the snapshot.
 
 With Python and `ansible-core` 2.17 or newer, choose one archive.
 
-For the [v0.6.0 release](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.6.0),
+For the [v0.7.0 release](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.7.0),
 download the archive and `SHA256SUMS` to an empty `dist/` directory, then run
 
 ```sh
 (cd dist && shasum -a 256 -c SHA256SUMS) &&
-ansible-galaxy collection install dist/rollbacktimer-guard-0.1.0.tar.gz &&
+ansible-galaxy collection install dist/rollbacktimer-guard-0.2.0.tar.gz &&
 ansible-doc rollbacktimer.guard.arm
 ```
 
-To build 0.2.0 (unreleased) from this checkout instead, run
+To build 0.2.0 from this checkout instead, run
 
 ```sh
 mkdir -p dist &&

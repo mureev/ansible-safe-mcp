@@ -197,13 +197,20 @@ class ActionModule(ActionBase):
             )
 
             try:
-                endpoint, scope = json.loads(os.environ["ASM_OBSERVATION"])
+                endpoint, scope, *gate = json.loads(os.environ["ASM_OBSERVATION"])
                 ok = (
                     bool(args.get("id"))
                     and scope["plan"]
                     and scope["job"] == want
                     and scope["host"] == task_vars["inventory_hostname"]
                     and observer.request(endpoint, scope, "verify")
+                    and (
+                        not gate
+                        or (
+                            len(gate) == 1
+                            and observer.request(gate[0], scope, "verify")
+                        )
+                    )
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 logging.getLogger(__name__).warning(

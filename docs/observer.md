@@ -202,3 +202,12 @@ the policy. Use the exact playbook filename. Run configured playbooks directly, 
 Check each inventory alias separately. The policy compares names only.
 It cannot validate the loaded unit, its reload command or the recovery data. Review
 those separately and keep the launcher outside the agent's write access.
+
+### Optional final decision
+
+The confirmation action also accepts a third item in the controller-generated
+`ASM_OBSERVATION` array. It names a one-use Unix socket on the initiating
+controller. After a successful independent verification, the action requests
+`verify` there with the same scope and a new nonce. Both responses must pass
+before dispatching host confirmation. A failed second decision follows the
+existing verification failure path. The ordinary two-item format is unchanged.

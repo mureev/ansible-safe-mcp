@@ -364,6 +364,10 @@ class Observation(unittest.TestCase):
     def test_device_confirmation_boundary(self):
         for decision, change, outcome in (
             (True, {}, "confirm"),
+            ([False], {}, "revert"),
+            ([True], {}, "revert"),
+            ([True, False], {}, "revert"),
+            ([True, True], {}, "confirm"),
             (False, {}, "revert"),
             (True, {"host": "other"}, "revert"),
             (True, {"host": ""}, "revert"),
@@ -388,17 +392,22 @@ class Observation(unittest.TestCase):
                     ),
                 ]
             )
-            env = (
-                {}
-                if decision is None
-                else {
-                    "ASM_OBSERVATION": json.dumps([self.endpoint, self.scope | change])
-                }
-            )
+            gated = isinstance(decision, list)
+            config = [self.endpoint, self.scope | change]
+            if gated:
+                config.append("/decision")
+                if decision == [True]:
+                    config.append("/extra")
+            env = {} if decision is None else {"ASM_OBSERVATION": json.dumps(config)}
             with (
                 patch.object(ActionBase, "run", return_value={}),
                 patch.dict(os.environ, env, clear=True),
-                patch.object(observer, "request", return_value=decision) as request,
+                patch.object(
+                    observer,
+                    "request",
+                    return_value=decision,
+                    side_effect=decision if gated else None,
+                ) as request,
             ):
                 result = action.run(task_vars=dict(inventory_hostname="web"))
             self.assertEqual(
@@ -407,7 +416,15 @@ class Observation(unittest.TestCase):
                 f"invalid scope {change}",
             )
             self.assertEqual(result["confirmed"], outcome == "confirm")
-            if decision is not None and not change:
+            if gated:
+                self.assertEqual(
+                    request.call_args_list,
+                    [
+                        call(self.endpoint, self.scope, "verify"),
+                        call("/decision", self.scope, "verify"),
+                    ][: len(decision)],
+                )
+            elif decision is not None and not change:
                 request.assert_called_once_with(self.endpoint, self.scope, "verify")
             else:
                 request.assert_not_called()

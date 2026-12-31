@@ -133,6 +133,41 @@ class SessionTest(unittest.TestCase):
                             asm.observer.request(endpoint, scope, "verify", timeout=0.1)
                         )
 
+    def test_chat_hour_rechecks_queued_dispatch(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = Mock(
+                project=root,
+                source_project=root,
+                thread="first",
+                chat_hour=asm.ChatHour(),
+            )
+            inventory = Path(root, "inventory", "hosts.yml")
+            inventory.parent.mkdir()
+            inventory.write_text("demo")
+            cfg.inventory = cfg.known_hosts = inventory
+            cfg.ask_in_chat.return_value = "approved"
+            cfg.request_cancelled.return_value = False
+            cfg.chat_request.approved_at = (time.time(), time.monotonic())
+            window = cfg.chat_hour.authorize(cfg)
+            inventory.write_text("other")
+            with self.assertRaises(asm.ToolError):
+                asm.require_hour(cfg, window)
+            inventory.write_text("demo")
+            with patch.object(time, "monotonic", return_value=window.stop):
+                with self.assertRaises(asm.ToolError):
+                    asm.chat_window(cfg)
+            cfg.apply_window = window
+            results = {}
+            hosts = asm.session_targets(cfg, ["first", "next"], results)
+            self.assertEqual(next(hosts), "first")
+            results["first"] = {"outcome": "confirmed"}
+            cfg.chat_hour.stop()
+            self.assertFalse(list(hosts))
+            self.assertEqual(results["first"]["outcome"], "confirmed")
+            self.assertEqual(results["next"]["outcome"], "not-armed")
+            with self.assertRaises(asm.ToolError):
+                asm.require_hour(cfg, window)
+
     def test_task_settings(self):
         for value, chat, endpoint in (
             ("3601", True, "/observer"),

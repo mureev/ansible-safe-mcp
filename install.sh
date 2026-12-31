@@ -126,7 +126,7 @@ if act == "status":
     raise SystemExit(0)
 # A session registration can depend on a trusted launcher, shared state and a longer timeout.
 previous = before.get("mcp_servers", {}).get("ansible-safe", {}).get("env", {})
-if act == "set" and "ASM_TASK_SECONDS" in previous:
+if act == "set" and {"ASM_TASK_SECONDS", "ASM_CHAT_SESSION_SECONDS"}.intersection(previous):
     print("  Codex session configuration unchanged. Installer overrides were skipped for Codex.")
     print("  Manage this entry manually. Use --app-only for app updates and verify the launcher after reconnecting.")
     raise SystemExit(0)

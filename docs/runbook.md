@@ -4,7 +4,7 @@
 
 For [conversation approval](observer.md#optional-conversation-approval), use `bash install.sh --app-only`
 on macOS to keep your client settings. A full install leaves a Codex entry with an explicit
-`ASM_TASK_SECONDS` environment key unchanged, even when you supply overrides. It cannot
+`ASM_TASK_SECONDS` or `ASM_CHAT_SESSION_SECONDS` environment key unchanged, even when you supply overrides. It cannot
 detect settings supplied only by a wrapper. After reconnecting, verify the actual command,
 state directory, observer and timeout. Test two distinct plans under one approval and
 a refusal from another conversation on a disposable target.

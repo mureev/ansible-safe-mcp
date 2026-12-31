@@ -9,6 +9,29 @@ for one host for up to an hour. It requires an independent observer you operate 
 Enrolling shared state affects every client using it and blocks changes to other platforms.
 Review the [upgrade instructions](runbook.md#install-or-upgrade) before changing an existing setup.
 
+## One hour in this chat
+
+Use this checkout with a trusted client that gives each conversation its own stdio process
+and supplies `_meta.threadId`. In the Codex server entry set `tool_timeout_sec = 3900`.
+In its environment set `ASM_CHAT_APPROVALS = "1"` and `ASM_CHAT_SESSION_SECONDS = "3600"`.
+Reconnect. Do not combine with an external approver or independent observation.
+
+1. Before planning, call `job(action="authorize")`. This contacts no hosts. Choose **Approve session**
+   to allow new playbooks, one-off commands and privileged project checks across all registered
+   hosts and platforms in this project. The hour starts when the server receives your answer.
+2. Review each change, verification and rollback coverage. Guard behavior stays platform-specific.
+   The server trusts the agent to stay within the task. Pass `fresh=true` to `apply` or `hands` for
+   access changes or uncertain risk. Explicit `t2` and `never` selections, required fresh decisions,
+   host enrollment and setup still need their own approval. Tags cannot classify arbitrary commands.
+3. Check `status` for expiry. Repeating authorize during the hour keeps the same deadline.
+   Use `job(action="revoke")` to stop new launches. Already dispatched jobs continue.
+   No session grant is written to disk. A disconnect ends the grant.
+
+After a refused hour request, expiry or revocation, further launches require explicit reauthorization.
+A declined one-off request leaves the hour available for other work. Never retry a declined operation.
+If inventory or SSH pins change, revoke and review again. Other clients keep their existing permissions.
+Before first use, verify refusal and two different operations without saved grants on disposable targets.
+
 ## Test the client
 
 Ask the client to run `approval_probe`. It submits a real MCP form and reports the result without contacting a host.

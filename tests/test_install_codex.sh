@@ -75,13 +75,14 @@ assert env["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and "ASM_MASK_DOMAINS"
 PY
 ok "new entry uses the installer fallback project"
 
+for session_key in ASM_TASK_SECONDS ASM_CHAT_SESSION_SECONDS; do
 for seconds in 3600 ""; do
     cat > "$CODEX_CFG" <<TOML
 [mcp_servers."ansible-safe"]
 command = "/opt/trusted-launcher"
 tool_timeout_sec = 3900
 [mcp_servers."ansible-safe".env]
-ASM_TASK_SECONDS = "$seconds"
+$session_key = "$seconds"
 ASM_STATE = "/protected/state"
 ASM_PROJECT = "/reviewed/project"
 ASM_OBSERVER_SOCKET = "/protected/observer.sock"
@@ -97,6 +98,7 @@ TOML
     edit_codex remove >/dev/null
     edit_codex status | grep -q 'no Codex entry' || bad "session removal failed"
     grep -q 'mcp_servers.other' "$CODEX_CFG" || bad "removed unrelated entry"
+done
 done
 ok "manual sessions survive updates and support explicit removal"
 

@@ -11,14 +11,18 @@ only by a service name, consider a validated parameter. Keep operations with dif
 privileges or recovery steps separate.
 
 The server checks whether a saved approval covers the request. Keep the requested scope
-and checks intact. Follow any fresh approval prompt. A chat approval covers one operation by default.
+and checks intact. Follow any fresh approval prompt. Check `status` for [chat hours](chat-approval.md#one-hour-in-this-chat).
+When enabled, state the scope and call `job(action="authorize")` before planning routine
+changes or reviewed project checks. Skip the hour for built-in reads, preview alone or
+tasks requiring only fresh decisions. In chat hour mode, use `fresh=true` on `apply` or `hands` for sensitive
+or uncertain changes. Stop on uncertain checks.
 
 Ready-made playbooks for common chores are in [`examples/`](../examples/README.md).
 
 **Your project in your own repo.** Point `ASM_PROJECT` at a folder of your infra repo (`ASM_PROJECT=~/example/project
 bash install.sh` once; later installs keep it). The server then makes no nested `.git` and leaves committing to you.
 If plays read files outside that folder (`{{ playbook_dir }}/../../stacks`), name those folders in
-`<project>/ansible-safe.yml` so a change there needs a new approval:
+`<project>/ansible-safe.yml` so a change there invalidates the saved version match:
 
 ```yaml
 approve_also: [../stacks]
@@ -42,9 +46,9 @@ To preview supported changes, review the playbook and its privileges before runn
 
 For a reusable local approval of a Linux playbook you want to run on one host at a time, send `approval_limit`
 with the entire agreed set and `limit` with just the current host. The dialog names both the current host and the
-set it is approving. A new Codex card authorizes only the current run. Run and verify each job before starting
+set it is approving. Run and verify each job before starting
 the next. Keep `approval_limit`, checks, extra rollback paths and services the same when planning and applying
-to allow reuse. A different version or scope needs its own matching approval.
+to allow reuse. A different version or scope needs a new match for local reuse.
 See [approval channels](../clients/README.md).
 
 Checks, extra rollback paths and restart services are part of the approval for every apply. Pass the same values
@@ -111,13 +115,13 @@ These operations describe ordinary mode. Check [observer restrictions](observer.
 | Tool | Does | Asks you? |
 |---|---|---|
 | `hosts` | List, add, test and remove hosts. Adding connects once, shows you the host key's fingerprint, pins it, and checks both accounts (look, change); `rename` renames. On Linux it also gives the look account `docker ps/logs/inspect` and `journalctl` through sudo, nothing else; `setup` does that for a host added earlier; `create_look` makes the look account on a Linux host that has none. | adding a host, `setup` |
-| `look` | Read state: shipped reads (services, containers, logs, disk, updates, router status, interfaces) or a one-off read command, run as the configured look account (which may be privileged); or `check=<name>`, a script of your own from `checks/<kind>/` (see [Checks](#checks)). Output is masked. | A script can use a saved local approval. A Codex card authorizes one operation. |
+| `look` | Read state: shipped reads (services, containers, logs, disk, updates, router status, interfaces) or a one-off read command, run as the configured look account (which may be privileged); or `check=<name>`, a script of your own from `checks/<kind>/` (see [Checks](#checks)). Output is masked. | A script can use a saved local approval. A chat hour can cover multiple checks unless policy requires a fresh decision. |
 | `backup` | Pull a copy of config into the server's state folder (not the project repo): RouterOS `/export terse`, OpenWrt `sysupgrade -b` and `uci export`, the paths you list on Linux, macOS and Windows (registry keys as `.reg`). Files are 0600; the tool returns path, size and sha256, never the contents. | no |
 | `playbook` | Create, edit and list playbooks in the project folder (a git repo). Lint runs on every save. | no |
 | `plan` | `--check --diff` for a playbook and a host list: what would change, per host. | no |
-| `apply` | Run a playbook under the guard. On Linux, do the dry run after approval, then arm, apply and verify over a fresh connection. | A saved local approval covers the matching version and scope. A Codex card authorizes one run. |
-| `hands` | A one-off change ("remote hands"): Claude's steps become a generated playbook under the same guard, saved to `oneoffs/`. | **yes, each time** |
-| `job` | Follow a running change; extend its window; revert it now. | no |
+| `apply` | Run a playbook under the guard. On Linux, do the dry run after approval, then arm, apply and verify over a fresh connection. | A saved local approval covers the matching version and scope. A default Codex card covers one run. A chat hour can cover different plays. |
+| `hands` | A one-off change ("remote hands"): the supplied steps become a generated playbook under the same guard, saved to `oneoffs/`. | A chat hour can cover it. Each call creates a new file, so expect a new decision outside the hour. |
+| `job` | Follow a job, extend its rollback window, revert it or manage session approval. | `authorize` asks when starting a chat hour. |
 | `status` | Pending windows, recent reverts, what the lint guard refused, and the audit log. | no |
 
 ## Checks
@@ -132,7 +136,7 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 - They run as **root** on Linux, macOS and Synology (`sudo -n bash`, script on stdin), as the device's account on
   OpenWrt, as the read-only account on RouterOS and as the administrator on Windows. So a saved local approval covers the exact project, script
   and library version, execution role and selected inventory records for that platform. Earlier platform-wide
-  approvals must be renewed. A Codex card approves one operation. Observer mode disables project checks.
+  approvals must be renewed. Observer mode disables project checks.
   Keep checks read-only. The controller cannot enforce that inside a privileged script.
 - RouterOS checks are blocks, one SSH exec each: `## title` starts a block (each command runs under `:do ...
   on-error`, so a missing menu fails only its block), `## title [raw]` sends one command as it is (an export must be

@@ -26,6 +26,10 @@ cover different validated parameter values and rollback windows. Each change sti
 its own matching plan ID if you supply one. Keep the requested scope and health checks.
 If the service changes, verify that its checks still cover the intended service.
 
-A Codex form or external approver authorizes one operation. With chat approvals enabled,
+An external approver or a default Codex form authorizes one operation.
+[Optional conversation approval](../docs/observer.md#optional-conversation-approval) requires
+a separately operated observer and a Linux target. Check all clients sharing state before enrollment.
+
+With chat approvals enabled,
 [policy](../docs/chat-approval.md#enable-in-codex) can require a fresh decision even on an exact match.
 If a required decision is unavailable, the operation stops.

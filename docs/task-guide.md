@@ -11,7 +11,7 @@ only by a service name, consider a validated parameter. Keep operations with dif
 privileges or recovery steps separate.
 
 The server checks whether a saved approval covers the request. Keep the requested scope
-and checks intact. Follow any fresh approval prompt. A chat approval covers one operation.
+and checks intact. Follow any fresh approval prompt. A chat approval covers one operation by default.
 
 Ready-made playbooks for common chores are in [`examples/`](../examples/README.md).
 
@@ -150,7 +150,7 @@ panel's settings, the full Docker picture. `checks/<kind>/<name>.sh` (linux, mac
 | Two clients change the same host at once | The server takes an exclusive lock in its state directory for the whole guarded run, under every inventory name and every pinned SSH host key of the host, so two routes to one device collide; the second run fails instead of arming over the first. An inherited lock can outlive the server until the last worker closes its descriptor. Check the guard independently. |
 | A change locks you out | The on-host revert timer. Confirmation needs a **new** connection, not a reused one: Ansible keeps SSH connections open, and an old connection can survive a firewall change that blocks every new one. |
 | Unintended privileged operations | Use separate accounts where supported. Enrollment, checks, plans and backups may use privileged credentials. Review [effective privileges](runbook.md#accounts) and the [check execution model](#checks). |
-| Approving so often you stop reading | A saved local approval binds the playbook version, including tracked inputs, roles and exact hosts. Reuse depends on [approval policy](../clients/README.md#when-the-server-asks). A Codex card authorizes one operation. On Linux approval precedes the remote dry run. Parameter values declared in `asm_params` are checked against the declaration, forbid template braces, and reach Ansible marked `!unsafe`. |
+| Approving so often you stop reading | A saved local approval binds the playbook version, including tracked inputs, roles and exact hosts. Reuse depends on [approval policy](../clients/README.md#when-the-server-asks). A Codex card authorizes one operation by default. On Linux approval precedes the remote dry run. Parameter values declared in `asm_params` are checked against the declaration, forbid template braces, and reach Ansible marked `!unsafe`. |
 | Someone else edits the approvals | The server verifies the signature on each saved local approval. Protect the signing key and server state from other writers. The server can use a key file when the macOS Keychain is unavailable or a file is configured. |
 | Someone else edits the inventory | The server refuses to run if the inventory holds anything its `hosts` tool wouldn't write: a connection variable, a jump command that differs from the one it would generate. Your own variables may sit in `inventory/group_vars` and `host_vars`, but no `ansible_*` or `asm_*` key there. |
 | Hosts behind a bastion or a reverse tunnel | Add the bastion with `kind="jump"` (its own account, key and pinned host key), then hosts with `jump=<name>`. The server writes the `ProxyCommand`; jump hosts are never targets. |
@@ -218,12 +218,18 @@ bash install.sh
 
 It makes a venv with `ansible-core` at `~/.config/claude-mcp/ansible-safe-mcp/venv`, installs a read-only copy of the
 server and the collection next to it, checks the copy answers the MCP handshake, backs up
-`claude_desktop_config.json` and adds only the `ansible-safe` entry. **Codex:** when `~/.codex` exists (or with
-`ASM_CODEX=1`), it also writes `[mcp_servers.ansible-safe]` into `~/.codex/config.toml` (backed up first; nothing
-else in it changes), with `tool_timeout_sec = 120`; reconnect the MCP server to load it.
-The default approval channel is a local dialog. With `ASM_CHAT_APPROVALS=1`, Codex requests each
-required Ansible Safe confirmation in chat, including T2, while Claude stays on local approval. A decision in
-the MCP form authorizes one operation. `--check` reports the installed copy. [In-chat approvals](chat-approval.md)
+`claude_desktop_config.json` and adds only the `ansible-safe` entry.
+**Codex.** When `~/.codex` exists or `ASM_CODEX=1`, the installer backs up `~/.codex/config.toml`
+and writes the `ansible-safe` entry with `tool_timeout_sec = 120`. It skips that edit if the
+entry already declares `ASM_TASK_SECONDS` in its environment. For a custom launcher,
+follow the [upgrade instructions](runbook.md#install-or-upgrade). Reconnect after installation.
+
+The default approval channel is a local dialog. With `ASM_CHAT_APPROVALS=1`, Codex requests
+required confirmations in [chat](chat-approval.md), including T2. Claude stays on local approval.
+A form covers one operation unless you configured [conversation approval](observer.md#optional-conversation-approval)
+for Linux with an independent observer.
+
+`--check` reports the installed copy.
 `--remove` removes the registration and app copy. Your playbooks live in `~/ansible-safe` or in `ASM_PROJECT`. In a standalone project with its own
 `.git` directory, each changed playbook, check or one-off gets a separate commit. Resolve any local edits to that
 file first and avoid editing it during the operation. Git can include a concurrent edit to the same path.

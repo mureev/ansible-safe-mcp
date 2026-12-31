@@ -1,10 +1,13 @@
 # In-chat approvals
 
-Ansible Safe can ask for one-time approval using an MCP form in the originating Codex session. An explicit
-approval allows only that operation. Declining, dismissing, timing out, or using a client without form support
-stops the request. Submit the decision in the MCP form.
-If the client reports a decline without a form choice, Ansible Safe reports that no approval was received. A
-client can return this response without showing a card.
+By default a Codex form approves one operation in the originating conversation.
+Declining, dismissing, timing out or using a client without form support stops the request.
+Submit the decision in the MCP form. A client can report a decline without showing a card.
+
+[Conversation approval](observer.md#optional-conversation-approval) can cover multiple Linux plans
+for one host for up to an hour. It requires an independent observer you operate separately.
+Enrolling shared state affects every client using it and blocks changes to other platforms.
+Review the [upgrade instructions](runbook.md#install-or-upgrade) before changing an existing setup.
 
 ## Test the client
 
@@ -14,6 +17,8 @@ Keep the client's approval settings manual. Ansible Safe trusts the MCP client's
 or hooks that can answer forms automatically is unsuitable for this mode.
 
 ## Enable in Codex
+
+These instructions describe the default per-operation mode.
 
 Set `ASM_CHAT_APPROVALS=1` in the Codex MCP configuration and reconnect it. This selects the chat channel for
 all confirmations Ansible Safe would otherwise request, including project checks, `apply` and `hands` (including

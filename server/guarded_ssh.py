@@ -3,6 +3,7 @@
 import os
 import re
 import shlex
+import socket
 import sys
 
 
@@ -27,5 +28,13 @@ def ssh_arguments(ssh, job, args):
 
 
 if __name__ == "__main__":
-    arguments = ssh_arguments(sys.argv[1], sys.argv[2], sys.argv[3:])
+    args = sys.argv[1:]
+    if args[0] == "--task":
+        with socket.socket(socket.AF_UNIX) as gate:
+            gate.settimeout(2)
+            gate.connect(args[1])
+            if gate.recv(1) != b"Y":
+                raise SystemExit("task closed")
+        args = args[2:]
+    arguments = ssh_arguments(args[0], args[1], args[2:])
     os.execv(arguments[0], arguments)

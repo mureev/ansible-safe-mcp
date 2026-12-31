@@ -111,6 +111,7 @@ class Request:
     outcome: str | None = None
     approved_at: tuple | None = None
     cancelled: bool = False
+    thread_id: str | None = None
 
 
 class ChatApproval:

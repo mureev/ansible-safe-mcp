@@ -112,15 +112,24 @@ PY
 # only our own [mcp_servers.ansible-safe] tables are touched, and the file is replaced only after it parses back.
 CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
 codex_wanted() { [ "${ASM_CODEX:-}" = 1 ] || [ -d "${CODEX_HOME:-$HOME/.codex}" ] || command -v codex >/dev/null 2>&1; }
-edit_codex() {  # edit_codex set|remove [--check]
+edit_codex() {  # edit_codex set|remove|status [--check]
   [ "$1" = remove ] && [ ! -f "$CODEX_CFG" ] && return 0
-  mkdir -p "$(dirname "$CODEX_CFG")"
+  [ "$1" != set ] || mkdir -p "$(dirname "$CODEX_CFG")"
   CODEX_CFG="$CODEX_CFG" ACTION="$1" CHECK_ONLY="${2:-}" APP="$APP" VENV="$VENV" PROJECT="$PROJECT" \
     PROJECT_OVERRIDE="${PROJECT_OVERRIDE:-}" "$VENV/bin/python" -I - <<'PY'
 import json, os, tomllib
 p, act = os.environ["CODEX_CFG"], os.environ["ACTION"]
 old = open(p).read() if os.path.exists(p) else ""
 before = tomllib.loads(old)
+if act == "status":
+    print("  Codex entry present" if "ansible-safe" in before.get("mcp_servers", {}) else "  no Codex entry")
+    raise SystemExit(0)
+# A session registration can depend on a trusted launcher, shared state and a longer timeout.
+previous = before.get("mcp_servers", {}).get("ansible-safe", {}).get("env", {})
+if act == "set" and "ASM_TASK_SECONDS" in previous:
+    print("  Codex session configuration unchanged. Installer overrides were skipped for Codex.")
+    print("  Manage this entry manually. Use --app-only for app updates and verify the launcher after reconnecting.")
+    raise SystemExit(0)
 # drop our tables: [mcp_servers.ansible-safe] and [mcp_servers.ansible-safe.<sub>], up to the next other header
 out, skip, block = [], False, []
 for line in old.splitlines(keepends=True):
@@ -143,7 +152,6 @@ text = "".join(out).rstrip() + "\n"
 if act == "set":
     def q(v):
         return json.dumps(v, ensure_ascii=False).replace(chr(127), r"\u007f")
-    previous = before.get("mcp_servers", {}).get("ansible-safe", {}).get("env", {})
     project = os.environ.get("PROJECT_OVERRIDE") or previous.get("ASM_PROJECT") or os.environ["PROJECT"]
     env = {"ASM_PROJECT": project, "ASM_COLLECTIONS": os.environ["APP"] + "/collections",
            "ASM_ANSIBLE_BIN": os.environ["VENV"] + "/bin"}
@@ -206,7 +214,11 @@ if [ "$MODE" = check ]; then
     if matches_install_copy; then ok "installed copy matches this folder"; else warn "installed copy differs from this folder"; fi
   else warn "not installed ($APP missing)"; fi
   /usr/bin/python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])).get("mcpServers",{}); print("  \033[32m✓\033[0m Claude entry present" if "ansible-safe" in s else "  \033[33m!\033[0m no Claude entry")' "$CFG" 2>/dev/null || warn "no Claude config"
-  grep -q '^\[mcp_servers.ansible-safe\]' "$CODEX_CFG" 2>/dev/null && ok "Codex entry present ($CODEX_CFG)" || ok "no Codex entry"
+  if [ -f "$CODEX_CFG" ]; then
+    edit_codex status 2>/dev/null || warn "Could not verify the Codex entry"
+  else
+    ok "no Codex config"
+  fi
   ok "project folder: $PROJECT"
   exit 0
 fi

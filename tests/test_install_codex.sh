@@ -75,6 +75,31 @@ assert env["ASM_PROJECT"] == '/Users/x/my "repo"/ansible' and "ASM_MASK_DOMAINS"
 PY
 ok "new entry uses the installer fallback project"
 
+for seconds in 3600 ""; do
+    cat > "$CODEX_CFG" <<TOML
+[mcp_servers."ansible-safe"]
+command = "/opt/trusted-launcher"
+tool_timeout_sec = 3900
+[mcp_servers."ansible-safe".env]
+ASM_TASK_SECONDS = "$seconds"
+ASM_STATE = "/protected/state"
+ASM_PROJECT = "/reviewed/project"
+ASM_OBSERVER_SOCKET = "/protected/observer.sock"
+ASM_CHAT_APPROVALS = "1"
+[mcp_servers.other]
+command = "other"
+TOML
+    cp "$CODEX_CFG" "$t/session.toml"
+    edit_codex status | grep -q 'Codex entry present' || bad "missed quoted Codex entry"
+    PROJECT_OVERRIDE=/changed ASM_CHAT_APPROVALS=0 edit_codex set > "$t/message"
+    grep -q 'overrides were skipped' "$t/message" || bad "silent session skip"
+    cmp "$CODEX_CFG" "$t/session.toml" || bad "rewrote manual session"
+    edit_codex remove >/dev/null
+    edit_codex status | grep -q 'no Codex entry' || bad "session removal failed"
+    grep -q 'mcp_servers.other' "$CODEX_CFG" || bad "removed unrelated entry"
+done
+ok "manual sessions survive updates and support explicit removal"
+
 printf '%s\n' 'model = "fixture"' > "$CODEX_CFG"
 edit_codex set >/dev/null
 cp "$CODEX_CFG" "$t/sole.toml"

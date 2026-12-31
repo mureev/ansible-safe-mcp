@@ -32,6 +32,11 @@ A declined one-off request leaves the hour available for other work. Never retry
 If inventory or SSH pins change, revoke and review again. Other clients keep their existing permissions.
 Before first use, verify refusal and two different operations without saved grants on disposable targets.
 
+Clients with chat hours enabled write a separate Ansible configuration in the shared
+state directory. Its name changes with the configuration, so starting another client
+cannot redirect a running task to a different collection. Job history and host locks
+remain shared. Keep older configurations while their clients are running.
+
 ## Test the client
 
 Ask the client to run `approval_probe`. It submits a real MCP form and reports the result without contacting a host.

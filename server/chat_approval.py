@@ -97,9 +97,11 @@ def host_approval_message(title, details, fingerprint_output):
 @dataclass
 class _Form:
     deadline: float
+    wall: float
     id: str = field(default_factory=lambda: "approval-" + secrets.token_hex(16))
     ready: threading.Event = field(default_factory=threading.Event)
     outcome: str | None = None
+    approved_at: tuple | None = None
 
 
 @dataclass(eq=False)
@@ -107,6 +109,7 @@ class Request:
     tool_id: str | int
     form: _Form | None = None
     outcome: str | None = None
+    approved_at: tuple | None = None
     cancelled: bool = False
 
 
@@ -174,7 +177,7 @@ class ChatApproval:
             if not self.supported:
                 request.outcome = "unsupported"
                 return request.outcome
-            form = _Form(time.monotonic() + timeout)
+            form = _Form(time.monotonic() + timeout, time.time() + timeout)
             request.form = form
             self.pending[form.id] = form
         try:
@@ -193,6 +196,7 @@ class ChatApproval:
                     "cancelled" if request.cancelled else (form.outcome or "expired")
                 )
                 request.outcome = outcome
+                request.approved_at = form.approved_at
                 request.form = None
                 self.pending.pop(form.id, None)
         if outcome in ("expired", "cancelled"):
@@ -236,9 +240,12 @@ class ChatApproval:
         with self.lock:
             form = self.pending.get(request_id)
             if form is not None and form.outcome is None:
+                wall, tick = time.time(), time.monotonic()
                 form.outcome = (
-                    outcome if time.monotonic() < form.deadline else "expired"
+                    outcome if tick < form.deadline and wall < form.wall else "expired"
                 )
+                if form.outcome == "approved":
+                    form.approved_at = wall, tick
                 form.ready.set()
 
     def cancel(self, tool_id):

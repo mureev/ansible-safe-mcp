@@ -263,8 +263,21 @@ pipelining = True
 control_path_dir = {os.path.join(self.state, "cp")}
 ssh_args = {ssh_args(self, fresh=False)}
 """
-        with open(self.ansible_cfg, "w") as f:
-            f.write(cfg)
+        if self.chat_hour:
+            # Older clients rewrite ansible.cfg in the same state directory.
+            data = cfg.encode("utf-8")
+            digest = hashlib.sha256(data).hexdigest()
+            path = os.path.join(self.state, f"ansible-chat-{digest}.cfg")
+            with tempfile.TemporaryDirectory(dir=self.state) as staging:
+                pending = os.path.join(staging, "ansible.cfg")
+                with open(pending, "xb") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write(data)
+                os.replace(pending, path)
+            self.ansible_cfg = path
+        else:
+            with open(self.ansible_cfg, "w") as f:
+                f.write(cfg)
         if shutil.which("git") and not os.path.isdir(
             os.path.join(self.project, ".git")
         ):

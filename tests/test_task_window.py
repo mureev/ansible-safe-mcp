@@ -1,5 +1,6 @@
 """No hosts or persistent grants."""
 
+import os
 from pathlib import Path
 import socket
 import sys
@@ -15,6 +16,45 @@ import task_window
 
 
 class SessionTest(unittest.TestCase):
+    def test_chat_config_survives_other_clients_and_failed_replace(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(
+                os.environ,
+                HOME=root,
+                ASM_STATE=root + "/state",
+                ASM_PROJECT=root + "/project",
+                ASM_CHAT_APPROVALS="1",
+                clear=True,
+            ),
+        ):
+            legacy = asm.Config()
+            legacy.setup()
+            original = Path(legacy.ansible_cfg).read_bytes()
+            os.environ.update(
+                ASM_CHAT_SESSION_SECONDS="3600", ASM_COLLECTIONS=root + "/new"
+            )
+            chat = asm.Config()
+            chat.setup()
+            path = Path(chat.ansible_cfg)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            data = path.read_bytes()
+            self.assertIn((root + "/new").encode(), data)
+            self.assertEqual(Path(legacy.ansible_cfg).read_bytes(), original)
+            legacy.setup()
+            before = set(path.parent.iterdir())
+            with (
+                patch.object(os, "replace", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                chat.setup()
+            self.assertEqual(set(path.parent.iterdir()), before)
+            chat.collections += "-next"
+            chat.setup()
+            self.assertNotEqual(chat.ansible_cfg, str(path))
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(chat.jobs, legacy.jobs)
+
     def test_multiple_plans_one_deadline(self):
         session = task_window.Session(3600)
         approve = Mock(return_value=(time.time(), time.monotonic()))

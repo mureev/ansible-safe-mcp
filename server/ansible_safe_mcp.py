@@ -49,6 +49,7 @@ from chat_approval import (  # noqa: E402
     approval_stop,
     check_message,
     host_approval_message,
+    hour_message,
 )
 import approval_scope  # noqa: E402
 import task_window  # noqa: E402
@@ -1500,13 +1501,7 @@ class ChatHour:
             self.closed = closed = threading.Event()
             self.window = None
         try:
-            message = redact.redact(
-                "Allow this chat to use Ansible Safe for one hour from approval?\n"
-                f"Project: {os.path.basename(cfg.project)}\n"
-                "All registered hosts and platforms. Includes new playbooks, one-off commands "
-                "and project checks with administrator privileges. Host trust and required fresh approvals stay separate. "
-                "Use job(action=revoke) to stop new launches. Running jobs keep their own safeguards."
-            )
+            message = hour_message(os.path.basename(cfg.project))
             decision = chat(message, session=True)
             if decision != "approved":
                 raise ToolError(approval_stop("chat approval " + decision))
@@ -8519,7 +8514,7 @@ def serve(server, handlers, chat, send):
                         + (
                             "\nChat hours enabled. State the scope and call job(action=authorize) before planning routine changes or reviewed project checks. "
                             "Skip the hour for built-in reads, preview alone or fresh-only tasks. Use fresh=true on apply or hands for sensitive or uncertain changes, even during an hour. "
-                            "Stop on uncertain checks. Never retry a refusal. Use job(action=revoke) when asked to stop."
+                            "Stop on uncertain checks. Never retry a refusal. When asked to stop or revoke access, call job(action=revoke) and verify revoked=true before reporting success."
                             if server.cfg.chat_hour
                             else ""
                         ),

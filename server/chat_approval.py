@@ -8,6 +8,8 @@ import time
 
 import redact
 
+HOUR_CHOICE = "Allow for 1 hour"
+
 
 def approval_stop(how):
     """Describe what the approval transport reported, without guessing who answered."""
@@ -35,6 +37,15 @@ def _inline(value):
     return (
         "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
         or '""'
+    )
+
+
+def hour_message(project):
+    return redact.redact(
+        f"Ansible Safe · Project {_inline(project)} · This chat only\n"
+        "All registered hosts. Playbooks, one-off commands and checks can run as administrator.\n"
+        "New host keys and required approvals still need your confirmation.\n"
+        "Say “Revoke access” to block new runs. Active jobs continue."
     )
 
 
@@ -155,7 +166,7 @@ class ChatApproval:
             return "cancelled" if request.cancelled else request.outcome
 
     def confirm(self, request, message, timeout, *, session=False):
-        choice = "Approve session" if session else "Approve once"
+        choice = HOUR_CHOICE if session else "Approve once"
         params = {
             "message": message,
             "requestedSchema": {
@@ -163,7 +174,9 @@ class ChatApproval:
                 "properties": {
                     "decision": {
                         "type": "string",
-                        "title": "Decision",
+                        "title": "Allow access for one hour from approval?"
+                        if session
+                        else "Decision",
                         "enum": ["Decline", choice],
                     },
                 },
@@ -228,7 +241,7 @@ class ChatApproval:
                 content = result.get("content")
                 if content in (
                     {"decision": "Approve once"},
-                    {"decision": "Approve session"},
+                    {"decision": HOUR_CHOICE},
                 ):
                     outcome = "approved"
                 elif content == {"decision": "Decline"}:

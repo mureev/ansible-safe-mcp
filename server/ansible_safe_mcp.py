@@ -1510,11 +1510,27 @@ class ChatHour:
             window.scope = scope
             with self.lock:
                 require_hour(cfg, window)
+                # Retire this authorize request under the same lock used by cancel.
+                # After this decision the caller must revoke to stop new dispatch.
+                if cfg.finish_chat() != "approved":
+                    raise ToolError("chat authorization cancelled")
                 self.window = window
             return window
         except Exception:
             closed.set()
             raise
+
+    def status(self, cfg):
+        with self.lock:
+            if not self.window or not self.window.live():
+                return "enabled, inactive"
+            if self.thread != getattr(cfg, "thread", None):
+                return "unavailable for this conversation"
+            try:
+                require_hour(cfg, self.window)
+            except (OSError, ToolError):
+                return "scope unavailable or changed. Revoke and review"
+            return time.strftime("until %H:%M:%SZ", time.gmtime(self.window.expires))
 
     def current(self, cfg):
         with self.lock:
@@ -5460,9 +5476,10 @@ class Server:
                     f"Reply by {until}. Time starts on approval. Includes multiple plans in this project, with independent checks and rollback per run. "
                     "Revoke with job(action=revoke). Completed changes stay in place."
                 )
-                ok, how = ask(self.cfg, message, "", chat_message=message)
-                if not ok:
-                    raise ToolError("%s; nothing ran" % approval_stop(how))
+                decision = self.cfg.ask_in_chat(message, observed_seconds=seconds)
+                if decision != "approved":
+                    reason = approval_stop("chat approval " + decision)
+                    raise ToolError(f"{reason}; nothing ran")
                 check_request(self.cfg)
                 return self.cfg.chat_request.approved_at
 
@@ -7799,11 +7816,7 @@ try {
             % (len(findings), lint.format_findings(findings, 10))
         )
         if getattr(self.cfg, "chat_hour", None):
-            window = self.cfg.chat_hour.window
-            state = "enabled, inactive"
-            if window and window.live():
-                state = time.strftime("until %H:%M:%SZ", time.gmtime(window.expires))
-            lines.append("Chat hour: " + state)
+            lines.append("Chat hour: " + self.cfg.chat_hour.status(self.cfg))
         running, blockers = [], []
         for jid, j in retained_records(self.cfg.jobs):
             if j is None or not resolved_record(j):
@@ -8574,7 +8587,9 @@ def serve(server, handlers, chat, send):
                         if request is not None:
                             runner.cfg.thread = request.thread_id
 
-                            def confirm(message, *, session=False):
+                            def confirm(
+                                message, *, session=False, observed_seconds=None
+                            ):
                                 remaining = (
                                     3600
                                     if session
@@ -8583,13 +8598,18 @@ def serve(server, handlers, chat, send):
                                 )
                                 return (
                                     chat.confirm(
-                                        request, message, remaining, session=session
+                                        request,
+                                        message,
+                                        remaining,
+                                        session=session,
+                                        observed_seconds=observed_seconds,
                                     )
                                     if remaining > 0
                                     else "expired"
                                 )
 
                             runner.cfg.chat_request = request
+                            runner.cfg.finish_chat = lambda: chat.finish(request)
                             runner.cfg.ask_in_chat = confirm
                         # A cancellation is remembered from the moment the request arrives, even if it
                         # beats the approver process or the chat form.

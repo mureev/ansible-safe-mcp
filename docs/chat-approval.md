@@ -32,6 +32,12 @@ Reconnect. Do not combine with an external approver or independent observation.
 Custom clients must use the choices from the current form. The hour option changed
 from `Approve session` to `Allow for 1 hour`. A stale response cannot grant access.
 
+Cancellation before the server commits the approval leaves no new grant. Once the grant
+is active, cancelling the tool call cannot withdraw it. If the reply is lost, check
+`status` and revoke access before retrying. A different chat cannot use the grant.
+Changed inventory or SSH pins block new runs. Restoring the original files can make
+the same grant usable again until its original deadline. Revoke before changing them.
+
 Skip the hour for built-in reads, preview alone, enrollment and setup. If every change
 needs a fresh decision, go directly to the individual approval with `fresh=true` after
 review. This works in a new chat or during an active hour. Stop if a project check is

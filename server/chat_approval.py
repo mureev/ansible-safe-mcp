@@ -165,8 +165,17 @@ class ChatApproval:
                 request.form.ready.set()
             return "cancelled" if request.cancelled else request.outcome
 
-    def confirm(self, request, message, timeout, *, session=False):
+    def confirm(
+        self, request, message, timeout, *, session=False, observed_seconds=None
+    ):
         choice = HOUR_CHOICE if session else "Approve once"
+        if observed_seconds is not None:
+            duration = (
+                f"{observed_seconds} sec"
+                if observed_seconds % 60
+                else f"{observed_seconds // 60} min"
+            )
+            choice = f"Allow multiple plans for {duration}"
         params = {
             "message": message,
             "requestedSchema": {
@@ -239,13 +248,9 @@ class ChatApproval:
             action = result.get("action")
             if action == "accept":
                 content = result.get("content")
-                if content in (
-                    {"decision": "Approve once"},
-                    {"decision": HOUR_CHOICE},
-                ):
-                    outcome = "approved"
-                elif content == {"decision": "Decline"}:
-                    outcome = "declined"
+                outcome = (
+                    "declined" if content == {"decision": "Decline"} else "accepted"
+                )
             elif action == "decline":
                 # The client may send this without displaying a form. Only the explicit choice is attributed
                 # to the form; both responses stop the operation.
@@ -259,8 +264,12 @@ class ChatApproval:
         with self.lock:
             form = self.pending.get(request_id)
             if form is not None and form.outcome is None:
-                if outcome == "approved" and content != {"decision": form.choice}:
-                    outcome = "invalid"
+                if outcome == "accepted":
+                    outcome = (
+                        "approved"
+                        if content == {"decision": form.choice}
+                        else "invalid"
+                    )
                 wall, tick = time.time(), time.monotonic()
                 form.outcome = (
                     outcome if tick < form.deadline and wall < form.wall else "expired"

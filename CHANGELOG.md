@@ -1,5 +1,19 @@
 # Changelog
 
+## Ansible Safe MCP 0.8.0 — 2027-01-01
+
+- Opt into [one hour of access](docs/chat-approval.md#one-hour-in-this-chat) for one chat.
+  A single approval can cover different playbooks, one-off commands and project checks
+  with administrator privileges on all registered hosts in the project.
+  By default a chat approval still covers one operation.
+- The hour starts at approval. Repeated requests keep the original deadline.
+  Revoking access blocks new runs. Active jobs continue. Host trust and required
+  fresh decisions stay separate. This mode cannot run alongside independent observation.
+- Chat hour clients keep separate Ansible configurations when sharing state.
+  Custom clients must use the choices offered by the form. The hour action now reads
+  **Allow for 1 hour**.
+- RollbackTimer 0.2.0 is unchanged. The archive and checksum match v0.7.0.
+
 ## Ansible Safe MCP 0.7.0 and RollbackTimer 0.2.0 — 2026-12-31
 
 - An operator can [approve successive plans](docs/observer.md#optional-conversation-approval)

@@ -17,7 +17,7 @@ In its environment set `ASM_CHAT_APPROVALS = "1"` and `ASM_CHAT_SESSION_SECONDS 
 Reconnect. Do not combine with an external approver or independent observation.
 
 1. Check `status` and describe the requested scope. For routine changes or reviewed project checks,
-   call `job(action="authorize")` before planning. This contacts no hosts. Choose **Approve session**
+   call `job(action="authorize")` before planning. This contacts no hosts. Choose **Allow for 1 hour**
    to allow new playbooks, one-off commands and privileged project checks across all registered
    hosts and platforms in this project. The hour starts when the server receives your answer.
 2. Review each change, verification and rollback coverage. Guard behavior stays platform-specific.
@@ -25,8 +25,12 @@ Reconnect. Do not combine with an external approver or independent observation.
    access changes or uncertain risk. Explicit `t2` and `never` selections, required fresh decisions,
    host enrollment and setup still need their own approval. Tags cannot classify arbitrary commands.
 3. Check `status` for expiry. Repeating authorize during the hour keeps the same deadline.
-   Use `job(action="revoke")` to stop new launches. Already dispatched jobs continue.
+   Say “Revoke access” in the same chat. The agent must call `job(action="revoke")`
+   and verify `revoked=true`. The words alone do not revoke access. Active jobs continue.
    No session grant is written to disk. A disconnect ends the grant.
+
+Custom clients must use the choices from the current form. The hour option changed
+from `Approve session` to `Allow for 1 hour`. A stale response cannot grant access.
 
 Skip the hour for built-in reads, preview alone, enrollment and setup. If every change
 needs a fresh decision, go directly to the individual approval with `fresh=true` after

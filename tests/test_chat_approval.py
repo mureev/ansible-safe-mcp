@@ -125,10 +125,42 @@ class ChatApprovalTest(unittest.TestCase):
         )
         form = self.receive()
         self.assertIn("Run once", form["params"]["message"])
-        self.assertNotIn("Approve session", str(form))
+        decision = form["params"]["requestedSchema"]["properties"]["decision"]
+        self.assertEqual(decision["title"], "Decision")
+        self.assertEqual(decision["enum"], ["Decline", "Approve once"])
         self.send(id=form["id"], result={"action": "decline"})
         self.assertTrue(self.receive()["result"]["isError"])
         self.assertFalse(list((self.state / "jobs").iterdir()))
+
+    def test_hour_and_single_use_replies_are_not_interchangeable(self):
+        with patch.dict(
+            os.environ, ASM_CHAT_APPROVALS="1", ASM_CHAT_SESSION_SECONDS="3600"
+        ):
+            self.start({"elicitation": {"form": {}}})
+        for i, choice in enumerate(("Approve session", "Decline"), 2):
+            self.send(
+                id=i,
+                method="tools/call",
+                params=dict(
+                    name="job",
+                    arguments={"action": "authorize"},
+                    _meta={"threadId": "a"},
+                ),
+            )
+            form = self.receive()
+            self.send(
+                id=form["id"],
+                result=dict(action="accept", content={"decision": choice}),
+            )
+            result = self.receive()["result"]
+            self.assertTrue(result["isError"])
+            self.assertNotIn("sessionExpires", result.get("structuredContent", {}))
+        probe = self.probe(4)
+        self.send(
+            id=probe["id"],
+            result=dict(action="accept", content={"decision": "Allow for 1 hour"}),
+        )
+        self.assert_outcome(self.receive(), 4, "invalid")
 
     def test_upfront_hour_is_explicit_local_and_revocable(self):
         with patch.dict(
@@ -151,7 +183,19 @@ class ChatApprovalTest(unittest.TestCase):
         run = dict(playbook="playbooks/demo.yml", limit="fixture")
         self.assertTrue(call(2, thread=None, **authorize)["result"]["isError"])
         form = call(3, **authorize)
-        self.assertIn("one hour", form["params"]["message"])
+        self.assertEqual(
+            form["params"]["message"].splitlines(),
+            [
+                "Ansible Safe · Project project · This chat only",
+                "All registered hosts. Playbooks, one-off commands and checks can run as administrator.",
+                "New host keys and required approvals still need your confirmation.",
+                "Say “Revoke access” to block new runs. Active jobs continue.",
+            ],
+        )
+        decision = form["params"]["requestedSchema"]["properties"]["decision"]
+        self.assertEqual(decision["title"], "Allow access for one hour from approval?")
+        self.assertEqual(decision["enum"], ["Decline", "Allow for 1 hour"])
+        self.assertNotIn("default", decision)
         self.assertTrue(call(4, "apply", **run)["result"]["isError"])
         self.send(
             id=form["id"],
@@ -162,7 +206,7 @@ class ChatApprovalTest(unittest.TestCase):
         form = call(6, **authorize)
         self.send(
             id=form["id"],
-            result=dict(action="accept", content={"decision": "Approve session"}),
+            result=dict(action="accept", content={"decision": "Allow for 1 hour"}),
         )
         accepted = self.receive()["result"]["structuredContent"]
         self.assertEqual(call(7, **authorize)["result"]["structuredContent"], accepted)

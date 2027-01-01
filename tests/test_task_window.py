@@ -91,7 +91,14 @@ class SessionTest(unittest.TestCase):
             approve.assert_called_once()
 
     def test_delayed_decision(self):
-        for delay in (121, 3599, 3600):
+        for delay, session in (
+            (121, False),
+            (3599, False),
+            (3600, False),
+            (121, True),
+            (3599, True),
+            (3600, True),
+        ):
 
             def send(form):
                 if "id" in form:
@@ -102,7 +109,11 @@ class SessionTest(unittest.TestCase):
                             "id": form["id"],
                             "result": {
                                 "action": "accept",
-                                "content": {"decision": "Approve once"},
+                                "content": {
+                                    "decision": "Allow for 1 hour"
+                                    if session
+                                    else "Approve once"
+                                },
                             },
                         }
                     )
@@ -111,7 +122,7 @@ class SessionTest(unittest.TestCase):
             chat.configure("2025-11-25", {"elicitation": {}})
             request = chat.begin(1)
             with patch.object(time, "time", return_value=1000) as clock:
-                result = chat.confirm(request, "test", 3600)
+                result = chat.confirm(request, "test", 3600, session=session)
             self.assertEqual(result, "approved" if delay < 3600 else "expired")
             if delay < 3600:
                 self.assertEqual(request.approved_at[0], 1000 + delay)

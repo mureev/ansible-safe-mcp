@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A single-target Linux apply can link its status to the exact successful plan attempt
+  without independent observation. Pass both plan IDs from the same attempt.
+
 ## Ansible Safe MCP 0.8.0 — 2027-01-01
 
 - Opt into [one hour of access](docs/chat-approval.md#one-hour-in-this-chat) for one chat.

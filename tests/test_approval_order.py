@@ -349,7 +349,14 @@ else:
         self.server._load_job.return_value["reviewed_plan"] = (
             asm.approval_scope.plan_id("approved", ["web"], {}, 60)
         )
-        self.server._load_job.return_value["reviewed_plan_job"] = "abc123456789"
+
+        def default_job(_job_id):
+            job = self.server._load_job.return_value
+            if getattr(self.server.cfg, "observer_socket", None) is not None:
+                job.setdefault("reviewed_plan_job", "abc123456789")
+            return job
+
+        self.server._load_job.side_effect = default_job
         self.attempt = Path(project, "abc123456789", "job.json")
         self.attempt.parent.mkdir()
         self.plan_record = dict(
@@ -1432,6 +1439,201 @@ else:
         self.run_flow()
         self.assertIn("successful outcomes", self.server._set.call_args.kwargs["error"])
         self.server._plan.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_ordinary_apply_records_the_exact_plan_attempt(self):
+        server = self.server
+        for name in ("_load_job", "_set", "_plan", "_finish"):
+            delattr(server, name)
+        server.jobs_lock = threading.Lock()
+        path = str(Path(server.cfg.project) / "fixture.yml")
+        rel = "playbooks/test.yml"
+        server._prepare = Mock(return_value=(path, rel, "web", {}, ["web"], []))
+        server._approve = Mock(return_value=(True, True, "test"))
+        server.cfg.chat_approvals = False
+        server.cfg.chat_hour = None
+        options = dict(playbook=rel, window="60s")
+
+        def legacy_text(tool, arguments):
+            messages = {}
+            delivered = threading.Event()
+
+            def send(message):
+                messages[message["id"]] = message["result"]
+                if message["id"] == 2:
+                    delivered.set()
+
+            requests = [
+                dict(
+                    jsonrpc="2.0",
+                    id=1,
+                    method="initialize",
+                    params={"protocolVersion": "2024-11-05"},
+                ),
+                dict(
+                    jsonrpc="2.0",
+                    id=2,
+                    method="tools/call",
+                    params={"name": tool, "arguments": arguments},
+                ),
+            ]
+            chat = asm.ChatApproval(send)
+            with patch.object(sys, "stdin", [json.dumps(req) for req in requests]):
+                asm.serve(server, {tool: "t_" + tool}, chat, send)
+            self.assertTrue(delivered.wait(5))
+            self.assertEqual(messages[1]["protocolVersion"], "2024-11-05")
+            result = messages[2]
+            self.assertFalse(result["isError"], result)
+            self.assertNotIn("structuredContent", result)
+            return result["content"][0]["text"]
+
+        def confirm(cmd, **kwargs):
+            self.assertNotIn("ASM_OBSERVATION", kwargs["env"])
+            job_id = Path(cmd[1]).parent.name
+            callback = self.change_doc(job_id)
+            callback["tasks"].append(
+                dict(
+                    action="rollbacktimer.guard.confirm",
+                    hosts={
+                        "web": dict(
+                            id=job_id,
+                            status="changed",
+                            changed=True,
+                            state="confirmed",
+                            confirmed=True,
+                        )
+                    },
+                )
+            )
+            kwargs["stdout"].write("ASM_JSON:" + json.dumps(callback))
+            return Mock(returncode=0)
+
+        self.launch.side_effect = confirm
+        cases = {
+            "first": ("ok", 0),
+            "second": ("ok", 0),
+            "failed": ("failed", 0),
+            "nonzero": ("ok", 2),
+            "omitted": (None, 0),
+        }
+        summaries = {}
+        with (
+            patch.object(asm, "playbook_path", return_value=(path, rel)),
+            patch.object(asm, "stage_project", return_value=server.cfg),
+            patch.object(asm, "run_playbook") as dry_run,
+            patch.object(asm.observer, "request") as observe,
+        ):
+            for label, (status, rc) in cases.items():
+                hosts = {"web": {"status": status}} if status else {}
+                report = {"tasks": [dict(name="fixture", action="copy", hosts=hosts)]}
+                dry_run.return_value = (report, "", rc)
+                if label == "first":
+                    text = legacy_text("plan", options)
+                    first_line = text.splitlines()[0]
+                    self.assertTrue(first_line.startswith("Plan job: "), text)
+                    summaries[label] = server.t_job(
+                        {"id": first_line.split()[-1]}
+                    ).structured
+                else:
+                    summaries[label] = server.t_plan(options).structured
+            first, second = summaries["first"], summaries["second"]
+            self.assertEqual(first["planId"], second["planId"])
+            self.assertNotEqual(first["jobId"], second["jobId"])
+
+            def apply_options(plan):
+                return dict(options, plan_id=plan["planId"], plan_job_id=plan["jobId"])
+
+            wrong_target = server._load_job(second["jobId"])
+            wrong_target["plan_summary"]["targets"] = ["other"]
+            for args, reason in (
+                (apply_options(summaries["failed"]), "successful outcomes"),
+                (apply_options(summaries["nonzero"]), "verified process exit"),
+                (apply_options(summaries["omitted"]), "successful outcomes"),
+                (dict(apply_options(first), plan_job_id="123456789abc"), "missing"),
+                (dict(apply_options(first), plan_job_id="invalid"), "reviewed plan"),
+            ):
+                with self.subTest(reason=reason):
+                    with self.assertRaisesRegex(asm.ToolError, reason):
+                        server._start_apply(args, None)
+            with self.assertRaisesRegex(asm.ToolError, "requires plan_id"):
+                server.t_apply(dict(options, plan_job_id=first["jobId"]))
+            original = server._load_job(second["jobId"])
+            server._save_job(wrong_target)
+            with self.assertRaisesRegex(asm.ToolError, "does not match"):
+                server._start_apply(apply_options(second), None)
+            server._save_job(original)
+            server._approve.assert_not_called()
+            self.launch.assert_not_called()
+
+            doc = {
+                "tasks": [
+                    dict(name="fixture", action="copy", hosts={"web": {"status": "ok"}})
+                ]
+            }
+            dry_run.return_value = (doc, "", 0)
+            for args, plan in (
+                (apply_options(first), first),
+                (apply_options(second), second),
+                (dict(options, plan_id=first["planId"]), None),
+            ):
+                job_id, ready = server._start_apply(args, None)
+                self.assertTrue(ready.wait(5))
+                status = server.t_job(dict(id=job_id, wait_s=5)).structured
+                self.assertEqual(status["status"], "done")
+                self.assertEqual(status["outcomes"], {"web": "confirmed"})
+                self.assertEqual(status["planId"], first["planId"])
+                if plan:
+                    self.assertEqual(status["planJobId"], plan["jobId"])
+                    text = legacy_text("job", {"id": job_id})
+                    self.assertEqual(
+                        text.splitlines()[0], f"Reviewed plan job: {plan['jobId']}"
+                    )
+                else:
+                    self.assertNotIn("planJobId", status)
+
+            acquire = asm.HostLocks.acquire
+
+            def invalidate_plan(locks, targets):
+                acquire(locks, targets)
+                Path(server.cfg.jobs, first["jobId"], "job.json").unlink()
+
+            dry_run.reset_mock()
+            self.launch.reset_mock()
+            with patch.object(asm.HostLocks, "acquire", invalidate_plan):
+                job_id, ready = server._start_apply(apply_options(first), None)
+                self.assertTrue(ready.wait(5))
+                status = server.t_job(dict(id=job_id, wait_s=5)).structured
+            self.assertEqual(status["status"], "failed")
+            self.assertEqual(status["planJobId"], first["jobId"])
+            self.assertIn("Stopped before guarded execution", status["reason"])
+            dry_run.assert_not_called()
+            self.launch.assert_not_called()
+            observe.assert_not_called()
+
+    def test_ordinary_plan_attempt_requires_one_linux_target(self):
+        args = {
+            "window": "60s",
+            "plan_job_id": self.attempt.parent.name,
+            "paths": ["/fixture"],
+        }
+        for kind, targets in (("macos", ["web"]), ("linux", ["web", "other"])):
+            self.inventory.update({host: {"asm_kind": kind} for host in targets})
+            prepared = (
+                "/test.yml",
+                "playbooks/test.yml",
+                ":".join(targets),
+                {},
+                targets,
+                [],
+            )
+            args["plan_id"] = asm.approval_scope.plan_id("approved", targets, {}, 60)
+            with self.subTest(kind=kind, targets=targets):
+                with patch.object(self.server, "_prepare", return_value=prepared):
+                    with self.assertRaisesRegex(
+                        asm.ToolError, "requires one Linux target"
+                    ):
+                        self.server._start_apply(args, None)
+        self.server._approve.assert_not_called()
         self.launch.assert_not_called()
 
     def test_observer_rejects_non_linux_before_approval_or_dispatch(self):

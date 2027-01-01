@@ -41,6 +41,14 @@ attempt on a single Linux target, pass `planId` and `jobId` from that attempt as
 `planId` and have different job IDs. Older ordinary plans may need a fresh preview to record
 a verified process exit.
 
+For exact binding in ordinary mode, require MCP 0.9.0 or later in the running
+server's initialization response before applying. Version 0.8.0 advertised
+the field for observer mode but ignored it in ordinary mode. Stop clients
+that require exact binding before downgrading. For hash-only calls omit
+`plan_job_id` entirely, including when a client would otherwise send null.
+Check the final status and each host outcome even when the ID matches.
+A failed job can also identify the selected attempt.
+
 [Observer mode](observer.md) requires both IDs even with saved approval. Check the final
 settle result after host confirmation. If recovery is uncertain, verify the guard and service
 independently before any retry.

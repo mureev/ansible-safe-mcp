@@ -15,11 +15,11 @@ RollbackTimer starts a timer on the Linux host before a change. [If SSH drops](d
 
 ## Run locally
 
-Use the [v0.8.0 source ZIP](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.8.0) or this checkout.
+Use the [v0.9.0 source ZIP](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.9.0) or this checkout.
 By default, each chat approval covers one operation. Opt into [a chat hour](docs/chat-approval.md#one-hour-in-this-chat) to cover different tasks across all registered hosts in this project.
 [Observed conversation approvals](docs/observer.md#optional-conversation-approval) require the bundled RollbackTimer 0.2.0 and an independent observer.
 
-**MCP** · Expect `id: 1` and the server name and version `0.8.0` in `result.serverInfo`. No host required.
+**MCP** · Expect `id: 1` and the server name and version `0.9.0` in `result.serverInfo`. No host required.
 
 <details>
 <summary>Run the local handshake (Python, PyYAML, ansible-core 2.17+)</summary>
@@ -37,7 +37,7 @@ By default, each chat approval covers one operation. Opt into [a chat hour](docs
 
 </details>
 
-**RollbackTimer without MCP** · Releases v0.7.0 and v0.8.0 ship the same RollbackTimer 0.2.0 archive. Install the archive from [GitHub Releases](https://github.com/mureev/ansible-safe-mcp/releases) or [build the collection](collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive). Then [adapt the example](collections/ansible_collections/rollbacktimer/guard/README.md#usage).
+**RollbackTimer without MCP** · Releases v0.7.0, v0.8.0 and v0.9.0 ship the same RollbackTimer 0.2.0 archive. Install the archive from [GitHub Releases](https://github.com/mureev/ansible-safe-mcp/releases) or [build the collection](collections/ansible_collections/rollbacktimer/guard/README.md#install-from-an-archive). Then [adapt the example](collections/ansible_collections/rollbacktimer/guard/README.md#usage).
 
 **Optional** · [Test recovery after SSH loss and HTTP 404](rollbacktimer/lab/README.md) on a disposable VM with console access. Skip installation. The lab installs the archive and blocks SSH for its test account.
 

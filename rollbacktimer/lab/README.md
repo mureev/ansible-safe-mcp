@@ -49,7 +49,7 @@ finish. Use a controller outside the VM with Bash, OpenSSH and Ansible.
 Choose one block from the source root. The runner installs the archive in a
 private directory on the controller.
 
-For [v0.7.0](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.7.0),
+For [v0.8.0](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.8.0),
 download `rollbacktimer-guard-0.2.0.tar.gz` and `SHA256SUMS` to an empty `dist/`
 directory, then run
 

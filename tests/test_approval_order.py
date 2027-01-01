@@ -36,7 +36,21 @@ class ApprovalOrderTest(unittest.TestCase):
             kill(group, sig)
             events.append("stop")
 
-        # Exercise the actual transition when the timer wins the race with writer cleanup.
+        # Expire the receipt wait only after the child owns the write lock.
+        # The real deadline and the watchdog race have separate tests below.
+        poll = asm.routeros.select.select
+
+        def expire_when_ready(readers, writers, errors, remaining):
+            deadline = time.monotonic() + 8
+            while not Path(cfg.project, "started").exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("writer child did not start")
+                time.sleep(0.01)
+            result = poll(readers, writers, errors, 0)
+            if 0 < remaining <= 18 and result == ([], [], []):
+                events.append("ready")
+            return result
+
         revert = asm.routeros.SafeModeSession.revert
         session.revert.side_effect = lambda: revert(session)
         session._send.side_effect = lambda key: events.append(
@@ -53,11 +67,14 @@ class ApprovalOrderTest(unittest.TestCase):
             ),
             patch.object(asm, "ansible_env", return_value=os.environ.copy()),
             patch.object(asm.subprocess, "Popen", self.real_popen),
+            patch.object(
+                asm.routeros, "select", SimpleNamespace(select=expire_when_ready)
+            ),
             patch.object(os, "killpg", stop),
         ):
-            self.server._run_routeros("test-job", str(script), "vars", ["web"], [], 1)
+            self.server._run_routeros("test-job", str(script), "vars", ["web"], [], 20)
         self.assertTrue(Path(cfg.project, "started").exists())
-        self.assertEqual(events, ["stop", "undo"])
+        self.assertEqual(events, ["ready", "stop", "undo"])
         session.revert.assert_called_once()
         self.assertEqual(session.state, "reverted")
         session.commit.assert_not_called()
@@ -223,6 +240,28 @@ else:
                 session.revert.assert_called_once()
                 run.assert_not_called()
                 failure.stop()
+
+    def test_stalled_writer_expires_without_a_receipt(self):
+        selector = Mock(wraps=asm.routeros.select)
+        with (
+            patch.object(asm.subprocess, "Popen", self.real_popen),
+            patch.object(asm.routeros, "select", selector),
+        ):
+            cmd = [sys.executable, "-c", "import time; time.sleep(15)"]
+            expires = time.monotonic() + 2
+            with self.assertRaises(asm.subprocess.TimeoutExpired) as caught:
+                asm.routeros.run_writer(
+                    cmd,
+                    cwd=self.server.cfg.project,
+                    env=os.environ.copy(),
+                    expires=expires,
+                )
+            finished = time.monotonic()
+        self.assertEqual(caught.exception.cmd, cmd)
+        selector.select.assert_called_once()
+        self.assertGreater(selector.select.call_args.args[3], 0)
+        self.assertGreaterEqual(finished, expires - 0.05)
+        self.assertLess(finished, expires + 5)
 
     def test_router_writer_deadline(self):
         with patch.object(asm.subprocess, "Popen", self.real_popen):

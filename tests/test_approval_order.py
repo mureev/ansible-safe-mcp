@@ -1502,6 +1502,7 @@ else:
             job, ready = self.server._start_apply(args, None)
             self.assertTrue(ready.wait(15))
         self.assertIn("multiple plans", cfg.ask_in_chat.call_args.args[0])
+        self.assertEqual(cfg.ask_in_chat.call_args.kwargs, {"observed_seconds": 3600})
         self.assertIn("survives_reboot", (Path(cfg.jobs) / job / "run.yml").read_text())
         self.assertEqual(
             len(json.loads(self.launch.call_args.kwargs["env"]["ASM_OBSERVATION"])), 3

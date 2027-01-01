@@ -90,6 +90,100 @@ class SessionTest(unittest.TestCase):
                 begin("last")
             approve.assert_called_once()
 
+    def test_only_the_offered_decision_can_grant_each_scope(self):
+        forms = [
+            ({}, "Approve once"),
+            ({"session": True}, "Allow for 1 hour"),
+            ({"observed_seconds": 30}, "Allow multiple plans for 30 sec"),
+            ({"observed_seconds": 1800}, "Allow multiple plans for 30 min"),
+            ({"observed_seconds": 3600}, "Allow multiple plans for 60 min"),
+        ]
+        for options, label in forms:
+            for answer in ["Decline", "Approve session", *(name for _, name in forms)]:
+                with self.subTest(label=label, answer=answer):
+
+                    def send(form):
+                        field = form["params"]["requestedSchema"]["properties"][
+                            "decision"
+                        ]
+                        self.assertEqual(field["enum"], ["Decline", label])
+                        self.assertNotIn("default", field)
+                        reply = dict(
+                            jsonrpc="2.0",
+                            result=dict(action="accept", content=dict(decision=answer)),
+                        )
+                        chat.resolve(dict(reply, id="wrong"))
+                        chat.resolve(dict(reply, id=form["id"]))
+
+                    chat = asm.ChatApproval(send)
+                    chat.configure("2025-11-25", {"elicitation": {}})
+                    request = chat.begin(1)
+                    outcome = chat.confirm(request, "test", 5, **options)
+                    expected = {label: "approved", "Decline": "declined"}.get(
+                        answer, "invalid"
+                    )
+                    self.assertEqual(outcome, expected)
+                    self.assertEqual(chat.finish(request), expected)
+                    self.assertEqual(request.approved_at is not None, answer == label)
+
+    def test_cancel_before_or_after_grant_commit(self):
+        def send(form):
+            chat.resolve(
+                dict(
+                    jsonrpc="2.0",
+                    id=form["id"],
+                    result=dict(
+                        action="accept", content=dict(decision="Allow for 1 hour")
+                    ),
+                )
+            )
+
+        with tempfile.TemporaryDirectory() as root:
+            pins = Path(root, "inventory", "hosts.yml")
+            pins.parent.mkdir()
+            pins.write_text("demo")
+            for early in (True, False):
+                chat = asm.ChatApproval(send)
+                chat.configure("2025-11-25", {"elicitation": {}})
+                request = chat.begin(1)
+                cfg = Mock(
+                    project=root,
+                    source_project=root,
+                    thread="a",
+                    inventory=pins,
+                    known_hosts=pins,
+                    chat_request=request,
+                )
+                cfg.ask_in_chat = lambda message, **kw: chat.confirm(
+                    request, message, 5, **kw
+                )
+                cfg.request_cancelled = lambda: chat.cancelled(request)
+                cfg.finish_chat = lambda: chat.finish(request)
+                hour = asm.ChatHour()
+                original = asm.require_hour
+
+                def cancel_after_validation(config, window):
+                    original(config, window)
+                    chat.cancel(1)
+
+                if early:
+                    with (
+                        patch.object(asm, "require_hour", cancel_after_validation),
+                        self.assertRaisesRegex(asm.ToolError, "cancelled"),
+                    ):
+                        hour.authorize(cfg)
+                    self.assertEqual(chat.finish(request), "cancelled")
+                    self.assertIsNone(hour.window)
+                    with self.assertRaises(asm.ToolError):
+                        hour.current(cfg)
+                else:
+                    window = hour.authorize(cfg)
+                    chat.cancel(1)
+                    self.assertEqual(chat.finish(request), "approved")
+                    self.assertIs(hour.current(cfg), window)
+                    hour.stop("a")
+                    self.assertFalse(window.live())
+
     def test_delayed_decision(self):
         for delay, session in (
             (121, False),
@@ -197,6 +291,7 @@ class SessionTest(unittest.TestCase):
             inventory.write_text("demo")
             cfg.inventory = cfg.known_hosts = inventory
             cfg.ask_in_chat.return_value = "approved"
+            cfg.finish_chat.return_value = "approved"
             cfg.request_cancelled.return_value = False
             cfg.chat_request.approved_at = (time.time(), time.monotonic())
             window = cfg.chat_hour.authorize(cfg)

@@ -12,6 +12,9 @@
 - Chat hour clients keep separate Ansible configurations when sharing state.
   Custom clients must use the choices offered by the form. The hour action now reads
   **Allow for 1 hour**.
+- In the separate observed mode the button identifies multiple plans and their duration.
+  A one-off reply can no longer approve them. Chat hour status checks the current scope.
+  Cancelling before the server commits a chat hour prevents the grant. After that, revoke it.
 - RollbackTimer 0.2.0 is unchanged. The archive and checksum match v0.7.0.
 
 ## Ansible Safe MCP 0.7.0 and RollbackTimer 0.2.0 — 2026-12-31

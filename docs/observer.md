@@ -228,6 +228,9 @@ one-hour form and delivery of the job ID (for example `tool_timeout_sec = 3900`)
 Test a delayed `approval_probe` with an isolated client before use.
 
 The first apply asks once for this conversation, project and Linux destination.
+In MCP 0.8.0, choose **Allow multiple plans for 60 min** with these settings. The button shows
+the configured duration. Clients must use the exact choice from the current form.
+An **Approve once** reply cannot open a multi-plan session.
 Time starts on receipt of explicit acceptance. Expired forms have no effect.
 Each run needs a fresh successful plan attempt, unchanged inventory and explicit
 rollback paths covering every branch. Allow time for the guard within the budget.

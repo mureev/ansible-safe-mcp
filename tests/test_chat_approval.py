@@ -210,6 +210,21 @@ class ChatApprovalTest(unittest.TestCase):
         )
         accepted = self.receive()["result"]["structuredContent"]
         self.assertEqual(call(7, **authorize)["result"]["structuredContent"], accepted)
+
+        def status(n, thread="a"):
+            return call(n, "status", thread=thread)["result"]["content"][0]["text"]
+
+        self.assertIn("Chat hour: unavailable", status(101, "b"))
+        pins = self.state / "fixture-pins"
+        original = pins.read_bytes()
+        pins.write_bytes(original + b"\n")
+        self.assertIn("Chat hour: scope unavailable", status(102))
+        self.assertTrue(call(103, "apply", **run)["result"]["isError"])
+        pins.write_bytes(original)
+        self.assertIn("Chat hour: until", status(104))
+        self.assertEqual(
+            call(105, **authorize)["result"]["structuredContent"], accepted
+        )
         self.assertTrue(call(8, "apply", thread="b", **run)["result"]["isError"])
         self.assertTrue(call(9, thread="b", action="revoke")["result"]["isError"])
         self.assertFalse(list((self.state / "jobs").iterdir()))

@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## Ansible Safe MCP 0.9.0 — 2027-01-01
 
 - A single-target Linux apply can link its status to the exact successful plan attempt
-  without independent observation. Pass both plan IDs from the same attempt.
+  without independent observation. Pass both IDs from the same fresh preview.
+  Text-only clients can read the selected attempt ID in the job status.
+- Ordinary callers that use only the plan hash should omit `plan_job_id`.
+  Earlier ordinary servers ignored that field. Clients requiring exact binding
+  must check the loaded version before applying and verify both the final
+  outcome and the selected ID. See the [task guide](docs/task-guide.md).
+- RollbackTimer remains at 0.2.0.
 
 ## Ansible Safe MCP 0.8.0 — 2027-01-01
 

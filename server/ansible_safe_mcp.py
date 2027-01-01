@@ -1465,6 +1465,14 @@ class Report(str):
         return report
 
 
+class PlanResult(dict):
+    """Carry the dry run's exit check alongside the existing host results."""
+
+    def __init__(self, hosts, checked_exit):
+        super().__init__(hosts)
+        self.checked_exit = checked_exit
+
+
 class ChatHour:
     """One explicit, non-transferable decision on this stdio connection."""
 
@@ -2796,6 +2804,8 @@ The server checks saved approvals against version, scope and policy. Follow its 
 without an extra permission question.
 Never widen scope to reuse approval. Only an explicit session card covers multiple operations. Linux apply runs its own
 dry run after approval. SSH alone cannot verify the application. Specify the necessary checks.
+For an exact plan receipt on one Linux target, pass planId as plan_id and jobId as plan_job_id
+from the same successful plan. Check planJobId in the apply status.
 In observer mode, review the single-host Linux plan. Pass planId as plan_id and jobId as plan_job_id
 from the same attempt to apply. This mode disables hands and project edits. Review project changes
 separately. Follow job through settlement. Stop on refusal.
@@ -2949,10 +2959,18 @@ def retained_records(jobs, current=None):
         yield name, record
 
 
+def successful_plan_outcomes(outcomes, targets):
+    return (
+        isinstance(outcomes, dict)
+        and set(outcomes) == set(targets)
+        and all(result in ("changes", "no-changes") for result in outcomes.values())
+    )
+
+
 def require_plan_attempt(jobs, attempt, plan_id, rel, targets, kind, version, window):
     """Plan IDs repeat across attempts. Check the selected result before approval and under lock."""
     if not isinstance(attempt, str) or not re.fullmatch("[0-9a-f]{12}", attempt):
-        raise ToolError("observer mode requires plan_job_id from the reviewed plan")
+        raise ToolError("plan_job_id must be the job ID of the reviewed plan")
     job = next(
         (record for name, record in retained_records(jobs) if name == attempt), None
     )
@@ -2978,13 +2996,7 @@ def require_plan_attempt(jobs, attempt, plan_id, rel, targets, kind, version, wi
         if job.get("checked_exit") is not True:
             raise ToolError("reviewed plan job lacks a verified process exit")
         outcomes = summary.get("outcomes")
-        if (
-            not isinstance(outcomes, dict)
-            or set(outcomes) != set(targets)
-            or any(
-                result not in ("changes", "no-changes") for result in outcomes.values()
-            )
-        ):
+        if not successful_plan_outcomes(outcomes, targets):
             raise ToolError(
                 "reviewed plan job lacks successful outcomes for all targets"
             )
@@ -5041,7 +5053,7 @@ class Server:
             raise ToolError(
                 "the dry run failed; nothing was changed.\n\n%s" % plan_text(plan)
             )
-        return plan
+        return PlanResult(plan, rc == 0)
 
     def _approval_scope(self, a, path, targets):
         checks, paths, services = (
@@ -5224,13 +5236,18 @@ class Server:
                 outcome = {"status": "done", "text": str(result)}
                 if isinstance(result, Report):
                     outcome["plan_summary"] = result.structured
-                    if (
-                        kind == "plan"
-                        and getattr(self.cfg, "observer_socket", None) is not None
-                    ):
-                        if "outcomes" in result.structured:
+                    if kind == "plan":
+                        if getattr(result, "checked_exit", False):
                             outcome["checked_exit"] = True
-                        outcome["text"] = "Plan job: %s\n%s" % (job_id, result)
+                        targets = result.structured.get("targets", [])
+                        if getattr(self.cfg, "observer_socket", None) is not None or (
+                            outcome.get("checked_exit")
+                            and len(targets) == 1
+                            and successful_plan_outcomes(
+                                result.structured.get("outcomes"), targets
+                            )
+                        ):
+                            outcome["text"] = "Plan job: %s\n%s" % (job_id, result)
             except ToolError as e:
                 _diagnose("run background tool", e)
                 outcome = {"status": "failed", "error": str(e)}
@@ -5344,7 +5361,9 @@ class Server:
         summary["outcomes"] = {host: plan_outcome(plan.get(host)) for host in targets}
         if {"failed", "unreachable"}.intersection(summary["outcomes"].values()):
             summary["reason"] = "The dry run reported failed or unreachable hosts."
-        return Report(text, summary)
+        report = Report(text, summary)
+        report.checked_exit = getattr(plan, "checked_exit", False)
+        return report
 
     # ---- tool: apply
     def t_apply(self, a):
@@ -5357,6 +5376,8 @@ class Server:
                 raise ToolError(
                     "observer mode requires plan_job_id from the reviewed plan"
                 )
+        elif "plan_job_id" in a and not a.get("plan_id"):
+            raise ToolError("plan_job_id requires plan_id from the reviewed plan")
         self.audit.preflight()
         try:
             wait = max(0, min(int(a.get("wait_s", 55)), 70))
@@ -5420,7 +5441,11 @@ class Server:
         review = self._exact_review(
             rel, targets, approval_targets, kind, tag_args, h, params, window
         )
-        if getattr(self.cfg, "observer_socket", None) is not None:
+        observing = getattr(self.cfg, "observer_socket", None) is not None
+        bind_attempt = observing or "plan_job_id" in a
+        if bind_attempt:
+            if not observing and (kind != "linux" or len(targets) != 1):
+                raise ToolError("plan_job_id requires one Linux target")
             require_plan_attempt(
                 self.cfg.jobs,
                 a.get("plan_job_id"),
@@ -5553,7 +5578,7 @@ class Server:
         }
         if reviewed_plan:
             job["reviewed_plan"] = reviewed_plan
-            if getattr(self.cfg, "observer_socket", None) is not None:
+            if bind_attempt:
                 job["reviewed_plan_job"] = a["plan_job_id"]
         if task:
             job["task_expires"] = task.expires
@@ -5733,11 +5758,13 @@ class Server:
             locks = HostLocks(self.cfg)
             locks.acquire(targets)
             self.host_locks[job_id] = locks
-            if getattr(self.cfg, "observer_socket", None) is not None:
+            observing = getattr(self.cfg, "observer_socket", None) is not None
+            if observing:
                 require_quiescent_history(self.cfg.jobs, job_id)
+            if observing or "reviewed_plan_job" in job:
                 matched = approval_scope.plan_id(h, targets, params, window)
                 if job.get("reviewed_plan") != matched:
-                    raise ToolError("observer scope differs from the matched Plan ID")
+                    raise ToolError("apply scope differs from the matched Plan ID")
                 require_plan_attempt(
                     self.cfg.jobs,
                     job.get("reviewed_plan_job"),
@@ -7504,7 +7531,11 @@ class Server:
             ):
                 time.sleep(1)
                 job = self._load_job(job_id)
-            return Report(self._job_text(job), job_summary(job))
+            summary = job_summary(job)
+            text = self._job_text(job)
+            if plan_job_id := summary.get("planJobId"):
+                text = "Reviewed plan job: %s\n%s" % (plan_job_id, text)
+            return Report(text, summary)
         if action in ("extend", "revert"):
             if job.get("kind") in SERVER_GUARDED:
                 raise ToolError(
@@ -8250,7 +8281,7 @@ TOOLS = [
                 "playbook": S("project-relative path, e.g. playbooks/site.yml"),
                 "limit": S("host, group or pattern. Default: the play's hosts"),
                 "plan_job_id": S(
-                    "Job ID of the reviewed plan attempt. Required in observer mode"
+                    "Job ID of the reviewed plan attempt. Optional with plan_id for one Linux target. Required in observer mode"
                 ),
                 "plan_id": S(
                     "Plan ID from a reviewed plan. Required in observer mode. Stops before approval if the exact run differs"

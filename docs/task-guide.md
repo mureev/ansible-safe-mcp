@@ -35,10 +35,15 @@ before startup. A running server can still report job status if inventory become
 
 ## How a change runs
 
-For an ordinary apply, a separate plan is optional. [Observer mode](observer.md) requires a reviewed plan
-and both IDs even with saved approval. Pass `planId` and `jobId` from the same attempt as
-`plan_id` and `plan_job_id`. Check the final settle result after host confirmation. If recovery is
-uncertain, verify the guard and service independently before any retry.
+For an ordinary apply, a separate plan is optional. To bind an apply to one successful plan
+attempt on a single Linux target, pass `planId` and `jobId` from that attempt as `plan_id` and
+`plan_job_id`. Check the exact `planJobId` in the apply status. Identical plans share a
+`planId` and have different job IDs. Older ordinary plans may need a fresh preview to record
+a verified process exit.
+
+[Observer mode](observer.md) requires both IDs even with saved approval. Check the final
+settle result after host confirmation. If recovery is uncertain, verify the guard and service
+independently before any retry.
 
 On Linux, approval follows local validation of the requested playbook and hosts and precedes the remote
 dry run. Agents can pass `why` to describe the purpose. The dry run must pass before the guard is armed.

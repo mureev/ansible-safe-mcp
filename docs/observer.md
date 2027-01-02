@@ -214,7 +214,7 @@ existing verification failure path. The ordinary two-item format is unchanged.
 
 ## Optional conversation approval
 
-This option requires MCP 0.7.0 or later and the bundled RollbackTimer 0.2.0.
+This option requires MCP 0.7.0 or later and its matching bundled collection (RollbackTimer 0.3.0 for MCP 0.10.0).
 If you override `ASM_COLLECTIONS`, point it at the same checkout’s `collections/`.
 The 0.1.0 action plugin rejects the extra controller decision and requests
 rollback by default, even when the service is healthy.
@@ -228,7 +228,7 @@ one-hour form and delivery of the job ID (for example `tool_timeout_sec = 3900`)
 Test a delayed `approval_probe` with an isolated client before use.
 
 The first apply asks once for this conversation, project and Linux destination.
-In MCP 0.9.0, choose **Allow multiple plans for 60 min** with these settings. The button shows
+In MCP 0.10.0, choose **Allow multiple plans for 60 min** with these settings. The button shows
 the configured duration. Clients must use the exact choice from the current form.
 An **Approve once** reply cannot open a multi-plan session.
 Time starts on receipt of explicit acceptance. Expired forms have no effect.

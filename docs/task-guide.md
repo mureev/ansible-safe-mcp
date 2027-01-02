@@ -15,7 +15,7 @@ and checks intact. Follow any fresh approval prompt. Check `status` for [chat ho
 Describe the scope once. For repeated routine work without an existing grant, use
 `job(action="authorize")` once when enabled. If unsure, preview first. Follow the
 [approval guidance](chat-approval.md#one-hour-in-this-chat) for each step of a mixed task.
-Use `fresh=true` on `apply` or `hands` for access changes, other sensitive operations or uncertain risk in chat hour mode.
+Use `fresh=true` on `apply` or `hands` for access outside an [access hour](chat-approval.md#access-hour), other sensitive operations or uncertain risk in chat hour mode.
 Stop on uncertain checks.
 
 Ready-made playbooks for common chores are in [`examples/`](../examples/README.md).
@@ -73,7 +73,7 @@ Run and verify each direction separately.
 3. Review both endpoints and the pin. Use
    `apply(playbook="files/banner.yml", limit="web", plan_id="…", plan_job_id="…")`
    with `planId` and `jobId` from that successful attempt. Only ordinary chat
-   mode is supported. Every transfer needs a fresh decision, even during an hour.
+   mode is supported. Require a fresh decision unless an access hour includes both endpoints.
 4. Read the job ID from the `apply` text. Follow `job(id="…")` through
    confirmation and match `planJobId` to the reviewed attempt.
    Check access as the intended

@@ -21,10 +21,11 @@ Only install or update when requested. Follow the [runbook](docs/runbook.md#inst
   With [chat hours](docs/chat-approval.md#one-hour-in-this-chat) enabled, state the scope once.
   For repeated routine work without existing approval, call `job(action="authorize")` once.
   If coverage is unclear, plan first. Skip the hour for built-in reads, preview, a matching saved grant,
-  an active hour or fresh-only tasks. For access changes, other sensitive operations or uncertain risk, use `fresh=true`
-  on `apply` or `hands` even with a grant. Stop on uncertain checks.
-  For [file routes](docs/task-guide.md#transfer-a-public-file), use the exact destination
-  and both plan IDs. Each transfer has its own card. Skip the hour for transfers.
+  an active hour or fresh-only tasks. For a permitted series of access changes or public transfers,
+  use [authorize_access](docs/chat-approval.md#access-hour) first. Check mode, exact hosts and expiry.
+  Otherwise use `fresh=true` for access. Always require it for other sensitive or uncertain work.
+  Keep both plan IDs and the exact destination for [files](docs/task-guide.md#transfer-a-public-file).
+  Stop on uncertain checks.
   A configured [observed conversation approval](docs/observer.md#optional-conversation-approval)
   can cover successive plans on one Linux host. Check each outcome before proceeding.
 - Ordinary mode permits a separate `plan`. Linux `apply` runs its own dry run after approval.

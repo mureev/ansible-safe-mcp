@@ -95,6 +95,7 @@ class SessionTest(unittest.TestCase):
         forms = [
             ({}, "Approve once"),
             ({"session": True}, "Allow for 1 hour"),
+            ({"session": True, "access": True}, "Allow access changes for 1 hour"),
             ({"observed_seconds": 30}, "Allow multiple plans for 30 sec"),
             ({"observed_seconds": 1800}, "Allow multiple plans for 30 min"),
             ({"observed_seconds": 3600}, "Allow multiple plans for 60 min"),
@@ -151,6 +152,7 @@ class SessionTest(unittest.TestCase):
                     project=root,
                     source_project=root,
                     thread="a",
+                    route=None,
                     inventory=pins,
                     known_hosts=pins,
                     chat_request=request,
@@ -287,6 +289,7 @@ class SessionTest(unittest.TestCase):
                 project=root,
                 source_project=root,
                 thread="first",
+                route=None,
                 chat_hour=asm.ChatHour(),
             )
             inventory = Path(root, "inventory", "hosts.yml")

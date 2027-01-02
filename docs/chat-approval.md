@@ -22,7 +22,8 @@ The plan reports current coverage. The server checks again at execution.
 | Task or plan result | Next step |
 |---|---|
 | Built-in read or preview only | Skip authorization. |
-| Sensitive change, [file transfer](task-guide.md#transfer-a-public-file), uncertain risk or required fresh decision | Use a separate card for each change. Skip the hour for these steps. |
+| Access changes or transfers allowed together | Request an [access hour](#access-hour) first. |
+| Other sensitive work, uncertain risk or required fresh decision | Use a separate card for each change. Skip the hour for these steps. |
 | Routine work with a matching saved approval or active hour | Proceed within scope. Skip `authorize`. |
 | Several routine changes or reviewed checks without coverage | Request one hour before the series. |
 | One uncovered operation | Use its single confirmation. |
@@ -33,12 +34,25 @@ The plan reports current coverage. The server checks again at execution.
    hosts and platforms in this project. The hour starts when the server receives your answer.
 2. Review each change, verification and rollback coverage. Guard behavior stays platform-specific.
    The server trusts the agent to stay within the task. Pass `fresh=true` to `apply` or `hands` for
-   access changes, other sensitive operations or uncertain risk. Explicit `t2` and `never` selections, required fresh decisions,
+   access changes outside an access hour, other sensitive operations or uncertain risk. In an ordinary hour `t2`, `never`, mandatory decisions,
    host enrollment and setup still need their own approval. Tags cannot classify arbitrary commands.
 3. Check `status` for expiry. Repeating authorize during the hour keeps the same deadline.
    Say “Revoke access” in the same chat. The agent must call `job(action="revoke")`
    and verify `revoked=true`. The words alone do not revoke access. Active jobs continue.
    No session grant is written to disk. A disconnect ends the grant.
+
+### Access hour
+
+If policy permits a series of access changes or transfers, describe it before starting any hour.
+Check that `job` advertises `authorize_access` (absent in v0.10.0), then request exact devices
+with `job(action="authorize_access", hosts=["publisher", "web"])`. Verify `sessionMode=access`,
+exact `sessionHosts` and a live `sessionExpires`. Stop on missing or different fields.
+
+**Allow access changes for 1 hour** covers admin plays, one-offs, checks, explicit `t2` and
+public transfers between listed devices. It limits inventory targets, not the effects of commands.
+Changing scope requires revocation and a new card. Review and verify each run separately.
+Keep both IDs and independent pins for transfers. Explicit `fresh=true`, `never`, mandatory
+decisions and host trust remain separate. Revocation leaves running jobs under their own guards.
 
 Custom clients must use the choices from the current form. The hour option changed
 from `Approve session` to `Allow for 1 hour`. A stale response cannot grant access.

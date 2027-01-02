@@ -31,6 +31,14 @@ options:
     type: list
     elements: path
     default: []
+  create_sha256:
+    description:
+      - Requires the default O(state_dir) for autonomous recovery.
+      - Lowercase SHA-256 of one new public file, supplied later via C(guard.sh create ID).
+      - Requires O(fence), one missing path, Python 3 and hard links to the state filesystem.
+        Excludes services and firewall. Confirmation verifies the file after stopping writers.
+    type: str
+    version_added: 0.3.0
   services:
     description: Units to reload or restart after a revert, in this order (systemd, else C(service)).
     type: list
@@ -98,7 +106,9 @@ survives_reboot:
   returned: success
 """
 
+import hashlib
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -114,6 +124,7 @@ def main():
             window=dict(type="raw", default="10m"),
             paths=dict(type="list", elements="path", default=[]),
             services=dict(type="list", elements="str", default=[]),
+            create_sha256=dict(type="str"),
             firewall=dict(type="bool", default=False),
             fence=dict(type="bool", default=False),
             state_dir=dict(type="path", default=guard.DEFAULT_DIR),
@@ -147,6 +158,23 @@ def main():
         if not s or "\n" in s or "/" in s:
             module.fail_json(msg="bad service name: %r" % s)
 
+    pin = p.get("create_sha256")
+    if pin is not None and (
+        not re.fullmatch("[0-9a-f]{64}", pin)
+        or not p["fence"]
+        or p["services"]
+        or p["firewall"]
+        or len(paths) != 1
+        or paths != p["paths"]
+        or paths[0].startswith("//")
+        or "\r" in paths[0]
+        or sd != guard.DEFAULT_DIR
+        or not re.fullmatch("[A-Za-z0-9]+", cid)
+    ):
+        module.fail_json(
+            msg="create_sha256 requires the default state directory, a digest, fence, alphanumeric id and one clean absolute path only"
+        )
+
     if module.check_mode:
         module.exit_json(
             changed=True,
@@ -159,8 +187,13 @@ def main():
     os.makedirs(sd, mode=0o755, exist_ok=True)
     req = tempfile.mkdtemp(prefix="req.", dir=sd)
     try:
-        with open(os.path.join(req, "paths"), "w") as f:
-            f.write("".join(x + "\n" for x in paths))
+        if pin is None:
+            with open(os.path.join(req, "paths"), "w") as f:
+                f.write("".join(x + "\n" for x in paths))
+        else:
+            with open(os.path.join(req, "create"), "w") as f:
+                script = hashlib.sha256(guard.GUARD_SH.encode()).hexdigest()
+                f.write(f"{script} {pin} {paths[0]}")
         with open(os.path.join(req, "services"), "w") as f:
             f.write("".join(x + "\n" for x in p["services"]))
         with open(os.path.join(req, "firewall"), "w") as f:

@@ -16,13 +16,24 @@ and supplies `_meta.threadId`. In the Codex server entry set `tool_timeout_sec =
 In its environment set `ASM_CHAT_APPROVALS = "1"` and `ASM_CHAT_SESSION_SECONDS = "3600"`.
 Reconnect. Do not combine with an external approver or independent observation.
 
-1. Check `status` and describe the requested scope. For routine changes or reviewed project checks,
-   call `job(action="authorize")` before planning. This contacts no hosts. Choose **Allow for 1 hour**
+Check `status` and describe the scope once. When coverage is unclear, preview the play first.
+The plan reports current coverage. The server checks again at execution.
+
+| Task or plan result | Next step |
+|---|---|
+| Built-in read or preview only | Skip authorization. |
+| Sensitive change, [file transfer](task-guide.md#transfer-a-public-file), uncertain risk or required fresh decision | Use a separate card for each change. Skip the hour for these steps. |
+| Routine work with a matching saved approval or active hour | Proceed within scope. Skip `authorize`. |
+| Several routine changes or reviewed checks without coverage | Request one hour before the series. |
+| One uncovered operation | Use its single confirmation. |
+| Unavailable hour, refusal or uncertain result | Stop and check status. Never switch chats to retry. |
+
+1. To request an hour, call `job(action="authorize")`. This contacts no hosts. Choose **Allow for 1 hour**
    to allow new playbooks, one-off commands and privileged project checks across all registered
    hosts and platforms in this project. The hour starts when the server receives your answer.
 2. Review each change, verification and rollback coverage. Guard behavior stays platform-specific.
    The server trusts the agent to stay within the task. Pass `fresh=true` to `apply` or `hands` for
-   access changes or uncertain risk. Explicit `t2` and `never` selections, required fresh decisions,
+   access changes, other sensitive operations or uncertain risk. Explicit `t2` and `never` selections, required fresh decisions,
    host enrollment and setup still need their own approval. Tags cannot classify arbitrary commands.
 3. Check `status` for expiry. Repeating authorize during the hour keeps the same deadline.
    Say “Revoke access” in the same chat. The agent must call `job(action="revoke")`

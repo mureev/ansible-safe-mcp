@@ -12,10 +12,11 @@ privileges or recovery steps separate.
 
 The server checks whether a saved approval covers the request. Keep the requested scope
 and checks intact. Follow any fresh approval prompt. Check `status` for [chat hours](chat-approval.md#one-hour-in-this-chat).
-When enabled, state the scope and call `job(action="authorize")` before planning routine
-changes or reviewed project checks. Skip the hour for built-in reads, preview alone or
-tasks requiring only fresh decisions. In chat hour mode, use `fresh=true` on `apply` or `hands` for sensitive
-or uncertain changes. Stop on uncertain checks.
+Describe the scope once. For repeated routine work without an existing grant, use
+`job(action="authorize")` once when enabled. If unsure, preview first. Follow the
+[approval guidance](chat-approval.md#one-hour-in-this-chat) for each step of a mixed task.
+Use `fresh=true` on `apply` or `hands` for access changes, other sensitive operations or uncertain risk in chat hour mode.
+Stop on uncertain checks.
 
 Ready-made playbooks for common chores are in [`examples/`](../examples/README.md).
 

@@ -22,6 +22,71 @@ import guarded_ssh
 
 
 class ApprovalOrderTest(unittest.TestCase):
+    def test_selected_attempt_reads_one_record_but_observer_checks_all(self):
+        with tempfile.TemporaryDirectory() as root:
+            attempt = "123456789abc"
+            selected = Path(root, attempt)
+            selected.mkdir()
+            other = Path(root, "000000000001")
+            other.mkdir()
+            summary = dict(
+                playbook="sample",
+                targets=["web"],
+                version="v",
+                planId="p",
+                windowSeconds=60,
+                outcomes={"web": "changes"},
+            )
+            record = dict(
+                id=attempt,
+                type="plan",
+                status="done",
+                targets=[],
+                checked_exit=True,
+                plan_summary=summary,
+            )
+            path = selected / "job.json"
+            path.write_text(json.dumps(record))
+
+            def check():
+                asm.require_plan_attempt(
+                    root, attempt, "p", "sample", ["web"], "linux", "v", 60
+                )
+
+            with (
+                patch.object(os, "listdir", side_effect=AssertionError("history scan")),
+                patch.object(json, "load", wraps=json.load) as read,
+            ):
+                check()
+                read.assert_called_once()
+            with self.assertRaisesRegex(asm.ToolError, other.name):
+                asm.require_quiescent_history(root, None)
+
+            for text in (
+                json.dumps(dict(record, id=other.name)),
+                '{"id":"wrong",' + json.dumps(record)[1:],
+            ):
+                path.write_text(text)
+                with self.assertRaisesRegex(asm.ToolError, "missing or incomplete"):
+                    check()
+            path.write_text(json.dumps(record))
+            source = other / "job.json"
+            path.rename(source)
+            path.symlink_to(source)
+            with self.assertRaisesRegex(asm.ToolError, "missing or incomplete"):
+                check()
+            path.unlink()
+            path.mkdir()
+            with patch.object(os, "close", wraps=os.close) as close:
+                with self.assertRaisesRegex(asm.ToolError, "missing or incomplete"):
+                    check()
+                self.assertEqual(close.call_count, 2)
+            path.rmdir()
+            selected.rmdir()
+            selected.symlink_to(other)
+            with self.assertRaisesRegex(asm.ToolError, "missing or incomplete"):
+                check()
+
     def test_router_writer_stops_group_before_undo(self):
         self.inventory["web"].update(asm_look_user="reader", asm_change_user="writer")
         cfg = self.server.cfg

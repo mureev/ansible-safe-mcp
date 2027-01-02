@@ -2964,8 +2964,8 @@ def resolved_record(record):
     )
 
 
-def retained_records(jobs, current=None):
-    """Read the same records for status and admission without changing them."""
+def _retained_record(jobs, name):
+    """Read one validated job ID. A malformed record cannot authorize a run."""
 
     def unique_fields(pairs):
         record = dict(pairs)
@@ -2973,27 +2973,38 @@ def retained_records(jobs, current=None):
             raise ValueError()
         return record
 
-    for name in sorted(os.listdir(jobs)):
-        if name == current or not re.fullmatch(r"[0-9a-f]{8,16}", name):
-            continue
+    try:
+        directory = os.open(
+            os.path.join(jobs, name), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
         try:
-            directory = os.path.join(jobs, name)
-            if not stat.S_ISDIR(os.lstat(directory).st_mode):
-                raise ValueError()
             fd = os.open(
-                os.path.join(directory, "job.json"),
+                "job.json",
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
             )
-            with os.fdopen(fd, "rb") as stream:
+            try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError()
-                record = json.load(stream, object_pairs_hook=unique_fields)
-            if not isinstance(record, dict) or record.get("id") != name:
-                raise ValueError()
-        except (OSError, ValueError, RecursionError) as exc:
-            _diagnose("read retained job", exc)
-            record = None
-        yield name, record
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    record = json.load(stream, object_pairs_hook=unique_fields)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+        if not isinstance(record, dict) or record.get("id") != name:
+            raise ValueError()
+        return record
+    except (OSError, ValueError, RecursionError) as exc:
+        _diagnose("read retained job", exc)
+        return None
+
+
+def retained_records(jobs, current=None):
+    """Status and observer admission still need the complete history."""
+    for name in sorted(os.listdir(jobs)):
+        if name != current and re.fullmatch(r"[0-9a-f]{8,16}", name):
+            yield name, _retained_record(jobs, name)
 
 
 def successful_plan_outcomes(outcomes, targets):
@@ -3008,9 +3019,7 @@ def require_plan_attempt(jobs, attempt, plan_id, rel, targets, kind, version, wi
     """Plan IDs repeat across attempts. Check the selected result before approval and under lock."""
     if not isinstance(attempt, str) or not re.fullmatch("[0-9a-f]{12}", attempt):
         raise ToolError("plan_job_id must be the job ID of the reviewed plan")
-    job = next(
-        (record for name, record in retained_records(jobs) if name == attempt), None
-    )
+    job = _retained_record(jobs, attempt)
     expected = dict(
         playbook=rel,
         targets=targets,

@@ -8,6 +8,7 @@ import time
 
 import redact
 
+ACCESS_CHOICE = "Allow access changes for 1 hour"
 HOUR_CHOICE = "Allow for 1 hour"
 
 
@@ -166,9 +167,18 @@ class ChatApproval:
             return "cancelled" if request.cancelled else request.outcome
 
     def confirm(
-        self, request, message, timeout, *, session=False, observed_seconds=None
+        self,
+        request,
+        message,
+        timeout,
+        *,
+        session=False,
+        access=False,
+        observed_seconds=None,
     ):
         choice = HOUR_CHOICE if session else "Approve once"
+        if access:
+            choice = ACCESS_CHOICE
         if observed_seconds is not None:
             duration = (
                 f"{observed_seconds} sec"

@@ -90,6 +90,7 @@ class ChatApprovalTest(unittest.TestCase):
             item["name"]: item["description"]
             for item in self.receive()["result"]["tools"]
         }
+        self.assertIn("access hour covers both endpoints", tools["apply"])
         steps = [
             'playbook(action="list")',
             'playbook(action="read"',
@@ -229,6 +230,103 @@ class ChatApprovalTest(unittest.TestCase):
         )
         self.assertEqual(cards, ["Allow for 1 hour", "Approve once"])
         self.assertEqual((self.state / "dispatches").read_text().splitlines(), jobs)
+
+    def test_access_hour(self):
+        with patch.dict(
+            os.environ,
+            ASM_CHAT_APPROVALS="1",
+            ASM_CHAT_SESSION_SECONDS="3600",
+            ASM_TEST_DISPATCH="access",
+        ):
+            self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+
+        def call(name, thread="a", error=False, **args):
+            self.send(
+                id=2,
+                method="tools/call",
+                params=dict(name=name, arguments=args, _meta={"threadId": thread}),
+            )
+            reply = self.receive()
+            if "result" not in reply:
+                self.assertFalse(error, reply)
+                return reply
+            self.assertEqual(reply["result"]["isError"], bool(error), reply)
+            if isinstance(error, str):
+                self.assertIn(error, reply["result"]["content"][0]["text"])
+            if name == "apply":
+                return reply["result"]["content"][0]["text"]
+            return reply["result"].get("structuredContent")
+
+        hosts = ["fixture", "peer"]
+        auth = dict(action="authorize_access", hosts=hosts)
+        for names in ([], ["all"], ["unknown"], ["peer", "peer"]):
+            call("job", action="authorize_access", hosts=names, error=True)
+
+        def accept(names):
+            form = call("job", action="authorize_access", hosts=names)
+            self.assertIn(", ".join(names), form["params"]["message"])
+            content = {"decision": "Allow access changes for 1 hour"}
+            self.send(id=form["id"], result=dict(action="accept", content=content))
+            grant = self.receive()["result"]["structuredContent"]
+            self.assertEqual(
+                (grant["sessionMode"], grant["sessionHosts"]), ("access", names)
+            )
+            return grant
+
+        grant = accept(hosts)
+        self.assertEqual(call("job", **auth), grant)
+        call("job", action="authorize", error=True)
+        call("job", thread="b", error=True, **auth)
+        call("job", action="authorize_access", hosts=["peer"], error=True)
+        outside = "outside the authorized access devices"
+        call("look", hosts="fixture-mac", check="reviewed", error=outside)
+        jobs = []
+        for play, host in [
+            ("demo", hosts[0]),
+            ("demo", hosts[1]),
+            ("files/send", hosts[1]),
+            ("files/return", hosts[0]),
+            ("slow", hosts[0]),
+            ("saved", hosts[0]),
+            ("slow", hosts[1]),
+        ]:
+            args = dict(
+                limit=host,
+                playbook=play + ".yml" if "/" in play else "playbooks/" + play + ".yml",
+            )
+            if "/" not in play:
+                args["tags"] = ["t2"]
+            plan = call("plan", **args)
+            run = call(
+                "apply", **args, plan_id=plan["planId"], plan_job_id=plan["jobId"]
+            )
+            jobs.append(re.search(r"Job ([a-f0-9]+)", run)[1])
+            status = call("job", id=jobs[-1], wait_s=5)
+            self.assertEqual(status.get("outcomes"), {host: "confirmed"}, status)
+            self.assertEqual(status["sessionExpires"], grant["sessionExpires"])
+            self.assertEqual(status["planJobId"], plan["jobId"])
+        self.assertEqual(len(set(jobs)), 7)
+        self.assertEqual((self.state / "dispatches").read_text().splitlines(), jobs)
+        for extra in (dict(fresh=True), dict(tags=["never"])):
+            card = call(
+                "apply", playbook="playbooks/demo.yml", limit="fixture", **extra
+            )
+            self.assertIn("Run once", card["params"]["message"])
+            self.send(id=card["id"], result={"action": "decline"})
+            self.assertTrue(self.receive()["result"]["isError"])
+        call("job", action="revoke")
+        call("apply", error=True, **args)
+        accept(["peer"])
+        call("plan", playbook="files/send.yml", limit="peer", error=outside)
+        call("plan", playbook="files/return.yml", limit="fixture", error=outside)
+        call("apply", playbook="playbooks/demo.yml", limit="fixture", error=outside)
+        call(
+            "plan",
+            playbook="playbooks/demo.yml",
+            limit="peer",
+            approval_limit="fixture:peer",
+            error=outside,
+        )
 
     def test_upfront_hour_is_explicit_local_and_revocable(self):
         with patch.dict(
@@ -730,6 +828,7 @@ def run_apply_fixture():
     sys.path.insert(0, str(SERVER.parent))
     import ansible_safe_mcp as asm
 
+    access = os.environ.get("ASM_TEST_DISPATCH") == "access"
     popen = subprocess.Popen
 
     def dispatch(cmd, **kwargs):
@@ -738,13 +837,16 @@ def run_apply_fixture():
         if Path(cmd[1]).name != "run.yml":
             raise AssertionError("unexpected dispatch")
         job = Path(cmd[1]).parent.name
+        target = json.loads((Path(cmd[1]).parent / "job.json").read_text())["targets"][
+            0
+        ]
         with (Path(os.environ["ASM_STATE"]) / "dispatches").open("a") as log:
             log.write(job + "\n")
 
         def event(action, **fields):
             return dict(
                 action=action,
-                hosts={"fixture": dict(status="changed", changed=True, **fields)},
+                hosts={target: dict(status="changed", changed=True, **fields)},
             )
 
         tasks = [
@@ -763,17 +865,23 @@ def run_apply_fixture():
         kwargs["stdout"].write("ASM_JSON:" + json.dumps(dict(tasks=tasks)))
         return Mock(returncode=0)
 
+    def dry_run(*args, limit, **kwargs):
+        task = dict(name="fixture", action="copy", hosts={limit: {"status": "ok"}})
+        return {"tasks": [task]}, "", 0
+
     class FixtureController(asm.Server):
         def __init__(self):
             super().__init__()
-            self.dispatch = os.environ.get("ASM_TEST_DISPATCH") == "1"
+            self.dispatch = access or os.environ.get("ASM_TEST_DISPATCH") == "1"
             if self.dispatch:
                 self.approvals.approved = (
                     lambda version, rel, targets: rel == "playbooks/saved.yml"
                 )
             for name in ("demo.yml", "slow.yml", "saved.yml"):
                 (Path(self.cfg.project) / "playbooks" / name).write_text(
-                    "- hosts: fixture\n  gather_facts: false\n  tasks: []\n"
+                    "- hosts: fixture:peer\n  gather_facts: false\n  tasks:\n  - ansible.builtin.debug: {msg: test}\n    tags: [t2]\n"
+                    if access
+                    else "- hosts: fixture\n  gather_facts: false\n  tasks: []\n"
                 )
             host = {
                 "ansible_host": "fixture.invalid",
@@ -786,9 +894,25 @@ def run_apply_fixture():
                 "fixture.invalid ssh-ed25519 fixture\n"
             )
             mac = {**host, "ansible_host": "fixture-mac.invalid", "asm_kind": "macos"}
-            asm.save_inventory(
-                self.cfg, {"all": {"hosts": {"fixture": host, "fixture-mac": mac}}}
-            )
+            hosts = {"fixture": host, "fixture-mac": mac}
+            if access:
+                hosts["peer"] = dict(host, ansible_host="peer.invalid")
+                with open(self.cfg.known_hosts, "a") as pins:
+                    pins.write("peer.invalid ssh-ed25519 peer\n")
+                spec = dict(
+                    profile="public-file",
+                    path="/srv/demo/in.bin",
+                    destination="/srv/demo/out.bin",
+                    pin="ab" * 32,
+                )
+                routes = {
+                    "send": dict(spec, source="fixture", target="peer"),
+                    "return": dict(spec, source="peer", target="fixture"),
+                }
+                (Path(self.cfg.project) / "ansible-safe.yml").write_text(
+                    json.dumps(dict(files=routes))
+                )
+            asm.save_inventory(self.cfg, {"all": {"hosts": hosts}})
             for kind in ("linux", "macos"):
                 checks = Path(self.cfg.project) / "checks" / kind
                 checks.mkdir(parents=True, exist_ok=True)
@@ -815,24 +939,15 @@ def run_apply_fixture():
     with (
         patch.object(asm, "Server", FixtureController),
         patch.object(asm.subprocess, "Popen", side_effect=dispatch),
+        patch.object(asm.file_routes.file_source, "read", return_value=b"public"),
+        patch.object(asm, "run_playbook", side_effect=dry_run),
         patch.object(
             asm,
-            "run_playbook",
-            return_value=(
-                {
-                    "tasks": [
-                        dict(
-                            name="fixture",
-                            action="copy",
-                            hosts={"fixture": {"status": "ok"}},
-                        )
-                    ]
-                },
-                "",
-                0,
-            ),
+            "list_targets",
+            side_effect=lambda cfg, path, limit: limit.split(":")
+            if access
+            else ["fixture"],
         ),
-        patch.object(asm, "list_targets", return_value=["fixture"]),
     ):
         asm.main()
 

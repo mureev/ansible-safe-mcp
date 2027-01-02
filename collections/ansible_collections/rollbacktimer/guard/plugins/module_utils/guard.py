@@ -3,12 +3,13 @@
 # MIT License (see LICENSE)
 """Shared code for the rollbacktimer.guard modules.
 
-The real work happens in GUARD_SH, a POSIX sh script installed on the host. It has to be sh, not Python: the
+The real work happens in GUARD_SH, a POSIX sh script installed on the host. For ordinary snapshots the
 revert runs from a timer long after Ansible has gone, possibly after a reboot, and must need nothing but the host.
 """
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import tempfile
@@ -287,6 +288,94 @@ pending_extension() {
   return 1
 }
 
+# Keep the witness private until link(2) publishes the file. The writer is
+# already inside the job slice, so a stalled stdin never holds the state lock.
+create_file() {
+  /usr/bin/python3 -I -S -c '
+import hashlib, os, stat, sys, time
+from pathlib import Path
+
+state, phase, job = sys.argv[1:]
+snap = Path(state) / "snap"
+witness = snap / "witness"
+limit = 65536
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid creation evidence")
+
+def verify(data):
+    require(0 < len(data) <= limit and hashlib.sha256(data).hexdigest() == pin)
+
+def trusted_directory(directory):
+    fd = os.open("/", os.O_DIRECTORY)
+    for part in directory.parts[1:]:
+        require(part != "..")
+        child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = child
+        info = os.fstat(fd)
+        require(info.st_uid == 0 and not info.st_mode & 0o022)
+    return fd
+
+def active():
+    current, deadline = (Path(state) / "armed").read_text().split()
+    require(job == current and time.time() < int(deadline))
+
+def transition():
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    if phase == "prepare":
+        require(info is None and os.fstat(parent).st_dev == snap.stat().st_dev)
+        require(hashlib.sha256((Path(state) / "guard.sh").read_bytes()).hexdigest() == script)
+    elif phase == "create":
+        active()
+        data = sys.stdin.buffer.read(limit + 1)
+        verify(data)
+        with witness.open("xb") as out:
+            out.write(data)
+            out.flush()
+            os.fchown(out.fileno(), 0, 0)
+            os.fchmod(out.fileno(), 0o644)
+            os.fsync(out.fileno())
+        os.fsync(snapshot)
+        active()
+        os.link(witness, name, dst_dir_fd=parent, follow_symlinks=False)
+        os.fsync(parent)
+    elif phase == "revert" and info is None:
+        os.fsync(parent)
+    else:
+        require(info is not None and stat.S_ISREG(info.st_mode))
+        require(os.path.samestat(info, witness.lstat()) and info.st_nlink == 2)
+        require(info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644)
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent), "rb") as src:
+            require(os.path.samestat(info, os.fstat(src.fileno())))
+            verify(src.read(limit + 1))
+        if phase == "revert":
+            os.unlink(name, dir_fd=parent)
+            os.fsync(parent)
+
+try:
+    snapshot = trusted_directory(snap)
+    script, pin, path = (snap / "req/create").read_text().split(" ", 2)
+    require(path.startswith("/") and not path.startswith("//") and path == str(Path(path)))
+    parent = trusted_directory(Path(path).parent)
+    name = Path(path).name
+    transition()
+except (OSError, ValueError) as exc:
+    sys.exit("create guard failed: " + type(exc).__name__)
+' "$D" "$1" "$2"
+}
+
+create() {
+  case "$1" in ""|*[!A-Za-z0-9]*) return 2;; esac
+  fenced && grep -qF "0::/ansibleconfirmed.slice/$(write_slice "$1")/" /proc/self/cgroup || return 8
+  [ -f "$D/snap/req/create" ] && sync -f "$D" && create_file create "$1" || return 7
+  echo "state=created"; echo "id=$1"
+}
+
 arm() {
   id=$1; secs=$2; req=$3
   case "$secs" in ''|*[!0-9]*) echo "error=arm needs a number of seconds"; return 2;; esac
@@ -304,6 +393,15 @@ arm() {
   fi
   rm -rf "${D:?}/snap"; mkdir -p "${D:?}/snap"
   mv "$req" "$D/snap/req" || { echo "error=request missing"; return 2; }
+  paths_file="$D/snap/req/paths"
+  if [ -f "$D/snap/req/create" ]; then
+    if [ -e "$paths_file" ] || ! fenced || ! create_file prepare "$id"; then
+      echo "error=cannot prepare a guarded file creation"; rm -rf "${D:?}/snap"; return 4
+    fi
+    paths_file=/dev/null
+  elif [ ! -f "$paths_file" ]; then
+    echo "error=missing path request"; return 4
+  fi
   : > "$D/snap/present"; : > "$D/snap/absent"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
@@ -317,7 +415,7 @@ arm() {
     else
       echo "$p" >> "$D/snap/absent"
     fi
-  done < "$D/snap/req/paths"
+  done < "$paths_file"
   if [ -s "$D/snap/present" ]; then
     if ! tar -C / -cpf "$D/snap/files.tar" -T "$D/snap/present" 2> "$D/snap/tar.err"; then
       echo "error=snapshot failed: $(head -c 300 "$D/snap/tar.err" | tr '\n' ' ')"; rm -rf "${D:?}/snap"; return 4
@@ -422,6 +520,10 @@ confirm() {
     mv "$D/confirming" "$D/armed"
     echo "error=guarded writers could not be stopped for confirmation"; return 7
   fi
+  if [ ! -f "$D/snap/req/paths" ] && ! create_file confirm "$id"; then
+    mv "$D/confirming" "$D/armed" || return 7
+    echo "error=missing or conflicting file evidence"; return 7
+  fi
   # Stopping the writer slice can consume the rest of the window while the timer waits.
   confirm_backend=$(backend)
   if ! [ "$(now)" -lt "$confirm_deadline" ]; then
@@ -488,6 +590,10 @@ revert() {
   fi
   if [ -s "$D/snap/present" ] && [ ! -f "$D/snap/files.tar" ]; then
     note "revert-failed $(stamp) $id ($why): snapshot archive missing "
+    echo "state=revert-failed"; echo "id=$id"; last_out; return 7
+  fi
+  if [ ! -f "$D/snap/req/paths" ] && ! create_file revert "$id"; then
+    note "revert-failed $(stamp) $id ($why): file conflict, snapshot retained "
     echo "state=revert-failed"; echo "id=$id"; last_out; return 7
   fi
   fail=0
@@ -630,6 +736,7 @@ case "$cmd" in
   run-armed) has_systemd && lock_state || exit 8 ;;
 esac
 case "$cmd" in
+  create) create "$1" ;;
   arm) arm "$1" "$2" "$3" ;;
   confirm) confirm "$1" ;;
   revert) revert "$1" "$2" ;;
@@ -680,17 +787,32 @@ def install(module, state_dir):
     """Write guard.sh into state_dir if it is missing or different. Returns its path."""
     os.makedirs(state_dir, mode=0o755, exist_ok=True)
     os.chmod(state_dir, 0o755)
+    try:
+        with open(os.path.join(state_dir, ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _install_locked(module, state_dir)
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(
+            "Read installed guard failed (%s)" % type(exc).__name__
+        ) from None
+
+
+def _install_locked(module, state_dir):
     path = os.path.join(state_dir, "guard.sh")
     try:
         with open(path) as f:
             same = f.read() == GUARD_SH
     except FileNotFoundError:
         same = False
-    except (OSError, UnicodeError) as exc:
-        raise RuntimeError(
-            "Read installed guard failed (%s)" % type(exc).__name__
-        ) from None
     if not same:
+        if any(
+            name in ("armed", "confirming", "reverting", "committed")
+            or name.startswith("extending.")
+            for name in os.listdir(state_dir)
+        ):
+            module.fail_json(
+                msg="Resolve the active change with its original guard before upgrading"
+            )
         fd, tmp = tempfile.mkstemp(prefix=".guard.", dir=state_dir)
         try:
             with os.fdopen(fd, "w") as f:

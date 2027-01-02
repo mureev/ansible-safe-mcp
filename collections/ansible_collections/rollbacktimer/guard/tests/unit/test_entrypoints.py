@@ -117,6 +117,42 @@ class GuardModuleTests(CollectionTests):
                 self.assertEqual(result["survives_reboot"], backend == "systemd")
                 self.assertFalse(list(self.sd.glob("req.*")))
 
+    def test_create_requires_one_path_and_no_other_rollback(self):
+        pin = "f" * 64
+        valid = dict(create_sha256=pin, fence=True, paths=["/etc/example.pem"])
+        self.assertTrue(self.invoke(arm, **valid)["failed"])
+        default = patch.object(arm.guard, "DEFAULT_DIR", str(self.sd))
+        default.start()
+        self.addCleanup(default.stop)
+        for bad in (
+            dict(fence=False),
+            dict(paths=[]),
+            dict(paths=[str(self.sd / "snap/req/paths")]),
+            dict(paths=["/etc/a\rb"]),
+            dict(paths=["/etc/a", "/etc/b"]),
+            dict(create_sha256=pin.upper()),
+            dict(firewall=True),
+            dict(services=["service"]),
+        ):
+            self.assertTrue(self.invoke(arm, **{**valid, **bad})["failed"])
+        self.assertFalse(self.sd.exists())
+
+        def inspect(argv, environ_update):
+            req = Path(argv[-1])
+            self.assertFalse((req / "paths").exists())
+            self.assertTrue(
+                (req / "create").read_text().endswith(f" {pin} /etc/example.pem")
+            )
+            return 0, "state=armed\nid=current\nbackend=systemd", ""
+
+        self.command.side_effect = inspect
+        self.assertTrue(self.invoke(arm, **valid)["armed"])
+        (self.sd / "armed").write_text("current 2000000000")
+        script = self.sd / "guard.sh"
+        script.write_text("original")
+        self.assertTrue(self.invoke(arm, **valid)["failed"])
+        self.assertEqual(script.read_text(), "original")
+
     def test_arm_refuses_invalid_requests_before_install(self):
         for args in (
             {"window": "4s"},
@@ -176,7 +212,7 @@ class ConfirmationTests(CollectionTests):
 
     def setUp(self):
         super().setUp()
-        self.sd.mkdir()
+        arm.guard.install(None, str(self.sd))
         (self.sd / "armed").write_text("deploy 2000000000")
         (self.sd / "backend").write_text("systemd")
         self.events = []

@@ -23,12 +23,12 @@ ansible-galaxy collection install dist/rollbacktimer-guard-0.2.0.tar.gz &&
 ansible-doc rollbacktimer.guard.arm
 ```
 
-To build 0.2.0 from this checkout instead, run
+To build 0.3.0 from this checkout instead, run
 
 ```sh
 mkdir -p dist &&
 ansible-galaxy collection build collections/ansible_collections/rollbacktimer/guard --output-path dist &&
-ansible-galaxy collection install dist/rollbacktimer-guard-0.2.0.tar.gz &&
+ansible-galaxy collection install dist/rollbacktimer-guard-0.3.0.tar.gz &&
 ansible-doc rollbacktimer.guard.arm
 ```
 
@@ -65,6 +65,27 @@ recovery. If SSH is unavailable, the host timer remains responsible for recovery
 Use `status` to read the pending and last outcomes, `extend` to move the deadline,
 and `revert` to request immediate recovery. Match the ID and check the restored
 files and the application before doing further work.
+
+## Create one new public file (0.3.0 source build)
+
+For a fenced Linux writer, set `arm` options `paths: [/etc/example/peer.pem]`,
+the default `state_dir`, `fence: true`, an alphanumeric `id` and `create_sha256` with the lowercase
+SHA-256 of the exact bytes. Omit services and firewall. In the matching
+`guard.sh run-scoped` job slice, run as root
+`/var/lib/ansible-confirmed/guard.sh create ID` with 1–65536 bytes on stdin.
+Use `no_log: true` and `stdin_add_newline: false`. Check the application
+before calling `confirm` from outside the writer slice.
+
+The destination must be absent. Its parents and the state directory must
+be root-controlled physical directories on the same filesystem with hard
+links. Keep other administrators and older controllers out of the window.
+Requires systemd, cgroup v2, setpriv, flock, sync -f and /usr/bin/python3.
+The guard creates a root-owned 0644 file and retains a private hard link
+until confirmation or rollback. After stopping writers it checks identity,
+permissions, link count and digest. A missing file blocks confirmation.
+Rollback accepts absence or unlinks the verified file. On conflict it
+reports `revert-failed` and retains the snapshot for manual investigation.
+Verify the path and resolve the conflict before retrying `revert` by ID.
 
 ## Consumers
 

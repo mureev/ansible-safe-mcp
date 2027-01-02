@@ -1,6 +1,7 @@
 """Exercise the POSIX guard with a fake scheduler, without system services or root."""
 
 import fcntl
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -171,7 +172,7 @@ schedule() {"""
             invoke("-u")
             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def run_guard(self, *args, background=False, **env):
+    def run_guard(self, *args, background=False, payload=None, **env):
         command = ["/bin/sh", str(self.script), *map(str, args)]
         environment = dict(os.environ, **env)
         environment.update(
@@ -183,7 +184,9 @@ schedule() {"""
         )
         if background:
             return subprocess.Popen(command, **options)
-        return subprocess.run(command, timeout=10, check=False, **options)
+        return subprocess.run(
+            command, timeout=10, input=payload, check=False, **options
+        )
 
     def request(self, name):
         directory = self.state / ("req." + name)
@@ -192,6 +195,99 @@ schedule() {"""
         (directory / "services").write_text("")
         (directory / "firewall").write_text("0\n")
         return directory
+
+    def prepare_creation(self):
+        # Substitute the test user, fixture directory and simulated cgroup only.
+        script = self.script.read_text()
+        script = script.replace(
+            "info.st_uid == 0 and", "info.st_uid == os.getuid() and"
+        )
+        script = script.replace(
+            "info.st_uid == info.st_gid == 0",
+            "info.st_uid == os.getuid() and info.st_gid == os.getgid()",
+        )
+        script = script.replace(
+            "os.fchown(out.fileno(), 0, 0)",
+            "os.fchown(out.fileno(), os.getuid(), os.getgid())",
+        )
+        script = script.replace(
+            'os.open("/", os.O_DIRECTORY)', "os.open(state, os.O_DIRECTORY)"
+        )
+        script = script.replace(
+            "directory.parts[1:]", "directory.relative_to(state).parts"
+        )
+        script = script.replace("/sys/fs/cgroup/cgroup.controllers", "$D/fixture")
+        script = script.replace("! command -v setpriv", "! command -v sh")
+        script = script.replace("/proc/self/cgroup", '"$D/fixture"')
+        self.script.write_text(script)
+        (self.state / "fixture").write_text(
+            "0::/ansibleconfirmed.slice/ansibleconfirmed-job.slice/scope"
+        )
+        directory = self.state / "etc"
+        directory.mkdir(mode=0o755)
+        self.dest = directory / "public"
+        req = self.request("create")
+        (req / "paths").unlink()
+        (req / "fence").write_text("1")
+        pin = hashlib.sha256(b"public data").hexdigest()
+        digest = hashlib.sha256(script.encode()).hexdigest()
+        (req / "create").write_text(f"{digest} {pin} {self.dest}")
+        result = self.run_guard("arm", "job", 120, req)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.state / "snap/absent").read_bytes(), b"")
+
+    def publish(self):
+        result = self.run_guard("create", "job", payload="public data")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout, "state=created\nid=job\n")
+        self.assertEqual(self.dest.stat().st_nlink, 2)
+
+    def test_create_confirm_requires_proof_after_stop(self):
+        self.prepare_creation()
+        self.assertNotEqual(
+            self.run_guard("create", "job", payload="wrong").returncode, 0
+        )
+        self.assertNotEqual(self.run_guard("confirm", "job").returncode, 0)
+        self.publish()
+        self.assertEqual(self.run_guard("confirm", "job").returncode, 0)
+        self.assertEqual(self.dest.read_bytes(), b"public data")
+        self.assertEqual(self.dest.stat().st_nlink, 1)
+        self.assertEqual(self.dest.stat().st_mode & 0o777, 0o644)
+
+    def test_creation_boot_timeout_removes_only_our_file(self):
+        self.prepare_creation()
+        self.publish()
+        (self.state / "armed").write_text("job 1\n")
+        self.assertIn("state=reverted", self.run_guard("boot").stdout)
+        self.assertFalse(self.dest.exists())
+
+    def test_replaced_or_modified_file_blocks_confirm_and_revert(self):
+        self.prepare_creation()
+        self.publish()
+        self.dest.write_bytes(b"modified")
+        self.assertNotEqual(self.run_guard("confirm", "job").returncode, 0)
+        self.dest.write_bytes(b"public data")
+        self.dest.unlink()
+        self.dest.write_bytes(b"public data")
+        self.assertNotEqual(self.run_guard("confirm", "job").returncode, 0)
+        self.assertIn(
+            "state=revert-failed", self.run_guard("revert", "timeout", "job").stdout
+        )
+        self.assertTrue(self.dest.exists())
+        self.assertTrue((self.state / "snap/witness").exists())
+
+    def test_racing_symlink_survives_failed_link_and_rollback(self):
+        self.prepare_creation()
+        self.dest.symlink_to(self.script)
+        self.assertNotEqual(
+            self.run_guard("create", "job", payload="public data").returncode, 0
+        )
+        self.assertIn(
+            "state=revert-failed", self.run_guard("revert", "timeout", "job").stdout
+        )
+        self.assertTrue(self.dest.is_symlink())
+        self.dest.unlink()
+        self.assertIn("state=reverted", self.run_guard("boot").stdout)
 
     def wait_for(self, name):
         deadline = time.monotonic() + 5

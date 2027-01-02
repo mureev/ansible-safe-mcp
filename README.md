@@ -17,9 +17,10 @@ RollbackTimer starts a timer on the Linux host before a change. [If SSH drops](d
 
 Use the [v0.9.0 source ZIP](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.9.0) or this checkout.
 By default, each chat approval covers one operation. Opt into [a chat hour](docs/chat-approval.md#one-hour-in-this-chat) to cover different tasks across all registered hosts in this project.
-[Observed conversation approvals](docs/observer.md#optional-conversation-approval) require the bundled RollbackTimer 0.2.0 and an independent observer.
+[Observed conversation approvals](docs/observer.md#optional-conversation-approval) require an independent observer and the bundled collection (0.2.0 in v0.9.0, 0.3.0 in this checkout).
+[Public file transfers](docs/task-guide.md#transfer-a-public-file) require this checkout and ordinary chat approvals.
 
-**MCP** · Expect `id: 1` and the server name and version `0.9.0` in `result.serverInfo`. No host required.
+**MCP** · Expect `id: 1` and the server name and version `0.9.0` for the release or `0.10.0-rc.1` for this checkout in `result.serverInfo`. No host required.
 
 <details>
 <summary>Run the local handshake (Python, PyYAML, ansible-core 2.17+)</summary>

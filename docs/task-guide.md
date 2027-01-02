@@ -28,10 +28,76 @@ If plays read files outside that folder (`{{ playbook_dir }}/../../stacks`), nam
 approve_also: [../stacks]
 ```
 
-The optional `ansible-safe.yml` must be a mapping. Its only supported key is `approve_also`.
+The optional `ansible-safe.yml` must be a mapping. Supported keys are `approve_also` and [`files`](#transfer-a-public-file).
 Use `approve_also: []` for no extra paths. The managed inventory needs a single `all` group.
 Unreadable files, duplicate keys and empty documents stop processing. Fix invalid inventory
 before startup. A running server can still report job status if inventory becomes unreadable.
+
+### Transfer a public file
+
+Use a named `files/` route when two managed Linux hosts need the same public
+bytes. No model, clipboard, project playbook or persistent download handles
+the payload. The operator adds routes to `ansible-safe.yml` after reviewing
+the exact content independently. Upgrade all clients before adding this key.
+Older servers reject unknown settings. A hash cannot establish that data is public.
+
+```yaml
+files:
+  banner:
+    profile: public-file
+    source: publisher
+    path: /srv/public/banner.txt
+    target: web
+    destination: /srv/site/banner.txt
+    pin: "<lowercase SHA-256 of exact file bytes>"
+  service:
+    profile: public-certificate
+    source: web
+    path: /etc/example/server.pem
+    target: consumer
+    destination: /etc/example/peer.pem
+    pin: "<lowercase SHA-256 of certificate DER>"
+    role: server
+    identity: service.example.org
+```
+
+Use a trusted independent record for each pin. For the reverse direction
+define another route with `role: client` and the client's exact identity.
+Run and verify each direction separately.
+
+1. Find the route with `playbook(action="list")`. Check
+   `playbook(action="read", path="files/banner.yml")` against the request.
+2. Run `plan(playbook="files/banner.yml", limit="web")`. The preview checks
+   destination absence. Zero changes in this check still means creation at apply.
+3. Review both endpoints and the pin. Use
+   `apply(playbook="files/banner.yml", limit="web", plan_id="…", plan_job_id="…")`
+   with `planId` and `jobId` from that successful attempt. Only ordinary chat
+   mode is supported. Every transfer needs a fresh decision, even during an hour.
+4. Read the job ID from the `apply` text. Follow `job(id="…")` through
+   confirmation and match `planJobId` to the reviewed attempt.
+   Check access as the intended
+   reader and test the application separately. On uncertainty, reconcile
+   the job before retrying. Never paste data or fall back to a shell copy.
+
+The source look account must read a root-owned regular file with mode 0644,
+one link and trusted directories without symlinks. Use distinct pinned SSH
+keys. Both endpoints need Python 3. Use the bundled RollbackTimer 0.3.0
+and a controller with inherited file descriptors under `/dev/fd`.
+The destination uses the change account, systemd and cgroup v2.
+Its parent must already exist on the guard state filesystem. The new file
+is root:root 0644. No replacement, services or firewall changes.
+Exclude concurrent administrators and earlier controllers. A conflict at
+rollback keeps the file and recovery evidence for manual inspection.
+
+* **public-file** accepts 1–65,536 bytes including binary data under a
+  subdirectory of `/etc`, `/opt`, `/srv` or `/var/lib`. See the
+  [allowed suffixes and exclusions](../server/file_source.py).
+  Never use logs, credentials, private data or certificate containers.
+  Format filters can reject harmless files and miss disguised secrets.
+* **public-certificate** requires OpenSSL 3 at source and controller, a
+  single canonical PEM under an `/etc` subdirectory, at most 4096 bytes.
+  Both sides verify the DER pin, self-signature, CA false, exact TLS role,
+  one matching DNS or IPv4 SAN and at least seven days remaining.
 
 ## How a change runs
 

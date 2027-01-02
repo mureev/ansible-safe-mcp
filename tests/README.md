@@ -26,9 +26,10 @@ until a revert. It tests the server's handling of Safe Mode, not RouterOS itself
 - [RollbackTimer SSH lab](../rollbacktimer/lab/README.md): the installed collection on a disposable Ubuntu VM.
 - `python3 tests/e2e_server.py`: the MCP server over stdio, 99 checks.
 
-The unit suites in this folder (approval channel and order, host locks, the DSH bridge and plugin, the OpenWrt
-guard, redaction and the tool contract) need neither a host nor Ansible. CI runs them on Linux and macOS; the
-plugin suite uses `node --test`.
+Offline suites need no managed host. Install the CI dependencies, including
+Ansible Core for callback and collection tests and OpenSSL 3 for public
+certificate fixtures. CI runs Python tests on Linux and macOS and the plugin
+suite with `node --test`.
 
 ## GitHub merge check
 

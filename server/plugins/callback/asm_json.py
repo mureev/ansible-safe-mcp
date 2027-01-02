@@ -148,7 +148,7 @@ class CallbackModule(CallbackBase):
                 host,
                 self.cur["name"] if self.cur else "?",
                 (": " + str(r.get("msg"))[:200])
-                if status in ("failed", "unreachable")
+                if not e.get("no_log") and status in ("failed", "unreachable")
                 else "",
             )
         )

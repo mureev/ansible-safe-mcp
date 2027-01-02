@@ -119,3 +119,14 @@ def check_request(cfg):
     cancelled = getattr(cfg, "request_cancelled", None)
     if cancelled is not None and cancelled():
         raise ToolError("the tool call was cancelled before dispatch")
+
+
+def fresh_requested(cfg, tags, fresh=False):
+    """Require a card for file routes, explicit requests and sensitive chat hour tags."""
+    if not isinstance(fresh, bool):
+        raise ToolError("fresh must be boolean")
+    if fresh or getattr(cfg, "route", None):
+        return True
+    if getattr(cfg, "chat_hour", None) and tags[:1] == ["--tags"]:
+        return bool({"t2", "never"}.intersection(tags[1].casefold().split(",")))
+    return False

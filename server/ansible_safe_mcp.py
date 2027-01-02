@@ -55,6 +55,7 @@ from approvals import (  # noqa: E402
     ToolError,
     chat_window,
     check_request,
+    fresh_requested,
     require_hour,
 )
 import file_routes  # noqa: E402
@@ -5155,13 +5156,27 @@ class Server:
             and approval_scope.apply_digest(self.cfg.source_project, review) in fresh
         )
 
-    def _approval_summary(self, approved):
-        if getattr(self.cfg, "chat_hour", None):
-            return "chat hour available, subject to scope and fresh approval policy"
+    def _approval_summary(self, approved, tags, review=None):
+        """Preview only. Dispatch rechecks the grant and current policy."""
+        try:
+            active = chat_window(self.cfg)
+        except (ToolError, OSError) as exc:
+            _diagnose("preview chat hour", exc)
+            return "chat hour unavailable, stop and check status"
+        if fresh_requested(self.cfg, tags) or self._apply_needs_fresh_chat(review):
+            if getattr(self.cfg, "task_seconds", None):
+                return "fresh approval incompatible with observed sessions"
+            return "fresh chat approval required"
         if getattr(self.cfg, "task_seconds", None):
             return "observed session, one card for this conversation and destination"
+        if active:
+            return "active chat hour covers routine changes"
         if approved:
-            return "approved before, apply runs without asking"
+            return "saved approval matches"
+        if getattr(self.cfg, "chat_hour", None):
+            return (
+                "chat hour available for repeated routine work, otherwise approve once"
+            )
         if getattr(self.cfg, "ask_in_chat", None) is not None:
             return "one-time in-chat approval required"
         return "local approval required"
@@ -5285,7 +5300,7 @@ class Server:
                 rel,
                 ", ".join(targets),
                 h[:12],
-                self._approval_summary(approved),
+                self._approval_summary(approved, tag_args),
                 plan_id,
                 {
                     "routeros": routeros_plan_text,
@@ -5310,11 +5325,7 @@ class Server:
         review = self._exact_review(
             rel, targets, approval_targets, kind, tag_args, h, params, window
         )
-        approval = self._approval_summary(
-            approved and not self._apply_needs_fresh_chat(review)
-        )
-        if getattr(self.cfg, "route", None):
-            approval = "fresh chat approval required"
+        approval = self._approval_summary(approved, tag_args, review)
         options = hash_options["approval_options"]
         details = apply_details(
             fmt_window(window),
@@ -5443,14 +5454,7 @@ class Server:
                 window,
             )
         hour = chat_window(self.cfg)
-        personal = a.get("fresh", False)
-        if not isinstance(personal, bool):
-            raise ToolError("fresh must be boolean")
-        if getattr(self.cfg, "chat_hour", None) and tag_args[:1] == ["--tags"]:
-            personal |= bool(
-                {"t2", "never"}.intersection(tag_args[1].casefold().split(","))
-            )
-        personal |= bool(route)
+        personal = fresh_requested(self.cfg, tag_args, a.get("fresh", False))
         if personal and not getattr(self.cfg, "ask_in_chat", None):
             raise ToolError("fresh requires chat approval")
         seconds = getattr(self.cfg, "task_seconds", None)
@@ -8386,7 +8390,7 @@ TOOLS = [
         "title": "Jobs",
         "description": "Follow an apply or a long plan: status (optionally waiting wait_s), list the recent jobs, "
         "extend a confirmation window, or revert (undo the change now, while its window is open). "
-        "With chat hours enabled, call job(action=authorize) before planning routine changes or project checks. Skip it for preview alone or work requiring only fresh decisions. "
+        "With chat hours enabled, use job(action=authorize) once for repeated routine work without existing approval. Skip it for a preview, a matching grant or fresh-only work. "
         "In session mode use job(action=revoke) to stop the session, even between jobs. "
         "A job whose server stopped shows as interrupted: verify the host outcome before retrying.",
         "inputSchema": {
@@ -8485,7 +8489,7 @@ for _t in TOOLS:
     if _t["name"] in ("hands", "apply"):
         _t["inputSchema"]["properties"]["fresh"] = dict(
             type="boolean",
-            description="Require a separate chat decision for access changes or uncertain risk.",
+            description="Require a separate chat decision for access changes, other sensitive operations or uncertain risk.",
         )
     _t["annotations"]["title"] = _t["title"]
 
@@ -8572,8 +8576,8 @@ def serve(server, handlers, chat, send):
                         "serverInfo": {"name": "ansible-safe-mcp", "version": VERSION},
                         "instructions": INSTRUCTIONS
                         + (
-                            "\nChat hours enabled. State the scope and call job(action=authorize) before planning routine changes or reviewed project checks. "
-                            "Skip the hour for built-in reads, preview alone or fresh-only tasks. Use fresh=true on apply or hands for sensitive or uncertain changes, even during an hour. "
+                            "\nChat hours enabled. State the scope once. For repeated routine work without existing approval, call job(action=authorize) once before planning. "
+                            "If unsure of coverage, plan first. Skip the hour for built-in reads, preview alone, a matching saved approval, an active hour or fresh-only tasks. For access changes, other sensitive operations or uncertain risk always use fresh=true on apply or hands, even with a matching grant. "
                             "Stop on uncertain checks. Never retry a refusal. When asked to stop or revoke access, call job(action=revoke) and verify revoked=true before reporting success."
                             if server.cfg.chat_hour
                             else ""

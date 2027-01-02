@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SERVER = Path(__file__).resolve().parents[1] / "server/ansible_safe_mcp.py"
 
@@ -162,6 +162,74 @@ class ChatApprovalTest(unittest.TestCase):
         )
         self.assert_outcome(self.receive(), 4, "invalid")
 
+    def test_plan_guides_a_mixed_series_without_spare_cards(self):
+        with patch.dict(
+            os.environ,
+            ASM_CHAT_APPROVALS="1",
+            ASM_CHAT_SESSION_SECONDS="3600",
+            ASM_TEST_DISPATCH="1",
+        ):
+            self.start({"elicitation": {"form": {}}}, apply_fixture=True)
+        cards = []
+        jobs = []
+        request = 1
+
+        def call(name, **args):
+            nonlocal request
+            request += 1
+            self.send(
+                id=request,
+                method="tools/call",
+                params=dict(name=name, arguments=args, _meta={"threadId": "a"}),
+            )
+            reply = self.receive()
+            if reply.get("method") == "elicitation/create":
+                choices = reply["params"]["requestedSchema"]["properties"]["decision"][
+                    "enum"
+                ]
+                cards.append(choices[-1])
+                self.send(
+                    id=reply["id"],
+                    result=dict(action="accept", content={"decision": choices[-1]}),
+                )
+                reply = self.receive()
+            self.assertEqual(reply["id"], request)
+            result = reply["result"]
+            self.assertFalse(result["isError"], result)
+            return result
+
+        def run(play, expected, **options):
+            args = dict(playbook=f"playbooks/{play}.yml", limit="fixture", **options)
+            preview = call("plan", **args)
+            self.assertIn(expected, preview["content"][0]["text"])
+            plan = preview["structuredContent"]
+            result = call(
+                "apply", **args, plan_id=plan["planId"], plan_job_id=plan["jobId"]
+            )
+            jid = re.search(r"Job ([a-f0-9]+)", result["content"][0]["text"])[1]
+            status = call("job", id=jid, wait_s=5)["structuredContent"]
+            jobs.append(jid)
+            self.assertEqual(status["planJobId"], plan["jobId"])
+            self.assertEqual(status["outcomes"], {"fixture": "confirmed"})
+
+        run("saved", "saved approval matches")
+        self.assertEqual(cards, [])
+        args = dict(playbook="playbooks/demo.yml", limit="fixture")
+        self.assertIn("hour available", call("plan", **args)["content"][0]["text"])
+        call("job", action="authorize")
+        run("demo", "active chat hour")
+        run("slow", "active chat hour")
+        self.assertEqual(cards, ["Allow for 1 hour"])
+        run("saved", "fresh chat approval required", tags=["t2"])
+        self.assertEqual(cards, ["Allow for 1 hour", "Approve once"])
+        call("job", action="revoke")
+        args["playbook"] = "playbooks/saved.yml"
+        self.assertIn(
+            "stop and check status", call("plan", **args)["content"][0]["text"]
+        )
+        self.assertEqual(cards, ["Allow for 1 hour", "Approve once"])
+        self.assertEqual((self.state / "dispatches").read_text().splitlines(), jobs)
+
     def test_upfront_hour_is_explicit_local_and_revocable(self):
         with patch.dict(
             os.environ, ASM_CHAT_APPROVALS="1", ASM_CHAT_SESSION_SECONDS="3600"
@@ -176,8 +244,12 @@ class ChatApprovalTest(unittest.TestCase):
             )
             return self.receive()
 
-        self.assertIn("before planning routine changes", self.instructions)
+        self.assertIn("If unsure of coverage, plan first", self.instructions)
         self.assertIn("fresh-only", self.instructions)
+        self.assertIn(
+            "other sensitive operations or uncertain risk always use fresh=true",
+            self.instructions,
+        )
         self.assertIn("Stop on uncertain checks", self.instructions)
         authorize = dict(action="authorize")
         run = dict(playbook="playbooks/demo.yml", limit="fixture")
@@ -658,10 +730,48 @@ def run_apply_fixture():
     sys.path.insert(0, str(SERVER.parent))
     import ansible_safe_mcp as asm
 
+    popen = subprocess.Popen
+
+    def dispatch(cmd, **kwargs):
+        if Path(cmd[0]).name == "git":
+            return popen(cmd, **kwargs)
+        if Path(cmd[1]).name != "run.yml":
+            raise AssertionError("unexpected dispatch")
+        job = Path(cmd[1]).parent.name
+        with (Path(os.environ["ASM_STATE"]) / "dispatches").open("a") as log:
+            log.write(job + "\n")
+
+        def event(action, **fields):
+            return dict(
+                action=action,
+                hosts={"fixture": dict(status="changed", changed=True, **fields)},
+            )
+
+        tasks = [
+            event(
+                "rollbacktimer.guard.arm",
+                armed=True,
+                state="armed",
+                timer_alive=True,
+                id=job,
+            ),
+            event("copy"),
+            event(
+                "rollbacktimer.guard.confirm", id=job, state="confirmed", confirmed=True
+            ),
+        ]
+        kwargs["stdout"].write("ASM_JSON:" + json.dumps(dict(tasks=tasks)))
+        return Mock(returncode=0)
+
     class FixtureController(asm.Server):
         def __init__(self):
             super().__init__()
-            for name in ("demo.yml", "slow.yml"):
+            self.dispatch = os.environ.get("ASM_TEST_DISPATCH") == "1"
+            if self.dispatch:
+                self.approvals.approved = (
+                    lambda version, rel, targets: rel == "playbooks/saved.yml"
+                )
+            for name in ("demo.yml", "slow.yml", "saved.yml"):
                 (Path(self.cfg.project) / "playbooks" / name).write_text(
                     "- hosts: fixture\n  gather_facts: false\n  tasks: []\n"
                 )
@@ -687,6 +797,8 @@ def run_apply_fixture():
             self.cfg.chat_policy = str(Path(self.cfg.state) / "chat-policy.json")
 
         def _plan(self, *args, require_success=False, **kwargs):
+            if self.dispatch:
+                return super()._plan(*args, require_success=require_success, **kwargs)
             if require_success:
                 raise asm.ToolError("fixture stopped before SSH")
             return {}
@@ -702,6 +814,24 @@ def run_apply_fixture():
 
     with (
         patch.object(asm, "Server", FixtureController),
+        patch.object(asm.subprocess, "Popen", side_effect=dispatch),
+        patch.object(
+            asm,
+            "run_playbook",
+            return_value=(
+                {
+                    "tasks": [
+                        dict(
+                            name="fixture",
+                            action="copy",
+                            hosts={"fixture": {"status": "ok"}},
+                        )
+                    ]
+                },
+                "",
+                0,
+            ),
+        ),
         patch.object(asm, "list_targets", return_value=["fixture"]),
     ):
         asm.main()

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import ansible_safe_mcp as asm
 import task_window
+import approvals
 
 
 class SessionTest(unittest.TestCase):
@@ -168,7 +169,9 @@ class SessionTest(unittest.TestCase):
 
                 if early:
                     with (
-                        patch.object(asm, "require_hour", cancel_after_validation),
+                        patch.object(
+                            approvals, "require_hour", cancel_after_validation
+                        ),
                         self.assertRaisesRegex(asm.ToolError, "cancelled"),
                     ):
                         hour.authorize(cfg)

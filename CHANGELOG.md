@@ -1,5 +1,17 @@
 # Changelog
 
+## Ansible Safe MCP 0.10.0 and RollbackTimer 0.3.0 — 2027-01-02
+
+- Transfer a pinned public file or self-signed TLS certificate between two
+  managed Linux hosts on an operator-defined route. Each transfer needs both
+  IDs from a successful plan and a fresh chat decision. Upgrade all clients
+  before adding `files` to `ansible-safe.yml`.
+- RollbackTimer adds `create_sha256` for one new root-owned 0644 file up to
+  64 KiB. It requires fenced writers and hard links on the same filesystem.
+  If ownership or content checks fail during rollback, the guard preserves
+  the conflicting file and reports `revert-failed`.
+- Keep failure messages from `no_log` tasks out of the progress log.
+
 ## Ansible Safe MCP 0.9.0 — 2027-01-01
 
 - A single-target Linux apply can link its status to the exact successful plan attempt

@@ -64,7 +64,7 @@ from ansible_collections.rollbacktimer.guard.plugins.module_utils import observe
 
 sys.path.pop(0)
 
-VERSION = "0.10.0-rc.1"
+VERSION = "0.10.0"
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 ADDR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")

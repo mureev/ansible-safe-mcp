@@ -49,13 +49,13 @@ finish. Use a controller outside the VM with Bash, OpenSSH and Ansible.
 Choose one block from the source root. The runner installs the archive in a
 private directory on the controller.
 
-For [v0.9.0](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.9.0),
-download `rollbacktimer-guard-0.2.0.tar.gz` and `SHA256SUMS` to an empty `dist/`
+For [v0.10.0](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.10.0),
+download `rollbacktimer-guard-0.3.0.tar.gz` and `SHA256SUMS` to an empty `dist/`
 directory, then run
 
 ```sh
 (cd dist && shasum -a 256 -c SHA256SUMS) &&
-bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.2.0.tar.gz "$lab_dir/lab-ssh.conf"
+bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.3.0.tar.gz "$lab_dir/lab-ssh.conf"
 ```
 
 To test this checkout instead, run
@@ -63,7 +63,7 @@ To test this checkout instead, run
 ```sh
 mkdir -p dist &&
 ansible-galaxy collection build collections/ansible_collections/rollbacktimer/guard --output-path dist &&
-bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.2.0.tar.gz "$lab_dir/lab-ssh.conf"
+bash rollbacktimer/lab/run.sh dist/rollbacktimer-guard-0.3.0.tar.gz "$lab_dir/lab-ssh.conf"
 ```
 
 | Case | What the run verifies |

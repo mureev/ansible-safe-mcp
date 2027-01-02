@@ -1,5 +1,5 @@
 ---
-last_reviewed: 2026-12-31
+last_reviewed: 2027-01-02
 ---
 
 # RollbackTimer
@@ -14,12 +14,12 @@ confirm before the deadline, the host attempts to restore the snapshot.
 
 With Python and `ansible-core` 2.17 or newer, choose one archive.
 
-For the [v0.7.0 release](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.7.0),
+For the [v0.10.0 release](https://github.com/mureev/ansible-safe-mcp/releases/tag/v0.10.0),
 download the archive and `SHA256SUMS` to an empty `dist/` directory, then run
 
 ```sh
 (cd dist && shasum -a 256 -c SHA256SUMS) &&
-ansible-galaxy collection install dist/rollbacktimer-guard-0.2.0.tar.gz &&
+ansible-galaxy collection install dist/rollbacktimer-guard-0.3.0.tar.gz &&
 ansible-doc rollbacktimer.guard.arm
 ```
 
@@ -66,7 +66,7 @@ Use `status` to read the pending and last outcomes, `extend` to move the deadlin
 and `revert` to request immediate recovery. Match the ID and check the restored
 files and the application before doing further work.
 
-## Create one new public file (0.3.0 source build)
+## Create one new public file (0.3.0)
 
 For a fenced Linux writer, set `arm` options `paths: [/etc/example/peer.pem]`,
 the default `state_dir`, `fence: true`, an alphanumeric `id` and `create_sha256` with the lowercase
